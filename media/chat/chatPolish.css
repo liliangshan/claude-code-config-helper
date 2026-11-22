@@ -129,7 +129,7 @@
 .composer-subagents-toggle input::before { width: 8px; height: 8px; }
 .composer-subagents-toggle input:checked::before { transform: translateX(10px); }
 .emptyStateContent_07S1Yg { width: min(420px, 100%); }
-.taskflowGuide_07S1Yg { background: var(--lls-polish-soft); border-color: var(--lls-polish-line); box-shadow: none; }
+.remoteOfficeGuide_07S1Yg { background: var(--lls-polish-soft); border-color: var(--lls-polish-line); box-shadow: none; }
 
 /* Keep theme accessibility stronger than decorative mixed colors. */
 :is(body.vscode-high-contrast, body.vscode-high-contrast-light) :is(.root_ZUQaOA, .root_-a7MRw, .composer-box, .userMessage_07S1Yg, .thinking-disclosure__body) { border-color: var(--vscode-contrastBorder, var(--lls-fg)); }

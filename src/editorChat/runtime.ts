@@ -4,6 +4,7 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { randomUUID } from 'node:crypto';
+import { isSelectableModel } from '../chatRuntime/modelSelection';
 import type { ConfigManager } from '../configManager';
 import { COMMANDS } from '../constants';
 import { CliProcess } from '../chat/cli/cliProcess';
@@ -14,14 +15,17 @@ import { buildNativeCompactionPolicy, NATIVE_COMPACTION_ENV_KEYS } from '../nati
 import { probeCliVersion } from '../chat/cli/nativeCompactionProbe';
 import { LlsTaskService } from '../llsTask/service';
 import { TaskFlowStore } from '../llsTask/store';
+import { openTaskFlowMenu } from '../llsTask/menu';
 import { RequestRecoveryController, type RecoveryIdentity } from '../chatRuntime/requestRecovery';
 import { EditorContinuation } from './continuation';
 import { EditorRelay } from './relay';
 import { parseSessionJsonl, extractSessionTitle } from '../chatRuntime/chatSession';
 import { editorProjectHistory, listEditorNativeHistory } from './nativeHistory';
+import { ConversationWindow } from './conversationWindow';
 import { EditorConversationStore, assertConversationId, type EditorConversation, type EditorSettings } from './store';
 import { EditorAutoOpener, extractFilePathFromToolInput } from '../editorAutoOpen';
 import { BrowserToolHost } from '../browserTools/browserToolHost';
+import { isBuiltinBrowserPermissionTool } from '../browserTools/tools';
 import { DiagnosticsHost } from '../vscodeTools/diagnosticsHost';
 import { HttpToolHost } from '../httpTools/httpHost';
 import { WakeupStore } from '../wakeupTools/wakeupStore';
@@ -36,6 +40,13 @@ import type { ImageScope, ImageTask, ImageWebviewRequest } from '../imageTools/t
 import { imageResultMessage, imageResultPrompt } from '../imageTools/results';
 import { ImageResultReceipts } from '../imageTools/delivery';
 import { getExtensionContext } from '../runtime';
+import { cancelOfficeDialog } from '../remoteWorkspace/officeDialog';
+import { watchOfficeGuide } from '../remoteWorkspace/officeGuide';
+import { RunNotifications } from '../remoteWorkspace/runNotifications';
+import { finalAssistantText } from '../remoteWorkspace/finalReply';
+import { registerQuestion, removeQuestion, clearQuestions, remoteQuestions, questionsComplete, answerQuestion, questionUpdatedInput } from '../remoteWorkspace/questions';
+import { recentToolNames } from '../remoteWorkspace/toolProgress';
+import { registerRemoteRuntime, notifyRemoteChange } from '../remoteWorkspace/registry';
 
 /** Minimal presentation host shared by preserved editor tabs and the independent left-side conversation. */
 export interface IndependentChatHost {
@@ -52,9 +63,18 @@ export class EditorChatRuntime {
     private closed = false;
     private closePromise?: Promise<void>;
     private busy = false;
+    private composerRunId = '';
+    private stoppedRemoteTarget?: string;
+    private composerInput = '';
     private assistant?: ChatMessage;
     private events: Promise<void> = Promise.resolve();
     private settingsQueue: Promise<void> = Promise.resolve();
+    private initialization?: Promise<void>;
+    private initialized = false;
+    private initializationRequested = false;
+    private readonly historyWindow = new ConversationWindow();
+    private viewReady = false;
+    private releaseOfficeGuide?: () => void;
     private overrideCliPath?: string;
     private applied = '';
     private appliedImageEnvironment = '';
@@ -80,12 +100,29 @@ export class EditorChatRuntime {
     private readonly wakeupStore: WakeupStore;
     private readonly wakeups: WakeupScheduler;
     private readonly imageSubscription: vscode.Disposable;
+    private readonly providerSubscription?: vscode.Disposable;
     private readonly imageReceipts?: ImageResultReceipts;
     private imageResultSending = false;
     private readonly wakeupHost: WakeupHost;
     private readonly wakeupQueue: string[] = [];
-    private readonly checkpoint = setInterval(() => { if (!this.closed && this.busy) void this.persist().catch(error => this.post({ type: 'toast', level: 'error', text: String(error) })); }, 5000);
-    /** Bind immutable identity, owned tools, safe image-schema refresh and turn-scoped compaction failures. */
+    private readonly checkpoint = setInterval(() => {
+        if (this.closed || !this.busy || this.checkpointPending) return;
+        this.checkpointPending = true;
+        void this.persist().catch(error => this.post({ type: 'toast', level: 'error', text: String(error) }))
+            .finally(() => { this.checkpointPending = false; });
+    }, 5000);
+    private releaseRemoteRuntime?: () => void;
+    private remoteCommand?: string;
+    private remotePermissionWait = false;
+    public remoteOutcome: { commandId: string; status: 'succeeded' | 'failed' | 'cancelled' | 'unknown'; text: string; finalReply?: string } | undefined;
+    private readonly notificationRuns = new RunNotifications();
+    private sendInProgress = false;
+    private sendEpoch = 0;
+    private draftRevision = 0;
+    private sendAttempted = false;
+    private cancelling?: Promise<void>;
+    private checkpointPending = false;
+    /** Bind immutable identity, owned tools, activity observation and turn-scoped remote result provenance. */
     public constructor(public readonly data: EditorConversation, private readonly store: EditorConversationStore,
         private readonly panel: IndependentChatHost, private readonly manager: ConfigManager,
         private readonly openNew: () => Promise<void>, private readonly history: () => Promise<void>) {
@@ -151,18 +188,73 @@ export class EditorChatRuntime {
         };
         this.relay.onIdle = () => { this.queueEvent(async () => { await this.finishTurn(); }); };
         this.service.onDidChange(() => this.post({ type: 'taskFlow/status', snapshot: this.service.getSnapshot() }));
+        this.providerSubscription = manager.onDidChangeProviders?.(() => {
+            if (this.viewReady && !this.closed) this.pushModelChoices();
+        });
+        this.releaseRemoteRuntime = registerRemoteRuntime(this);
     }
-    /** Open process without replaying an interrupted prompt or restoring automatic workflow execution. */
-    public async start(): Promise<void> {
-        await this.service.restore(); await this.relay.start();
+    /** Initialize once behind a visible history view; sends share this barrier and never launch a second CLI. */
+    public start(): Promise<void> {
+        if (this.initialization) return this.initialization;
+        if (this.initialized || this.closed) return Promise.resolve();
+        this.initializationRequested = true;
+        const operation = this.initializeRuntime();
+        this.initialization = operation;
+        void operation.then(() => { this.initialized = true; }, () => { this.relay.dispose(); })
+            .finally(() => { if (this.initialization === operation) this.initialization = undefined; });
+        return operation;
+    }
+    /** Restore services and process without replaying prompts or rewriting an unchanged complete transcript. */
+    private async initializeRuntime(): Promise<void> {
+        const epoch = this.sendEpoch;
+        const previousConfigDir = this.data.cliConfigDir;
+        const interrupted = this.data.lastRunState === 'running';
+        if (interrupted) {
+            this.data.lastRunState = 'interrupted';
+            for (const message of this.data.messages) if (message.pending) message.pending = false;
+        }
+        await this.service.restore();
+        if (this.closed) return;
+        await this.relay.start();
         if (this.closed) { this.relay.dispose(); return; }
-        await this.ensureCli();
-        if (this.data.lastRunState === 'running') this.data.lastRunState = 'interrupted';
-        await this.persist(); await this.ready();
+        if (epoch === this.sendEpoch) await this.ensureCli();
+        if (this.closed) return;
+        if (interrupted || previousConfigDir !== this.data.cliConfigDir) await this.persist();
+        // Full history is sent only by view ready/attach, not a second time after CLI startup.
+        this.post({ type: 'chat/running', running: this.busy });
+        this.post({ type: 'taskFlow/status', snapshot: this.service.getSnapshot() });
+        notifyRemoteChange();
     }
-    /** Deliver messages to this presentation only; never mutate Webview resource options during history initialization. */
+    /** Send only the selected history window; keep full durable data and off-page patches in the runtime. */
     private post(message: ExtensionToWebview | Record<string, unknown>): void {
-        if (!this.closed) void this.panel.webview.postMessage({ type: 'from-extension', message }).then(undefined, () => {});
+        if (this.closed) return;
+        if (message.type === 'chat/running') {
+            if (!message.running) this.composerInput = '';
+            const next = message.running ? this.composerRunId || randomUUID() : '';
+            if (next !== this.composerRunId) { this.composerRunId = next; notifyRemoteChange(); }
+        }
+        if (this.viewReady && message.type === 'message/append') {
+            const item = message.message as ChatMessage;
+            const change = this.historyWindow.append(item.id);
+            if (!change.show) { this.postHistoryState(); return; }
+            if (change.drop) this.post({ type: 'messages/dropHead', count: change.drop });
+            this.postHistoryState();
+        }
+        if (this.viewReady && message.type === 'message/patch') {
+            if (!this.historyWindow.includes(String(message.id))) return;
+            if (this.historyWindow.state(this.data.messages).latest) message = { ...message, historyOnly: true };
+        }
+        void this.panel.webview.postMessage({ type: 'from-extension', message }).then(undefined, () => {});
+    }
+    /** Publish navigation flags without loading, copying or exposing any other page. */
+    private postHistoryState(): void {
+        this.post({ type: 'editorHistory/state', ...this.historyWindow.state(this.data.messages) });
+    }
+    /** Display an explicit older/latest page without touching execution state, input or persisted history. */
+    private showHistoryPage(latest: boolean): void {
+        const messages = latest ? this.historyWindow.latest(this.data.messages) : this.historyWindow.older(this.data.messages);
+        this.post({ type: 'session/init', messages, cliPath: '', replace: true, historyOnly: true, historyPosition: latest ? 'latest' : 'older' });
+        this.postHistoryState();
     }
     /** Serialize CLI events and safely surface runtime errors. */
     private queueEvent(action: () => Promise<void>): void {
@@ -171,6 +263,7 @@ export class EditorChatRuntime {
     /** Commit a detached snapshot before reporting successful settings/session updates. */
     private async persist(): Promise<void> {
         this.data.revision++; this.data.updatedAt = Date.now(); await this.store.save(this.data);
+        notifyRemoteChange();
     }
     /** Choose workflow model without mutating the saved normal model or sidebar. */
     private currentSettings(): EditorSettings {
@@ -187,15 +280,17 @@ export class EditorChatRuntime {
     /**
      * Start an isolated CLI with session-private capabilities, revoking relay access when that process exits.
      * @param forCliUpdate Whether an explicit shared CLI update may bypass the ordinary update gate.
+     * @param stillCurrent Optional remote restart authorization, rechecked before replacing the process.
      * @returns Completion after the new process is started and its settings are recorded.
      */
-    private async startCli(forCliUpdate = false): Promise<void> {
+    private async startCli(forCliUpdate = false, stillCurrent?: () => boolean): Promise<void> {
         if (this.closed || this.busy) return;
+        const sendEpoch = this.sendEpoch;
         const settings = this.currentSettings(); const signature = JSON.stringify(settings);
         const imageEnv = await imageToolEnvironment();
-        if (this.closed || this.busy) return;
+        if (this.closed || this.busy || sendEpoch !== this.sendEpoch) return;
         const imageSignature = JSON.stringify(imageEnv);
-        if (this.cli?.isRunning() && this.applied === signature && this.appliedImageEnvironment === imageSignature) return;
+        if (!stillCurrent && this.cli?.isRunning() && this.applied === signature && this.appliedImageEnvironment === imageSignature) return;
         const claimedSession = this.data.cliSessionId;
         if (claimedSession) {
             const { routes } = await import('../chatRuntime/routeState');
@@ -209,8 +304,9 @@ export class EditorChatRuntime {
         const slash = settings.normalModel.indexOf('/');
         const model = this.manager.getProviderModel(settings.normalModel.slice(0, slash), settings.normalModel.slice(slash + 1));
         if (slash < 1 || !this.manager.isModelEnabled(model)) throw new Error('Saved model is unavailable');
+        if (stillCurrent && !stillCurrent()) throw new Error('STALE_TARGET');
         const generationBeforeStop = this.generation;
-        await this.stopProcess(); if (this.closed || this.generation !== generationBeforeStop + 1) return;
+        await this.stopProcess(); if (this.closed || sendEpoch !== this.sendEpoch || this.generation !== generationBeforeStop + 1) return;
         const providerConfig = this.manager.getProvider(settings.normalModel.slice(0, slash));
         if (!providerConfig || providerConfig.enabled === false) throw new Error('Saved provider unavailable');
         const configuredArgs = base.cliArgs;
@@ -219,51 +315,56 @@ export class EditorChatRuntime {
         }
         const inherited = { ...process.env, ...base.cliEnv };
         const version = await probeCliVersion(base.cliPath, { cwd: this.data.cwd, env: inherited });
+        if (this.closed || sendEpoch !== this.sendEpoch) return;
         const native = buildNativeCompactionPolicy(model?.modelId ?? '', model?.contextLength, settings.autoCompactEnabled, inherited, [], version);
         const env: Record<string, string> = {};
         for (const key of NATIVE_COMPACTION_ENV_KEYS) if (inherited[key] !== undefined) env[key] = inherited[key]!;
         Object.assign(env, native.env);
         if (settings.autoCompactEnabled && native.policy.status !== 'managed') throw new Error(`Auto compact unavailable: ${native.policy.unsupportedReason ?? native.policy.conflicts.join(',')}`);
-        const cli = new CliProcess(); const adapter = new StreamJsonCliAdapter(cli); const generation = ++this.generation;
+        const cli = new CliProcess(); const adapter = new StreamJsonCliAdapter(cli,undefined,event=>{if (!this.closed && this.adapter===adapter) require('../remoteWorkspace/entry').captureArtifact(this,event);}); const generation = ++this.generation;
         this.cli = cli; this.adapter = adapter;
         adapter.onParsedEvent(event => this.queueEvent(async () => { if (generation === this.generation) await this.onEvent(event); }));
         cli.onExit(() => {
             if (this.closed || generation !== this.generation) return;
-            this.relay.abort(); this.httpTools.abort();
+            this.relay.abort(); this.httpTools.abort(); this.permissions.clear(); clearQuestions(this);
             if (this.busy) this.queueEvent(async () => {
                 if (this.closed || generation !== this.generation) return;
                 this.busy = false; this.flowPaused = true; this.data.lastRunState = 'interrupted';
+                this.notificationRuns.unknown();
+                if (this.remoteCommand && !this.remoteOutcome) this.remoteOutcome = { commandId: this.remoteCommand, status: 'unknown', text: '' };
                 this.post({ type: 'chat/running', running: false }); this.post({ type: 'toast', level: 'error', text: 'CLI 已退出；检查副作用后手动重试。' }); await this.persist();
             });
         });
         const url = this.relay.configure(settings);
         this.relay.sessionId = this.data.cliSessionId ?? this.data.conversationId;
         // Legacy builtin bridges target the sidebar. Never inject them into an independent editor.
-        const mcpServers = Object.fromEntries(Object.entries(base.mcpServers ?? {}).filter(([name]) => !['llsccaiBrowser', 'llsccaiVscode', 'llsccaiWakeup', 'llsccaiImage', 'llsccaiHttp'].includes(name)));
+        const mcpServers = Object.fromEntries(Object.entries(base.mcpServers ?? {}).filter(([name]) => !['llsccaiBrowser', 'llsccaiVscode', 'llsccaiWakeup', 'llsccaiImage', 'llsccaiHttp', 'llsccaiWorkspace'].includes(name)));
         for (const name of ['llsccaiBrowser', 'llsccaiVscode', 'llsccaiWakeup', 'llsccaiImage', 'llsccaiHttp']) if (base.mcpServers?.[name]) {
             mcpServers[name] = { type: 'stdio', command: process.execPath, args: ['-e', `require(${JSON.stringify(require.resolve('./mcp'))}).startEditorBridge()`],
                 env: { ELECTRON_RUN_AS_NODE: '1', LLS_EDITOR_BRIDGE: name, LLS_EDITOR_TOOL_URL: `${url}/tools`, ...(name === 'llsccaiImage' ? imageEnv : {}) } };
         }
-        if (this.closed || (!forCliUpdate && (await import('../setup/gate')).isCliUpdateInProgress())) { adapter.dispose(); cli.dispose(); return; }
+        const updateInProgress = !forCliUpdate && (await import('../setup/gate')).isCliUpdateInProgress();
+        if (this.closed || sendEpoch !== this.sendEpoch || updateInProgress) { adapter.dispose(); cli.dispose(); return; }
+        if (stillCurrent && !stillCurrent()) { await this.stopProcess(); throw new Error('STALE_TARGET'); }
         this.relay.active = true;
         try {
             await cli.start({ ...base, cwd: this.data.cwd, model: settings.normalModel, permissionMode: settings.permissionMode,
                 resumeSessionId: this.data.cliSessionId, mcpServers,
                 cliArgs: configuredArgs, appendSystemPrompt: [this.manager.getGlobalSystemPrompt(), this.manager.getWorkspaceSystemPrompt()].filter(Boolean).join('\n\n'),
                 cliEnv: { ...base.cliEnv, LLS_EDITOR_PRIVATE_RELAY: '1', CLAUDE_CODE_SKIP_AUTH_LOGIN: '1', CLAUDE_CODE_SKIP_MODEL_VALIDATION: '1', ANTHROPIC_MODEL: settings.normalModel, ANTHROPIC_BASE_URL: url, ANTHROPIC_API_KEY: 'editor-session-local', ANTHROPIC_AUTH_TOKEN: 'editor-session-local', ANTHROPIC_CUSTOM_HEADERS: '', ...native.env },
-                nativeCompaction: native.policy, nativeCompactionEnv: env });
+                nativeCompaction: native.policy, nativeCompactionEnv: env }, stillCurrent);
         } catch (error) {
             if (generation === this.generation) { this.relay.abort(); this.httpTools.abort(); }
             throw error;
         }
-        if (this.closed) { await cli.stop(); return; }
+        if (this.closed || sendEpoch !== this.sendEpoch) { await cli.stop(); return; }
         this.applied = signature; this.appliedImageEnvironment = imageSignature;
         this.post({ type: 'autoCompact/current', enabled: settings.autoCompactEnabled, policy: native.policy });
         this.post({ type: 'cli/status', status: 'running' });
     }
     /** Stop the owned generation and HTTP requests; retain process ownership if termination fails. */
     private async stopProcess(): Promise<void> {
-        this.generation++; this.relay.abort(); this.httpTools.abort(); this.permissions.clear();
+        this.generation++; this.relay.abort(); this.httpTools.abort(); this.permissions.clear(); clearQuestions(this);
         this.adapter?.dispose(); this.adapter = undefined;
         const cli = this.cli;
         await cli?.stop();
@@ -312,10 +413,15 @@ export class EditorChatRuntime {
             used, limit, threshold: Math.floor(limit * .9), source: 'api' });
     }
 
-    /** Rehydrate this view; explicit history selection can force replacement of a matching cached transcript. */
+    /** Rehydrate a bounded history window and refresh the public guide subscription for the current page. */
     public async ready(replace = false): Promise<void> {
+        const messages = replace || !this.viewReady ? this.historyWindow.latest(this.data.messages) : this.historyWindow.current(this.data.messages);
+        this.viewReady = true;
+        this.releaseOfficeGuide?.();
+        this.releaseOfficeGuide = watchOfficeGuide(message => this.post(message));
         this.post({ type: 'i18n/update', language: this.manager.getResolvedUiLanguage() });
-        this.post({ type: 'session/init', messages: this.data.messages, cliPath: new ChatCliConfigService(this.manager).getConfig(this.data.cwd).cliPath, ...(replace ? { replace: true } : {}) });
+        this.post({ type: 'session/init', messages, cliPath: new ChatCliConfigService(this.manager).getConfig(this.data.cwd).cliPath, ...(replace ? { replace: true } : {}) });
+        this.postHistoryState();
         this.post({ type: 'session/title', title: this.data.title, sessionId: this.data.conversationId });
         this.post({ type: 'editorSession/mode', conversationId: this.data.conversationId, cwd: this.data.cwd, draft: this.data.draft });
         const recovery = this.recovery.getSnapshot();
@@ -326,15 +432,20 @@ export class EditorChatRuntime {
             this.post({ type: 'askUser/request', requestId, route: 'normal', questions: (input as { questions: import('../chat/protocol').AskUserQuestionItem[] }).questions });
         }
     }
-    /** Render model choices without updating the provider's global selection. */
-    private async pushSettings(): Promise<void> {
-        const models = this.manager.listProviders().filter(provider => provider.enabled !== false).flatMap(provider => provider.models
-            .filter(model => this.manager.isModelEnabled(model) && model.isUserSelectable !== false)
+    /** Publish only the current eligible models to the owning picker, without persisting settings or touching its CLI. */
+    private pushModelChoices(): void {
+        const models = this.manager.listProviders().flatMap(provider => provider.models
+            .filter(model => isSelectableModel(provider, model))
             .map(model => ({ providerId: provider.id, providerName: provider.name, modelId: model.modelId, displayName: model.displayName, selected: `${provider.id}/${model.modelId}` === this.data.settings.normalModel })));
         const s = this.data.settings;
         const split = (value: string) => { const index = value.indexOf('/'); return index > 0 ? { providerId: value.slice(0, index), modelId: value.slice(index + 1) } : null; };
         this.post({ type: 'models/snapshot', normalModels: models, taskFlowModels: models, compactionModels: models,
             currentNormal: split(s.normalModel), currentTaskFlow: { enabled: !!s.taskFlowModel, modelId: s.taskFlowModel }, currentCompaction: { enabled: !!s.compactionModel, modelId: s.compactionModel } });
+    }
+    /** Restore this conversation's selectable models and non-model controls on ready or explicit save. */
+    private async pushSettings(): Promise<void> {
+        this.pushModelChoices();
+        const s = this.data.settings;
         this.post({ type: 'permissionMode/current', mode: s.permissionMode === 'bypassPermissions' ? 'bypassPermissions' : 'acceptEdits' });
         this.post({ type: 'reasoningEffort/current', effort: s.reasoningEffort }); this.post({ type: 'cacheTtl/current', ttl: s.cacheTtl });
         this.post({ type: 'subagents/current', enabled: s.subagentsEnabled });
@@ -351,57 +462,170 @@ export class EditorChatRuntime {
      * @returns Completion after the message is displayed and sent to the owned CLI.
      */
     public async send(text: string, attachments?: import('../chat/protocol').ChatComposerAttachment[], continuation = false, imageResult?: { scope: ImageScope; task: ImageTask }): Promise<void> {
+        await this.submitOwned(text, attachments, continuation, imageResult);
+    }
+    /** Admit one send, fence all asynchronous stages by cancellation and restore unsent UI state on failure. */
+    private async submitOwned(text: string, attachments?: import('../chat/protocol').ChatComposerAttachment[], continuation = false, imageResult?: { scope: ImageScope; task: ImageTask }, remoteCommandId?: string, stillAuthorized?: () => boolean): Promise<void> {
+        if (this.sendInProgress || this.cancelling || this.busy || this.closed || this.restarting) throw new Error('Conversation send already in progress');
+        const epoch = this.sendEpoch, draftRevision = this.draftRevision;
+        this.sendAttempted = false;
+        if (!continuation && !imageResult && !remoteCommandId) this.data.draft = { text: '', attachments: [] };
+        this.sendInProgress = true; notifyRemoteChange();
+        try {
+            if (this.initialization) await this.initialization;
+            else if (this.initializationRequested && !this.initialized) await this.start();
+            if (this.closed || epoch !== this.sendEpoch) return;
+            if (this.viewReady && this.historyWindow.state(this.data.messages).latest) this.showHistoryPage(true);
+            await this.sendOwned(text, attachments, continuation, imageResult, remoteCommandId, epoch, stillAuthorized);
+        }
+        catch (error) {
+            if (epoch !== this.sendEpoch || this.closed) return;
+            this.recovery.cancelRecovery('send failed'); this.notificationRuns.unknown();
+            if (this.sendAttempted) await this.stopProcess();
+            this.busy = false; this.turnFailed = true; this.data.lastRunState = 'interrupted';
+            if (this.assistant) { this.assistant.pending = false; this.post({ type: 'message/patch', id: this.assistant.id, segments: [], pending: false }); }
+            this.post({ type: 'chat/running', running: false });
+            if (this.sendAttempted) await this.persist().catch(() => {});
+            if (!continuation && !imageResult && !remoteCommandId && !this.sendAttempted && this.draftRevision === draftRevision) {
+                this.updateDraft(text, attachments);
+                this.post({ type: 'editorSession/mode', conversationId: this.data.conversationId, cwd: this.data.cwd, draft: this.data.draft });
+            }
+            throw error;
+        }
+        finally { this.sendInProgress = false; notifyRemoteChange(); }
+    }
+    /** Submit a command only to this owned conversation; result identity remains explicit through continuations. */
+    public async sendRemote(text: string, commandId: string, stillAuthorized?: () => boolean, image?: import('../chat/protocol').ChatComposerAttachment): Promise<void> {
+        if (stillAuthorized && !stillAuthorized()) throw new Error('STALE_TARGET');
+        if (this.remoteCommand || this.busy || this.sendInProgress || this.cancelling) throw new Error('UNRESOLVED_TASK');
+        this.remoteCommand = commandId;
+        try { await this.submitOwned(text, image ? [image] : undefined, false, undefined, commandId, stillAuthorized); }
+        catch (error) { this.remoteOutcome ??= { commandId, status: 'unknown', text: '' }; throw error; }
+    }
+    /** Return a persisted context epoch; reset/history replacement rotates it and invalidates remote targets. */
+    public remoteTarget(): string { return this.data.conversationId + ':' + (this.data.remoteTargetEpoch ?? 'initial'); }
+    /** Confirm model and process capabilities without starting an unrelated or hidden CLI turn. */
+    public remoteReady(): boolean {
+        const [providerId, ...parts] = this.data.settings.normalModel.split('/');
+        return !this.closed && !this.restarting && !this.cancelling && (!!this.cli?.isRunning() || this.stoppedRemoteTarget === this.remoteTarget()) && !!parts.length
+            && this.manager.getProvider(providerId)?.enabled !== false && this.manager.isModelEnabled(this.manager.getProviderModel(providerId, parts.join('/')));
+    }
+    /** Report only this conversation's sends, continuations and scheduled work for remote status. */
+    public remoteBusy(): boolean { return !this.closed && (this.isBusy() || this.wakeupQueue.length > 0 || !!this.continuationTimer || this.recovery.hasPendingRecovery()); }
+    /** Mirror this independent chat's own composer state; sibling runtimes are not consulted. */
+    public remoteRunID(): string { return this.closed || !this.busy ? '' : this.composerRunId }
+    /** Report send preparation and process transitions before an actual generation token exists. */
+    public remotePreparing(): boolean { return this.sendInProgress || !!this.cancelling || !!this.starting || this.restarting; }
+    /** Restart this idle independent CLI, preserving the session and leaving sibling processes untouched. */
+    public async restartRemote(stillCurrent: () => boolean): Promise<void> {
+        if (!stillCurrent() || this.remoteBusy() || this.remoteWaitingApproval() || this.relay.inFlight ||
+            (await import('../setup/gate')).isCliUpdateInProgress() || !stillCurrent() || this.remoteBusy()) throw new Error('BUSY');
+        this.restarting = true;
+        try {
+            await this.startCli(false, stillCurrent);
+            if (!this.cli?.isRunning()) throw new Error('TARGET_UNAVAILABLE');
+            this.stoppedRemoteTarget = '';
+        } finally { this.restarting = false; notifyRemoteChange(); }
+    }
+    /** Return input from this conversation's active composer turn only. */
+    public remoteComposerInput(): string { return this.remoteRunID() ? this.composerInput : ''; }
+    /** Reuse the local stop flow after checking the exact run and binding. */
+    public async stopRemote(stillCurrent: () => boolean): Promise<void> {
+        if (!stillCurrent()) throw new Error('STALE_TARGET');
+        await this.cancel(true);
+    }
+    /** Return only completed local logical runs, never intermediary automatic turns. */
+    public runCompletions() { return this.notificationRuns.pending(); }
+    /** Clear a run after durable host-journal persistence. */
+    public acknowledgeRun(id:string):void { this.notificationRuns.acknowledge(id); }
+    /** Expose only a safe wait flag; remote clients cannot approve or inspect tool parameters. */
+    public remoteWaitingApproval(): boolean { return this.remotePermissionWait || this.permissions.size > 0; }
+    /** Expose only this live parallel conversation's actual AskUserQuestion requests. */
+    public remoteQuestions() { return remoteQuestions(this); }
+    /** Distinguish bounded question snapshots from complete absence when cancelling queued mail. */
+    public questionsComplete(): boolean { return questionsComplete(this); }
+    /** Use the same atomic pending request for local and remote answers. */
+    public answerRemoteQuestion(id: string, selections: unknown, notes?: unknown): Promise<void> { return answerQuestion(this,id,selections,notes); }
+    /** Consume one pending question and write answers/annotations to its current original adapter. */
+    private async answerQuestionLocally(requestId: string, answers: Record<string,string>, notes?: string, confirmed = false): Promise<void> {
+        const input = this.permissions.get(requestId);
+        if (!input || !this.adapter || this.closed) { if (confirmed) throw new Error('QUESTION_EXPIRED'); return; }
+        this.permissions.delete(requestId); removeQuestion(this,requestId); notifyRemoteChange();
+        const response = {behavior:'allow' as const,updatedInput:questionUpdatedInput(input,answers,notes)};
+        if (confirmed) await this.adapter.respondToToolPermissionConfirmed(requestId,response);
+        else this.adapter.respondToToolPermission(requestId,response);
+    }
+    /** Expose only current-turn names while this exact parallel runtime is active. */
+    public remoteToolNames(): string[] { return recentToolNames(this.data.messages, !this.closed && this.busy); }
+    /** Return the command that still owns this runtime's result slot. */
+    public previousRemoteCommand(): string | undefined { return this.remoteCommand; }
+    /** Release only the saved/superseded command; ignore late acknowledgements for a previous turn. */
+    public acknowledgeRemote(commandId: string, superseded = false): void {
+        if (this.remoteCommand === commandId && (superseded || this.remoteOutcome?.commandId === commandId)) { this.remoteOutcome = undefined; this.remoteCommand = undefined; }
+    }
+    /** Send only the admitted epoch; storage/CLI waits never let a cancelled operation reach stdin. */
+    private async sendOwned(text: string, attachments?: import('../chat/protocol').ChatComposerAttachment[], continuation = false, imageResult?: { scope: ImageScope; task: ImageTask }, remoteCommandId?: string, epoch = this.sendEpoch, stillAuthorized?: () => boolean): Promise<void> {
+        /** Check both cancellation and the exact remote grant after preparation and before writing to stdin. */
+        const current = () => { if (stillAuthorized && !stillAuthorized()) throw new Error('STALE_TARGET'); return !this.closed && epoch === this.sendEpoch; };
         if ((await import('../setup/gate')).isCliUpdateInProgress()) throw new Error('CLI update in progress; send again after restart');
+        if (!current()) return;
         if (this.restarting) throw new Error('CLI restart in progress');
         if (this.closed || this.busy) throw new Error('会话忙碌或已关闭');
         if (!text.trim() && !attachments?.length) return;
         const prompt = buildPromptWithAttachments(text, attachments); if (!continuation) this.flowPaused = false;
         const displaySegments = imageResult ? undefined : await buildUserDisplaySegments(prompt, attachments);
+        if (!current()) return;
         if (imageResult) {
-            await this.ensureCli(); if (this.closed) return;
-            const current = await this.imageTaskScope();
-            if (current.id !== imageResult.scope.id || current.cwd !== imageResult.scope.cwd || this.imageDeliveryBusy() || !this.imageReceipts) throw new Error('IMAGE_RESULT_DEFERRED');
+            await this.ensureCli(); if (!current()) return;
+            const imageScope = await this.imageTaskScope();
+            if (!current() || imageScope.id !== imageResult.scope.id || imageScope.cwd !== imageResult.scope.cwd || this.imageDeliveryBusy(true) || !this.imageReceipts) throw new Error('IMAGE_RESULT_DEFERRED');
             if (!await this.imageReceipts.claim(imageResult.scope, imageResult.task)) throw new Error('IMAGE_RESULT_ALREADY_DELIVERED');
+            if (!current()) return;
             const latest = await this.imageTaskScope();
-            if (latest.id !== imageResult.scope.id || latest.cwd !== imageResult.scope.cwd || this.imageDeliveryBusy()) throw new Error('IMAGE_RESULT_DELIVERY_CHANGED');
+            if (!current() || latest.id !== imageResult.scope.id || latest.cwd !== imageResult.scope.cwd || this.imageDeliveryBusy(true)) throw new Error('IMAGE_RESULT_DELIVERY_CHANGED');
         }
         const user: ChatMessage = imageResult ? imageResultMessage(imageResult.task, this.manager.getResolvedUiLanguage(), this.data.cwd)
-            : { id: randomUUID(), role: 'user', text: prompt, segments: displaySegments!, createdAt: Date.now() };
+            : { id: randomUUID(), role: 'user', text: prompt, segments: displaySegments!, createdAt: Date.now(), ...(remoteCommandId ? { remoteCommandId } : {}) };
         const existing = imageResult ? this.data.messages.findIndex(message => message.id === user.id) : -1;
         if (existing >= 0) this.data.messages.splice(existing, 1);
         this.data.messages.push(user); this.post({ type: 'message/append', message: user });
-        this.assistant = { id: randomUUID(), role: 'assistant', segments: [], createdAt: Date.now(), pending: true };
+        const activeRemoteCommand = remoteCommandId ?? ((continuation || imageResult) && !this.remoteOutcome ? this.remoteCommand : undefined);
+        this.assistant = { id: randomUUID(), role: 'assistant', segments: [], createdAt: Date.now(), pending: true, ...(activeRemoteCommand ? { remoteCommandId: activeRemoteCommand } : {}) };
         this.data.messages.push(this.assistant); this.post({ type: 'message/append', message: this.assistant });
         if (!imageResult) {
-            try { await this.ensureCli(); }
-            catch (error) { await this.cancel(); throw error; }
-            if (this.closed) return;
+            await this.ensureCli();
+            if (!current()) return;
         }
         this.recoveryIdentity = this.recovery.beginTurn({ turnId: randomUUID(), sessionId: this.data.cliSessionId ?? '', cliInstanceId: String(this.generation), route: 'normal', originalPrompt: prompt, deliveryState: 'not_sent' });
+        if (!continuation && !imageResult && !remoteCommandId) this.notificationRuns.begin(this.remoteTarget());
         this.busy = true; this.turnFinished = false; this.turnFailed = false; this.relay.active = true;
         const requestGeneration = this.generation, requestSessionId = this.data.cliSessionId;
-        if (!imageResult) this.data.draft = { text: '', attachments: [] };
         this.data.lastRunState = 'running'; await this.persist();
-        if (this.closed || requestGeneration !== this.generation || (imageResult && requestSessionId !== this.data.cliSessionId)) return;
+        if (!current() || requestGeneration !== this.generation || (imageResult && requestSessionId !== this.data.cliSessionId)) return;
+        this.composerInput = continuation || imageResult ? '' : text;
         this.post({ type: 'chat/running', running: true });
         this.relay.compactionFailures.reset(this.data.cliSessionId ?? '');
-        try { await this.adapter!.sendUserMessage(prompt); } catch (error) { await this.cancel(); throw error; }
+        this.sendAttempted = true;
+        await this.adapter!.sendUserMessage(prompt);
     }
     /**
-     * Merge CLI public events into this panel, rejecting stale process generations at the subscription.
+     * Merge CLI events and publish tool results to their original message, rejecting stale process generations.
      * Native compaction requires an explicit result and never invents summary text or token measurements.
      * Silent notifications cannot reopen completed messages; background patches preserve omitted state.
+     * Browser MCP skips only this extension's duplicate confirmation; native VS Code checks and question dialogs remain.
      * @param event Parsed event emitted by this conversation's current CLI process.
      */
     private async onEvent(event: ParsedCliEvent): Promise<void> {
         if (event.type === 'session/init') {
+            const previousSessionId = this.data.cliSessionId;
             if (getImageService()) await imageScope(this.data.cwd, this.data.conversationId, event.sessionId, this.data.title).catch(() => {});
             if (!this.data.cliSessionId) this.relay.usageRegistry.bindInitialSession(this.data.conversationId, event.sessionId);
             this.data.cliSessionId = event.sessionId; this.relay.sessionId = event.sessionId;
             if (this.recoveryIdentity) this.recoveryIdentity = this.recovery.bindSession(this.recoveryIdentity, event.sessionId) ?? this.recoveryIdentity;
-            await this.persist();
+            if (previousSessionId !== event.sessionId) await this.persist();
         }
         if (event.type === 'segments' && event.segments.length > 0 && this.assistant) {
+            const currentSegments: ChatSegment[] = [];
             for (const segment of event.segments) {
                 this.bindSegmentUsage(segment, true);
                 if (segment.tool) {
@@ -409,9 +633,20 @@ export class EditorChatRuntime {
                     if (filePath && !this.closed) void this.opener.observeToolUse({ toolName: segment.tool.name, filePath });
                 }
                 const index = segment.id ? this.assistant.segments.findIndex(item => item.id === segment.id && item.requestId === segment.requestId) : -1;
+                if (index < 0 && segment.kind === 'tool' && segment.id) {
+                    const owner = this.data.messages.find(message => message.role === 'assistant' && message.id !== this.assistant!.id && message.segments.some(item => item.id === segment.id && item.requestId === segment.requestId));
+                    if (owner) {
+                        const ownedIndex = owner.segments.findIndex(item => item.id === segment.id && item.requestId === segment.requestId);
+                        owner.segments[ownedIndex] = segment;
+                        this.post({ type: 'message/patch', id: owner.id, segments: [segment], pending: owner.pending === true, append: true });
+                        continue;
+                    }
+                }
                 if (index >= 0) this.assistant.segments[index] = segment; else this.assistant.segments.push(segment);
+                currentSegments.push(segment);
             }
-            this.post({ type: 'message/patch', id: this.assistant.id, segments: event.segments, pending: this.busy && this.assistant.pending === true, append: true });
+            if (currentSegments.length) this.post({ type: 'message/patch', id: this.assistant.id, segments: currentSegments, pending: this.busy && this.assistant.pending === true, append: true });
+            if (event.segments.some(segment => segment.kind === 'tool')) notifyRemoteChange();
         }
         if (event.type === 'backgroundTasks/snapshot' || event.type === 'backgroundTasks/update') this.updateBackgroundTasks(event);
         if (event.type === 'compact/status') {
@@ -424,15 +659,23 @@ export class EditorChatRuntime {
         if (event.type === 'api/retry' && this.recoveryIdentity) this.recovery.onCliApiRetry(this.recoveryIdentity, { status: event.errorStatus, code: event.errorCode });
         if (event.type === 'error') { this.turnFailed = true; this.post({ type: 'message/error', error: event.message }); }
         if (event.type === 'tool/permissionRequest') {
+            this.remotePermissionWait = true; notifyRemoteChange();
+            try {
             if (event.toolName === 'AskUserQuestion') {
                 this.permissions.set(event.requestId, event.input);
+                const adapter = this.adapter, generation = this.generation, target = this.remoteTarget();
+                registerQuestion(this,event.requestId,event.input,
+                    () => !this.closed && this.adapter===adapter && this.generation===generation && this.remoteTarget()===target && this.permissions.has(event.requestId),
+                    (answers,notes) => this.answerQuestionLocally(event.requestId,answers,notes,true),
+                    () => this.post({type:'askUser/closed',requestId:event.requestId}));
                 this.post({ type: 'askUser/request', requestId: event.requestId, route: 'normal', questions: (event.input as { questions: import('../chat/protocol').AskUserQuestionItem[] }).questions });
-            } else if (JSON.parse(this.applied || '{}').permissionMode === 'bypassPermissions') this.adapter?.respondToToolPermission(event.requestId, { behavior: 'allow', updatedInput: event.input });
+            } else if (isBuiltinBrowserPermissionTool(event.toolName) || JSON.parse(this.applied || '{}').permissionMode === 'bypassPermissions') this.adapter?.respondToToolPermission(event.requestId, { behavior: 'allow', updatedInput: event.input });
             else {
                 const generation = this.generation;
                 const allow = await vscode.window.showWarningMessage(`${this.data.title}: ${event.toolName}\n${JSON.stringify(event.input).slice(0, 2000)}`, { modal: true }, 'Allow once');
                 if (!this.closed && generation === this.generation) this.adapter?.respondToToolPermission(event.requestId, allow ? { behavior: 'allow', updatedInput: event.input } : { behavior: 'deny', message: 'Not approved' });
             }
+            } finally { this.remotePermissionWait = false; notifyRemoteChange(); }
         }
         if ((event.type === 'done' || event.type === 'segments') && event.turnFinished) { this.turnFinished = true; this.turnFailed ||= event.turnResult?.isError === true; }
         await this.finishTurn();
@@ -468,18 +711,44 @@ export class EditorChatRuntime {
         this.post({ type: 'chat/running', running: false }); await this.persist();
         if (this.recoveryIdentity) this.recovery.onCliTurnFinished(this.recoveryIdentity, this.turnFailed);
         const wakeup = this.wakeupQueue.shift();
-        if (wakeup && !this.closed) { await this.send(wakeup); return; }
-        if (!this.flowPaused && !this.turnFailed && !this.recovery.hasPendingRecovery() && this.continuation.consume() && this.service.hasActiveWorkflow() && !this.service.isWorkflowCompleted()) {
-            this.continuationTimer = setTimeout(() => { if (!this.closed && !this.busy && !this.flowPaused) void this.send(this.service.buildContinuePrompt(), undefined, true).catch(error => this.post({ type: 'toast', level: 'error', text: String(error) })); }, 500);
+        if (!wakeup && !this.flowPaused && !this.turnFailed && !this.recovery.hasPendingRecovery() && this.continuation.consume() && this.service.hasActiveWorkflow() && !this.service.isWorkflowCompleted()) {
+            if (this.continuationTimer) clearTimeout(this.continuationTimer);
+            this.continuationTimer = setTimeout(() => { this.continuationTimer = undefined; if (!this.closed && !this.busy && !this.flowPaused) void this.send(this.service.buildContinuePrompt(), undefined, true).catch(error => this.post({ type: 'toast', level: 'error', text: String(error) })); }, 500);
         }
+        if (this.remoteCommand && !this.remoteOutcome && !this.continuationTimer && !this.recovery.hasPendingRecovery()) {
+            const text = this.assistant?.segments.filter(segment => segment.kind === 'markdown' && !segment.thinking).map(segment => segment.text ?? '').join('\n') ?? '';
+            this.remoteOutcome = { commandId: this.remoteCommand, status: this.turnFailed ? 'failed' : 'succeeded', text, finalReply: finalAssistantText(this.assistant) };
+            notifyRemoteChange();
+        }
+        if (!this.continuationTimer && !this.recovery.hasPendingRecovery()) this.notificationRuns.end(this.turnFailed ? 'failed' : 'succeeded', finalAssistantText(this.assistant));
+        if (wakeup && !this.closed) await this.send(wakeup);
     }
-    /** Stop only this process and its continuations, preserving history for explicit recovery. */
-    public async cancel(): Promise<void> {
+    /** Invalidate admitted/queued sends immediately; stop only this runtime and serialize its final checkpoint. */
+    public cancel(reportCancellation = false): Promise<void> {
+        this.sendEpoch++;
+        if (this.cancelling) return this.cancelling;
+        const target = this.remoteTarget();
+        const operation = this.cancelOwned(reportCancellation).then(() => {
+            // Both the local and remote stop buttons can lazily resume this same confirmed-stopped target.
+            if (reportCancellation && !this.closed && this.remoteTarget() === target) this.stoppedRemoteTarget = target;
+        }).finally(() => {
+            if (this.cancelling === operation) this.cancelling = undefined;
+            notifyRemoteChange();
+        });
+        this.cancelling = operation;
+        return operation;
+    }
+    /** Apply cancellation after invalidation, preserving authoritative stop evidence and visible terminal state. */
+    private async cancelOwned(reportCancellation: boolean): Promise<void> {
         this.recovery.cancelRecovery('editor cancel');
-        this.flowPaused = true; if (this.continuationTimer) clearTimeout(this.continuationTimer);
+        this.flowPaused = true; if (this.continuationTimer) clearTimeout(this.continuationTimer); this.continuationTimer = undefined;
         this.continuation.cancel('editor cancel'); await this.stopProcess(); this.busy = false; this.background.clear();
+        if (reportCancellation) this.notificationRuns.end('cancelled');
+        else this.notificationRuns.unknown();
         this.data.lastRunState = 'interrupted'; if (this.assistant) this.assistant.pending = false;
-        await this.persist(); this.post({ type: 'chat/running', running: false });
+        if (this.remoteCommand && !this.remoteOutcome) this.remoteOutcome = { commandId: this.remoteCommand, status: 'cancelled', text: '' };
+        this.post({ type: 'chat/running', running: false });
+        await this.persist();
     }
     /** 在本会话保存重启过程记录，不提交用户消息、不覆盖已有 assistant 回复。 */
     private async appendRestartNotice(text: string): Promise<void> {
@@ -537,11 +806,11 @@ export class EditorChatRuntime {
         finally { this.restarting = false; }
     }
     /** Report whether switching this host to another conversation would interrupt active work. */
-    public isBusy(): boolean { return this.busy || this.background.size > 0 || !!this.starting || this.restarting; }
+    public isBusy(): boolean { return this.busy || this.sendInProgress || !!this.cancelling || !!this.initialization || this.background.size > 0 || !!this.starting || this.restarting; }
 
     /** Defer result delivery until the entire owned CLI turn, recovery and compaction have settled. */
-    private imageDeliveryBusy(): boolean {
-        return this.closed || this.isBusy() || this.relay.inFlight > 0 || this.permissions.size > 0 || this.recovery.hasPendingRecovery();
+    private imageDeliveryBusy(ownSend = false): boolean {
+        return this.closed || this.busy || (!ownSend && this.sendInProgress) || this.background.size > 0 || !!this.starting || this.restarting || this.relay.inFlight > 0 || this.permissions.size > 0 || this.recovery.hasPendingRecovery();
     }
     /** Send a terminal image result as a user continuation once, without clearing drafts or targeting another history. */
     private async appendImageResult(scope: ImageScope, task: ImageTask): Promise<boolean> {
@@ -565,40 +834,60 @@ export class EditorChatRuntime {
     private imageTaskScope(): Promise<ImageScope> {
         return imageScope(this.data.cwd, this.data.conversationId, this.data.cliSessionId, this.data.title);
     }
-    /** Route UI operations to this host; help and global image settings do not join task/settings queues. */
+    /** Keep unsubmitted text only in memory; bypass disk/settings queues without notifying remote observers. */
+    private updateDraft(text: unknown, attachments: unknown): void {
+        this.draftRevision++;
+        this.data.draft = { text: typeof text === 'string' ? text : '', attachments: Array.isArray(attachments) ? attachments : [] };
+    }
+    /** Route UI operations; drafts and cancellation bypass queues and cancelled queued sends cannot restart work. */
     public async receive(message: WebviewToExtension | Record<string, any>): Promise<void> {
         if (this.closed) return;
         const m = message as Record<string, any>;
+        if (m.type === 'editorHistory/older' || m.type === 'editorHistory/latest') { this.showHistoryPage(m.type === 'editorHistory/latest'); return; }
+        if (m.type === 'webview/ready') { await this.ready(); return; }
         if (m.type.startsWith('imageGeneration/')) { await receiveImageMessage(this.data.conversationId, m as ImageWebviewRequest); return; }
+        if (m.type.startsWith('remoteOffice/')) {
+            const target = this.remoteTarget();
+            await (await import('../remoteWorkspace/entry')).receiveRemoteOffice(this.panelInstanceId,
+                m as import('../remoteWorkspace/officeProtocol').RemoteOfficeRequest,
+                { cwd: this.data.cwd, chatArea: 'parallel', conversationId: this.data.conversationId }, response => this.post(response),
+                () => !this.closed && this.remoteTarget() === target); return;
+        }
         if (m.type === 'help/open') { await vscode.commands.executeCommand(COMMANDS.openHelp); return; }
         if (m.type === 'askUser/answers') {
-            const input = this.permissions.get(m.requestId); if (!input) return;
-            this.permissions.delete(m.requestId); this.adapter?.respondToToolPermission(m.requestId, { behavior: 'allow', updatedInput: { ...input as object, answers: m.answers, notes: m.notes } }); return;
+            await this.answerQuestionLocally(m.requestId,m.answers,m.notes); return;
         }
-        if (m.type === 'user/cancel') { await this.cancel(); return; }
-        const work = this.settingsQueue.then(async () => { if (!this.closed) await this.dispatch(m); });
+        if (m.type === 'editorSession/draft') { this.updateDraft(m.text, m.attachments); return; }
+        if (m.type === 'user/cancel') { await this.cancel(true); return; }
+        const sendEpoch = this.sendEpoch;
+        const work = this.settingsQueue.then(async () => {
+            if (m.type !== 'webview/ready' && m.type !== 'user/send' && this.initialization) await this.initialization;
+            if (!this.closed && (m.type !== 'user/send' || sendEpoch === this.sendEpoch)) await this.dispatch(m);
+        });
         this.settingsQueue = work.catch(() => {}); await work;
     }
     /** Resolve native history from this conversation's saved CLI configuration, not the focused view. */
     private historyConfigDir(): string {
         return this.data.cliConfigDir || new ChatCliConfigService(this.manager).getConfig(this.data.cwd).cliEnv.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
     }
-    /** Archive the current context before replacing it within this same editor tab. */
+    /** Archive committed history without serializing the unsent in-memory draft. */
     private async archiveContext(): Promise<void> {
         const directory = path.join(await this.store.resolveDirectory(), 'archive');
         await fs.mkdir(directory, { recursive: true });
         if ((await fs.lstat(directory)).isSymbolicLink()) throw new Error('Archive directory symlink rejected');
-        await fs.writeFile(path.join(directory, `${randomUUID()}.json`), JSON.stringify(this.data), { flag: 'wx', mode: 0o600 });
+        await fs.writeFile(path.join(directory, `${randomUUID()}.json`), JSON.stringify({ ...this.data, draft: undefined }), { flag: 'wx', mode: 0o600 });
     }
     /** Start fresh in the current tab, retaining its settings and preserving the old history archive. */
     private async newChat(): Promise<void> {
-        await this.cancel(); await this.archiveContext();
+        if (this.closed) return;
+        cancelOfficeDialog(this.panelInstanceId);
+        await this.cancel(); await this.archiveContext(); this.data.remoteTargetEpoch = randomUUID();
         await resetImageIdentity(this.data.cwd, this.data.conversationId);
         this.relay.usageRegistry.clearRequestUsageBindings(); this.latestUsage = undefined;
         this.data.cliSessionId = undefined; this.data.messages = []; this.assistant = undefined;
         this.data.draft = { text: '', attachments: [] }; this.data.title = 'Chat'; this.panel.title = this.data.title;
         this.service.clear(); this.data.lastRunState = 'idle';
-        await this.persist(); await this.ensureCli(); await this.ready();
+        await this.persist(); await this.ensureCli(); await this.ready(true);
     }
     /** Load even the currently selected native history, publish it before CLI startup and never replay a task. */
     private async resumeNativeHistory(sessionId: string): Promise<void> {
@@ -614,7 +903,8 @@ export class EditorChatRuntime {
         const messages = await parseSessionJsonl(file, { strict: true }); const title = await extractSessionTitle(file) || 'Chat';
         if (this.data.cliSessionId === sessionId) this.relay.usageRegistry.restoreSegmentUsage(sessionId, messages, this.data.messages);
         if (this.closed) return;
-        await this.cancel(); await this.archiveContext();
+        cancelOfficeDialog(this.panelInstanceId);
+        await this.cancel(); await this.archiveContext(); this.data.remoteTargetEpoch = randomUUID();
         await resetImageIdentity(this.data.cwd, this.data.conversationId);
         this.relay.usageRegistry.clearRequestUsageBindings(); this.latestUsage = undefined;
         this.relay.usageRegistry.bindInitialSession(this.data.conversationId, sessionId);
@@ -623,20 +913,47 @@ export class EditorChatRuntime {
         this.service.clear(); this.data.lastRunState = 'idle';
         await this.persist(); await this.ready(true); await this.ensureCli();
     }
+    /** Clear only this conversation's scheduled continuation and circuit breaker before replacing its workflow. */
+    private resetTaskFlowContinuation(reason: string): void {
+        this.flowPaused = true;
+        if (this.continuationTimer) clearTimeout(this.continuationTimer);
+        this.continuationTimer = undefined;
+        this.continuation.cancel(reason);
+        this.continuation.resetMissingToolCounter(reason);
+    }
+    /** Prepare this conversation's task-flow draft using the same menu rules as the right main chat; never submit it. */
+    private async openTaskFlow(): Promise<void> {
+        const target = this.remoteTarget();
+        await openTaskFlowMenu({
+            service: this.service,
+            texts: this.service.getTexts(),
+            isCurrent: () => !this.closed && this.remoteTarget() === target,
+            fill: async text => {
+                this.updateDraft(text, this.data.draft?.attachments ?? []);
+                this.post({ type: 'composer/fill', text, focus: true });
+            },
+            choose: (message, ...choices) => vscode.window.showInformationMessage(message, ...choices),
+            reset: reason => this.resetTaskFlowContinuation(reason)
+        });
+    }
     /** Serialize settings and sends; every saved setting belongs only to this conversation. */
     private async dispatch(m: Record<string, any>): Promise<void> {
         if ((await import('../setup/gate')).isCliUpdateInProgress()) throw new Error('CLI update in progress');
         const settings = this.data.settings;
+        /** Recheck each submitted identity against the same catalog policy used by all three picker lists. */
         const modelKey = (selection: any): string => {
             if (!selection) return '';
-            if (typeof selection.providerId !== 'string' || typeof selection.modelId !== 'string' || !this.manager.isModelEnabled(this.manager.getProviderModel(selection.providerId, selection.modelId))) throw new Error('Invalid model selection');
+            if (typeof selection.providerId !== 'string' || typeof selection.modelId !== 'string') throw new Error('Invalid model selection');
+            const provider = this.manager.getProvider(selection.providerId);
+            const model = provider?.models.find(item => item.modelId === selection.modelId);
+            if (!provider || !model || !isSelectableModel(provider, model)) throw new Error('Invalid model selection');
             return `${selection.providerId}/${selection.modelId}`;
         };
         switch (m.type) {
             case 'request/retry': if (m.identity) this.recovery.retryManually(m.identity); return;
             case 'webview/ready': await this.ready(); return;
             case 'user/send': await this.send(String(m.text ?? ''), m.attachments); return;
-            case 'editorSession/draft': this.data.draft = { text: String(m.text ?? ''), attachments: Array.isArray(m.attachments) ? m.attachments : [] }; await this.persist(); return;
+            case 'editorSession/draft': this.updateDraft(m.text, m.attachments); return;
             case 'editorSession/reset': {
                 if (this.busy) throw new Error('Stop the current task before resetting context');
                 if (!await vscode.window.showWarningMessage('Reset context in this editor? History will be archived; other windows are unaffected.', { modal: true }, 'Reset')) return;
@@ -691,12 +1008,7 @@ export class EditorChatRuntime {
                 }
                 this.post({ type: 'composer/clipboardImagesResult', results }); return;
             }
-            case 'taskFlow/open': {
-                const action = await vscode.window.showQuickPick(['开始 / Start', '继续 / Continue', '清除 / Clear'], { title: this.data.title });
-                if (action?.startsWith('清除')) { this.flowPaused = true; this.continuation.cancel(); this.service.clear(); }
-                else if (action?.startsWith('继续')) { this.flowPaused = false; await this.send(this.service.buildContinuePrompt(), undefined, true); }
-                else if (action) this.post({ type: 'composer/fill', text: '@llsccai-task ', focus: true }); return;
-            }
+            case 'taskFlow/open': await this.openTaskFlow(); return;
             case 'taskFlow/retryCreate': await this.send(this.service.retryWorkflowCreation()); return;
             case 'user/resend': {
                 const original = this.data.messages.find(item => item.id === m.id && item.role === 'user');
@@ -713,6 +1025,7 @@ export class EditorChatRuntime {
     /** Drain admitted operations before stopping an active process; never replay interrupted prompts. */
     public async prepareCliUpdate(): Promise<boolean> {
         await this.settingsQueue;
+        await this.initialization?.catch(() => {});
         await this.starting?.catch(() => {});
         if (this.closed || !this.cli?.isRunning()) return false;
         this.wakeupQueue.length = 0;
@@ -723,15 +1036,24 @@ export class EditorChatRuntime {
         if (this.closed) return;
         this.overrideCliPath = cliPath; await this.ensureCli(true); await this.ready();
     }
-    /** Close stops owned HTTP/tool admission immediately; await process shutdown before unlocking history. */
+    /** Release the guide subscription when the page detaches without stopping the conversation. */
+    public detachOfficeGuide(): void {
+        this.releaseOfficeGuide?.();
+        this.releaseOfficeGuide = undefined;
+    }
+
+    /** Close stops owned HTTP/tool admission and guide updates; await process shutdown before unlocking history. */
     public close(): Promise<void> {
         if (this.closePromise) return this.closePromise;
-        this.closed = true; this.httpTools.dispose(); this.imageSubscription.dispose(); clearInterval(this.checkpoint); this.recovery.dispose(); this.flowPaused = true; this.continuation.disposeAll(); this.wakeups.dispose(); this.wakeupQueue.length = 0;
+        this.detachOfficeGuide();
+        this.closed = true; this.providerSubscription?.dispose(); cancelOfficeDialog(this.panelInstanceId); this.releaseRemoteRuntime?.(); this.httpTools.dispose(); this.imageSubscription.dispose(); clearInterval(this.checkpoint); this.recovery.dispose(); this.flowPaused = true; this.continuation.disposeAll(); this.wakeups.dispose(); this.wakeupQueue.length = 0;
         for (const requestId of this.permissions.keys()) this.adapter?.respondToToolPermission(requestId, { behavior: 'deny', message: 'Editor conversation closed', interrupt: true });
         if (this.continuationTimer) clearTimeout(this.continuationTimer);
         this.relay.abort();
         this.closePromise = (async () => {
             if (getImageService()) await getImageService()?.closing(await this.imageTaskScope()).catch(() => {});
+            await this.cancelling?.catch(() => {});
+            await this.initialization?.catch(() => {});
             await this.starting?.catch(() => {}); await this.stopProcess(); await this.settingsQueue; await this.events;
             this.data.lastRunState = this.busy || this.background.size ? 'interrupted' : 'closed';
             if (this.assistant) this.assistant.pending = false;

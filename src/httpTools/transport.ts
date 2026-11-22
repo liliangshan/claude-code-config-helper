@@ -19,7 +19,7 @@ export async function readHttpToolRequest(request: http.IncomingMessage): Promis
 }
 
 /** Forward once to the owned loopback relay; capability is transport-only, never supplied by the model. */
-export async function forwardHttpTool(endpoint: URL, name: string, args: Record<string, unknown>, capability?: string, bridge?: string): Promise<McpToolResult> {
+export async function forwardHttpTool(endpoint: URL, name: string, args: Record<string, unknown>, capability?: string, bridge?: string, timeoutMs = HTTP_TIMEOUT_MS + 10000): Promise<McpToolResult> {
     if (endpoint.protocol !== 'http:' || endpoint.hostname !== '127.0.0.1') throw new Error('HTTP_INVALID_RELAY');
     const body = JSON.stringify({ name, arguments: args, ...(bridge ? { bridge } : {}) });
     if (Buffer.byteLength(body) > HTTP_ENVELOPE_LIMIT) throw new Error('HTTP_TOOL_PAYLOAD_TOO_LARGE');
@@ -36,7 +36,7 @@ export async function forwardHttpTool(endpoint: URL, name: string, args: Record<
                 } catch { reject(new Error('HTTP_RELAY_REJECTED')); }
             });
         });
-        const timer = setTimeout(() => request.destroy(new Error('HTTP_RELAY_TIMEOUT')), HTTP_TIMEOUT_MS + 10000);
+        const timer = setTimeout(() => request.destroy(new Error('HTTP_RELAY_TIMEOUT')), timeoutMs);
         request.once('close', () => clearTimeout(timer)); request.on('error', () => reject(new Error('HTTP_RELAY_UNAVAILABLE'))); request.end(body);
     });
 }

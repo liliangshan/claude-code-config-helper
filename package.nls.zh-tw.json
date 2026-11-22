@@ -1,3 +1,4 @@
 {
-    "command.help.open.title": "開啟說明"
+    "command.help.open.title": "開啟說明",
+    "command.remoteWorkspace.open.title": "遠端工作區"
 }

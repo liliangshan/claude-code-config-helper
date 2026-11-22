@@ -1,3 +1,4 @@
 {
-    "command.help.open.title": "Ouvrir l’aide"
+    "command.help.open.title": "Ouvrir l’aide",
+    "command.remoteWorkspace.open.title": "Espace de travail distant"
 }

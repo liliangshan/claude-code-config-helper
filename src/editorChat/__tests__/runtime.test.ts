@@ -39,6 +39,38 @@ test('left user messages render before slow CLI startup and are not delayed by p
     } finally { ensure.mock.restore(); await runtime.close(); await fs.rm(cwd, { recursive: true, force: true }); }
 });
 
+/** An already-open independent conversation must reflect model toggles without saving settings or starting its CLI. */
+test('open independent model pickers follow the provider catalog and reject stale selections', async t => {
+    const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'editor-model-catalog-'));
+    const model = { modelId: 'vendor/m', displayName: 'Alias', enabled: true, isUserSelectable: true };
+    const provider = { id: 'p', name: 'Provider', enabled: true, models: [model] };
+    let changed: (() => void) | undefined;
+    const manager = { getResolvedUiLanguage: () => 'en', listProviders: () => [provider], getProvider: () => provider,
+        onDidChangeProviders(fn: () => void) { changed = fn; return { dispose() { changed = undefined; } }; } } as unknown as import('../../configManager').ConfigManager;
+    const data: EditorConversation = { version: 1, conversationId: randomUUID(), cwd, title: 'Picker', revision: 0, createdAt: 1, updatedAt: 1, messages: [], lastRunState: 'idle',
+        settings: { normalModel: 'p/vendor/m', taskFlowModel: '', compactionModel: '', reasoningEffort: 'auto', permissionMode: 'acceptEdits', subagentsEnabled: false, autoCompactEnabled: false, codePreviewEnabled: false, cacheTtl: 'default' } };
+    const store = new EditorConversationStore(cwd, data.conversationId); await store.acquire();
+    const messages: any[] = [];
+    const runtime = new EditorChatRuntime(data, store, { webview: { postMessage: async envelope => { messages.push(envelope.message); return true; } } }, manager, async () => {}, async () => {});
+    t.mock.method(ChatCliConfigService.prototype, 'getConfig', () => ({ cliPath: '/fixture' }) as any);
+    const saved = JSON.stringify(data.settings);
+    try {
+        await runtime.ready(); messages.length = 0;
+        for (const [providerEnabled, modelEnabled, visible] of [[true, false, true], [false, true, true], [true, true, false], [true, true, true]]) {
+            provider.enabled = providerEnabled; model.enabled = modelEnabled; model.isUserSelectable = visible;
+            changed!();
+            assert.equal(messages.length, 1); const snapshot = messages.pop(); assert.equal(snapshot.type, 'models/snapshot');
+            const eligible = providerEnabled && modelEnabled && visible;
+            for (const field of ['normalModels', 'taskFlowModels', 'compactionModels']) {
+                assert.deepEqual(snapshot[field].map((m: any) => m.modelId), eligible ? ['vendor/m'] : []);
+            }
+            if (!eligible) await assert.rejects(runtime.receive({ type: 'models/applyPair', normal: null, taskFlow: null, compaction: { providerId: 'p', modelId: 'vendor/m' } }), /Invalid model selection/);
+            assert.equal(JSON.stringify(data.settings), saved);
+        }
+    } finally { await runtime.close(); await fs.rm(cwd, { recursive: true, force: true }); }
+    assert.equal(changed, undefined);
+});
+
 /** Preserve the original real-child-process coverage for concurrent editor lifetimes. */
 test('parallel editor messages, settings, closing and resume do not affect another CLI', { timeout: 15000 }, async t => {
     const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'editor-cli-'));

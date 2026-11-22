@@ -81,6 +81,169 @@ async function fixture() {
     return { runtime, owned, data, store, state, button, posted, begin, feed, result, snapshot, update, close };
 }
 
+/** Remote question replies share the local pending request and await the original adapter's confirmed write. */
+test('parallel AskUserQuestion accepts remote selections once and closes the local dialog', async () => {
+    const f=await fixture();const replies:any[]=[];
+    f.owned.adapter={respondToToolPermissionConfirmed:async(id:string,response:unknown)=>{replies.push({id,response});},respondToToolPermission:(id:string,response:unknown)=>{replies.push({id,response});},dispose(){}};
+    try {
+        const input={questions:[{question:'Choose?',options:[{label:'A'},{label:'B'}]}]};
+        await f.owned.onEvent({type:'tool/permissionRequest',requestId:'local-ask',toolName:'AskUserQuestion',input});
+        const question=f.runtime.remoteQuestions()[0];assert.ok(question);
+        await f.runtime.answerRemoteQuestion(question.id,[{selected:[1]}],'notes');
+        assert.equal(replies.length,1);assert.deepEqual({...replies[0].response.updatedInput.answers},{'Choose?':'B'});
+        assert.deepEqual(replies[0].response.updatedInput.annotations,{'Choose?':{notes:'notes'}});
+        assert.ok(f.posted.some(message=>message.type==='askUser/closed'&&message.requestId==='local-ask'));
+        await f.runtime.receive({type:'askUser/answers',requestId:'local-ask',route:'normal',answers:{'Choose?':'A'}});
+        assert.equal(replies.length,1);assert.deepEqual(f.runtime.remoteQuestions(),[]);
+    } finally {await f.close();}
+});
+
+/** Left/editor browsers bypass only the extension's duplicate modal; unrelated tools still require confirmation. */
+test('independent browser permissions skip extension confirmation without approving other tools', async () => {
+    const f = await fixture();
+    const vscode = require('vscode') as typeof import('vscode');
+    const { BROWSER_TOOL_SCHEMAS, BROWSER_FULL_TOOL_PREFIX } = await import('../../browserTools/tools');
+    const previous = vscode.window.showWarningMessage;
+    const responses: Array<{ id: string; response: any }> = [];
+    let prompts = 0;
+    (vscode.window as any).showWarningMessage = async () => { prompts++; return undefined; };
+    f.owned.adapter = { respondToToolPermission: (id: string, response: unknown) => responses.push({ id, response }), dispose() {} };
+    f.owned.applied = JSON.stringify({ permissionMode: 'acceptEdits' });
+    try {
+        for (const [index, tool] of BROWSER_TOOL_SCHEMAS.entries()) {
+            const input = { url: 'https://example.invalid/', script: 'return page.title();' };
+            await f.owned.onEvent({ type: 'tool/permissionRequest', requestId: 'browser-' + index, toolName: BROWSER_FULL_TOOL_PREFIX + tool.name, input });
+            assert.equal(responses.at(-1)?.response.behavior, 'allow');
+            assert.equal(responses.at(-1)?.response.updatedInput, input);
+        }
+        assert.equal(prompts, 0);
+        for (const toolName of ['Bash', 'mcp__other__browser_open', 'mcp__llsccaiBrowser__browser_unknown']) {
+            await f.owned.onEvent({ type: 'tool/permissionRequest', requestId: toolName, toolName, input: {} });
+            assert.equal(responses.at(-1)?.response.behavior, 'deny');
+        }
+        assert.equal(prompts, 3);
+        assert.equal(f.data.settings.permissionMode, 'acceptEdits');
+        assert.equal(f.runtime.remoteWaitingApproval(), false);
+    } finally { (vscode.window as any).showWarningMessage = previous; await f.close(); }
+});
+
+/** Tool-name updates publish immediately, remain local to their runtime and clear on actual completion. */
+test('independent tool progress exposes names only and notifies without waiting for a checkpoint', async () => {
+    const f = await fixture(), other = await fixture();
+    const { onRemoteChange } = await import('../../remoteWorkspace/registry');
+    let changes = 0; const release = onRemoteChange(() => { changes++; });
+    try {
+        f.data.messages.unshift({ id: 'user', role: 'user', text: 'PRIVATE', segments: [], createdAt: 1 });
+        await f.owned.onEvent({ type: 'segments', segments: [{ id: 'tool-one', kind: 'tool', tool: { name: 'Read', status: 'running', input: { file_path: '/private' }, resultText: 'SECRET' } }] });
+        assert.deepEqual(f.runtime.remoteToolNames(), ['Read']); assert.deepEqual(other.runtime.remoteToolNames(), []); assert.ok(changes > 0);
+        const beforeResult = changes;
+        await f.owned.onEvent({ type: 'segments', segments: [{ id: 'tool-one', kind: 'tool', tool: { name: 'Read', status: 'success', resultText: 'Read output' } }] });
+        assert.ok(changes > beforeResult, 'A result for the same tool must publish before the next checkpoint');
+        const { visibleRecords } = await import('../../remoteWorkspace/service');
+        assert.equal(visibleRecords(f.data.messages).find(record => record.role === 'tool')?.toolResult, 'Read output');
+        await f.result(); assert.deepEqual(f.runtime.remoteToolNames(), []);
+        f.data.messages.push({ id: 'next-user', role: 'user', segments: [], createdAt: 2 }); f.begin();
+        assert.deepEqual(f.runtime.remoteToolNames(), []);
+        await f.owned.onEvent({ type: 'segments', segments: [{ id: 'tool-two', kind: 'tool', tool: { name: 'Bash', status: 'running' } }] });
+        assert.deepEqual(f.runtime.remoteToolNames(), ['Bash']);
+        await f.runtime.cancel(); assert.deepEqual(f.runtime.remoteToolNames(), []);
+    } finally { release(); await f.close(); await other.close(); }
+});
+
+/** A streamed explicit path must invalidate only its owning independent chat's transcript before results arrive. */
+test('independent path-only updates publish without exposing other tool inputs', async () => {
+    const f = await fixture(), other = await fixture();
+    const { onRemoteChange } = await import('../../remoteWorkspace/registry');
+    const { visibleRecords } = await import('../../remoteWorkspace/service');
+    let changes = 0; const release = onRemoteChange(() => { changes++; });
+    try {
+        await f.owned.onEvent({ type: 'segments', segments: [{ id: 'path-call', kind: 'tool', tool: { name: 'Edit', status: 'running', input: {} } }] });
+        const before = changes, id = visibleRecords(f.data.messages).find(record => record.role === 'tool')!.id;
+        await f.owned.onEvent({ type: 'segments', segments: [{ id: 'path-call', kind: 'tool', tool: { name: 'Edit', status: 'running', input: { file_path: '/work/parallel.ts', new_string: 'PRIVATE_CHANGE' } } }] });
+        const record = visibleRecords(f.data.messages).find(record => record.role === 'tool')!;
+        assert.ok(changes > before); assert.equal(record.id, id); assert.deepEqual(record.toolPaths, ['/work/parallel.ts']);
+        assert.equal(record.toolResult, undefined); assert.doesNotMatch(JSON.stringify(record), /PRIVATE_CHANGE/);
+        assert.equal(visibleRecords(other.data.messages).some(item => item.toolPaths?.length), false);
+    } finally { release(); await f.close(); await other.close(); }
+});
+
+/** Late result patches must update the original call rather than append a duplicate under a later turn. */
+test('late parallel tool results keep their original assistant ownership', async () => {
+    const f = await fixture();
+    try {
+        const original = f.owned.assistant;
+        await f.owned.onEvent({ type: 'segments', segments: [{ id:'old-call',requestId:'old-request',kind:'tool',tool:{name:'Read',status:'running'} }] });
+        await f.result();
+        f.data.messages.push({id:'new-user',role:'user',segments:[],createdAt:2});f.begin();
+        await f.owned.onEvent({ type: 'segments', segments: [{ id:'old-call',requestId:'old-request',kind:'tool',tool:{name:'Read',status:'success',resultText:'late result'} }] });
+        const { visibleRecords } = await import('../../remoteWorkspace/service');
+        const tools = visibleRecords(f.data.messages).filter(record=>record.role==='tool');
+        assert.equal(tools.length,1);assert.equal(tools[0].toolResult,'late result');
+        assert.equal(original.segments[0].tool.resultText,'late result');assert.equal(f.owned.assistant.segments.length,0);
+    } finally { await f.close(); }
+});
+
+/** Local completion metadata waits for the same authoritative result/background gates as the UI. */
+test('independent notification waits for background work and records explicit cancellation only after stop', async () => {
+    const f = await fixture();
+    try {
+        f.owned.notificationRuns.begin(f.runtime.remoteTarget());
+        await f.snapshot(['notification-background']);
+        await f.result();
+        assert.deepEqual(f.runtime.runCompletions(), []);
+        await f.update('notification-background', { status: 'completed' });
+        const events = f.runtime.runCompletions();
+        assert.equal(events.length, 1);
+        assert.equal(events[0].status, 'succeeded');
+        assert.equal(events[0].result, 'Finished');
+        f.runtime.acknowledgeRun(events[0].runId);
+        f.owned.notificationRuns.begin(f.runtime.remoteTarget());
+        Object.assign(f.owned.manager, { getProvider: () => ({enabled:true}), getProviderModel: () => ({}), isModelEnabled: () => true });
+        await f.runtime.cancel(true);
+        assert.equal(f.runtime.remoteRunID(), '');
+        assert.equal(f.runtime.remoteReady(), true, 'A completed local stop must allow a new remote turn on this target');
+        assert.equal(f.runtime.runCompletions()[0].status, 'cancelled');
+    } finally { await f.close(); }
+});
+
+/** A remote result must require the same CLI completion evidence and must not include visible thinking. */
+test('remote outcome waits for true completion and preserves command identity', async () => {
+ const f=await fixture();
+ try{
+  f.owned.remoteCommand='remote-fixture';
+  await f.owned.onEvent({type:'segments',segments:[{kind:'markdown',text:'PRIVATE_THINKING',thinking:{text:'PRIVATE_THINKING',complete:true}},{kind:'markdown',text:'Visible final result'}]});
+  await f.snapshot(['background']);await f.result();assert.equal(Boolean(f.runtime.remoteOutcome),false);
+  await f.update('background',{status:'completed'});
+  assert.equal(f.runtime.remoteOutcome?.commandId,'remote-fixture');assert.equal(f.runtime.remoteOutcome?.status,'succeeded');
+  assert.equal(f.runtime.remoteOutcome?.text,'Visible final result\nFinished');
+  assert.equal(f.runtime.remoteOutcome?.text.includes('PRIVATE_THINKING'),false);
+  assert.equal(f.runtime.remoteOutcome?.finalReply,'Visible final result\nFinished');
+  f.runtime.acknowledgeRemote('different');assert.ok(f.runtime.remoteOutcome);
+  f.runtime.acknowledgeRemote('remote-fixture');assert.equal(f.runtime.remoteOutcome,undefined);
+ }finally{await f.close();}
+});
+
+/** A queued local wakeup survives a remote turn and cannot overwrite its pending result receipt. */
+test('remote completion delivers queued local wakeups without workspace reservation errors', async t => {
+    const f = await fixture();
+    const delivered: string[] = [];
+    t.mock.method(f.runtime, 'send', async (text: string) => {
+        assert.equal(f.runtime.remoteOutcome?.commandId, 'remote-wakeup-fixture');
+        delivered.push(text);
+    });
+    try {
+        f.owned.remoteCommand = 'remote-wakeup-fixture';
+        f.owned.wakeupQueue.push('queued local wakeup');
+        await f.result();
+        assert.deepEqual(delivered, ['queued local wakeup']);
+        const outcome = JSON.stringify(f.runtime.remoteOutcome);
+        assert.equal(f.runtime.remoteOutcome?.status, 'succeeded');
+        await f.runtime.cancel();
+        assert.equal(JSON.stringify(f.runtime.remoteOutcome), outcome);
+        assert.equal(f.posted.some(message => message.type === 'toast'), false);
+    } finally { await f.close(); }
+});
+
 /** A completed turn must not revoke a still-running CLI's private relay capability. */
 test('completed left chat accepts late CLI messages without reopening the finished turn', async t => {
     const f = await fixture();

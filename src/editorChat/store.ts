@@ -15,7 +15,7 @@ export interface EditorSettings {
 /** Durable conversation, distinct from a panel instance and CLI process generation. */
 export interface EditorConversation {
     version: 1; conversationId: string; cwd: string; title: string; createdAt: number; updatedAt: number;
-    revision: number; cliSessionId?: string; cliConfigDir?: string; settings: EditorSettings;
+    revision: number; cliSessionId?: string; cliConfigDir?: string; remoteTargetEpoch?: string; settings: EditorSettings;
     messages: ChatMessage[]; draft?: { text: string; attachments: ChatComposerAttachment[] };
     lastRunState: 'idle' | 'running' | 'interrupted' | 'closed';
 }
@@ -72,15 +72,18 @@ export class EditorConversationStore {
         const directory = await this.resolveDirectory();
         const file = path.join(directory, 'meta.json');
         if ((await fs.lstat(file)).isSymbolicLink()) throw new Error('Session metadata symlink rejected');
+        const meta = await fs.stat(file);
+        if (!meta.isFile()) throw new Error('Invalid conversation metadata file');
         const value = validateConversation(JSON.parse(await fs.readFile(file, 'utf8')));
         if (value.conversationId !== this.id || await fs.realpath(value.cwd) !== await fs.realpath(this.cwd)) throw new Error('Session identity mismatch');
         return value;
     }
-    /** Serialize detached checkpoints and atomically replace only this conversation's metadata. */
+    /** Serialize once without transient drafts; validate identity and atomically commit before acknowledging success. */
     public save(value: EditorConversation): Promise<void> {
-        const snapshot = JSON.parse(JSON.stringify(value)) as EditorConversation;
-        validateConversation(snapshot);
-        if (snapshot.conversationId !== this.id) return Promise.reject(new Error('Wrong conversation store'));
+        validateConversation(value);
+        if (value.conversationId !== this.id) return Promise.reject(new Error('Wrong conversation store'));
+        const revision = value.revision;
+        const serialized = JSON.stringify({ ...value, draft: undefined });
         const operation = this.queue.then(async () => {
             if (!this.owner) throw new Error('Session ownership lost');
             const lock = JSON.parse(await fs.readFile(path.join(this.directory, 'runtime.lock'), 'utf8'));
@@ -89,11 +92,11 @@ export class EditorConversationStore {
             try {
                 if ((await fs.lstat(target)).isSymbolicLink()) throw new Error('Metadata symlink rejected');
                 const previous = validateConversation(JSON.parse(await fs.readFile(target, 'utf8')));
-                if (previous.revision >= snapshot.revision) throw new Error('Conversation revision conflict');
+                if (previous.revision >= revision) throw new Error('Conversation revision conflict');
             } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
             const file = path.join(this.directory, `${randomUUID()}.tmp`);
             const handle = await fs.open(file, 'wx', 0o600);
-            try { await handle.writeFile(JSON.stringify(snapshot)); await handle.sync(); } finally { await handle.close(); }
+            try { await handle.writeFile(serialized); await handle.sync(); } finally { await handle.close(); }
             try { await fs.rename(file, path.join(this.directory, 'meta.json')); } finally { await fs.rm(file, { force: true }); }
         });
         this.queue = operation.catch(() => {}); return operation;
@@ -117,6 +120,30 @@ export class EditorConversationStore {
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
         if (await fs.readFile(file, 'utf8') !== raw) throw new Error('Session owner changed');
         await fs.unlink(file);
+    }
+    /** Check one saved identity without parsing any histories or creating storage directories. */
+    public static async exists(cwd: string, id: string): Promise<boolean> {
+        assertConversationId(id);
+        let current = await fs.realpath(cwd);
+        try {
+            for (const component of ['.LLSOAI', 'editor-sessions', id, 'meta.json']) {
+                current = path.join(current, component);
+                if ((await fs.lstat(current)).isSymbolicLink()) throw new Error('Session storage symlink rejected');
+            }
+            return true;
+        } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
+    }
+    /** Inspect only other locked conversations for a duplicate CLI owner; never reload the selected history. */
+    public static async assertSessionAvailable(cwd: string, id: string, sessionId: string): Promise<void> {
+        const directory = path.join(await fs.realpath(cwd), '.LLSOAI', 'editor-sessions');
+        if ((await fs.lstat(directory)).isSymbolicLink()) throw new Error('Session list directory symlink rejected');
+        for (const name of await fs.readdir(directory)) {
+            if (name === id || !/^[0-9a-f-]{36}$/i.test(name)) continue;
+            try { await fs.lstat(path.join(directory, name, 'runtime.lock')); }
+            catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; }
+            const other = await new EditorConversationStore(cwd, name).load();
+            if (other.cliSessionId === sessionId) throw new Error('CLI history is already active in another conversation');
+        }
     }
     /** Enumerate records and locks without creating folders or discarding malformed histories. */
     public static async list(cwd: string): Promise<EditorHistoryEntry[]> {

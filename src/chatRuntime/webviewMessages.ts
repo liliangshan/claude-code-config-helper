@@ -12,6 +12,8 @@
 import { requestRecoveryController, postRecoveryState } from './selfHealing';
 import * as vscode from 'vscode';
 import * as path from 'path';
+import { randomUUID } from 'node:crypto';
+import { mainRemoteRuntime, mainSessionId, mainRemoteWorkspaceRoot } from '../remoteWorkspace/mainRuntime';
 import { promises as fs } from 'fs';
 
 import { receiveImageMessage, resetImageIdentity } from '../imageTools/entry';
@@ -32,6 +34,7 @@ import {
     restartChatRelayAndCli,
     selectChatCli,
     stopSidebarForHistorySwitch,
+    stopMainCliTurn,
     postNativeCompactionState,
     scheduleNativeCompactionRefresh
 } from './cliLifecycle';
@@ -71,7 +74,7 @@ import {
     saveTaskFlowModelSelection,
     selectChatModel
 } from './modelSelection';
-import { cancelRouteProcess, chatCliCancelState, chatRouteState, chatSessionRouteById, routes } from './routeState';
+import { cancelRouteProcess, chatCliCancelState, chatRouteState, chatSessionRouteById, mainComposerRunID, routes } from './routeState';
 
 /** webviewMessages 需要但仍留在 extension.ts 的协作函数集合。 */
 export interface WebviewMessagesDeps {
@@ -127,16 +130,41 @@ export async function switchChatRoute(route: ChatRoute, reason: string): Promise
     await getChatViewHost()?.postMessage({ type: 'route/changed', route });
 }
 
+/** Stop the exact confirmed remote turn, cancelling local recovery/continuation before stopping its CLI. */
+export async function stopMainFromRemote(stillCurrent: () => boolean): Promise<void> {
+    const { interruptMainRemote } = await import('../remoteWorkspace/mainRuntime');
+    await stopMainCliTurn(stillCurrent, () => {
+        chatCliCancelState.requested = true;
+        requireDeps().clearHttpExpectation('remote_stop');
+        requireDeps().cancelPendingResend('remote_stop');
+        requireDeps().cancelAutoContinue('remote_stop');
+        getTokenBudgetServiceRef()?.releaseCliCompactions(currentChatCliSessionIdSync(), 'remote stop');
+    }, () => interruptMainRemote(true));
+}
+
 /**
  * 处理 Chat Webview 消息，并将会话/CLI 状态变更操作按到达顺序串行执行。
  *
  * `user/cancel` 与 `askUser/answers` 必须即时处理，不能排在长操作后面；日志也无需
- * 参与状态队列。帮助入口同样即时处理，不等待任务或改变会话；其余消息进入同一队列，确保 `session/resume` 完成 CLI 重启之后，
+ * 参与状态队列。帮助和远程办公入口同样即时处理，不等待任务或改变会话；其余消息进入同一队列，确保 `session/resume` 完成 CLI 重启之后，
  * 紧接着的 `user/send` 才会写入新会话对应的进程。
  *
  * @param message WebviewToExtension 协议消息。
  */
-export function handleChatWebviewMessage(message: WebviewToExtension): Promise<void> {
+export async function handleChatWebviewMessage(message: WebviewToExtension): Promise<void> {
+    if (message.type === 'session/clear' || message.type === 'session/resume') {
+        (await import('../remoteWorkspace/officeDialog')).cancelOfficeDialog('main');
+    }
+    if (message.type.startsWith('remoteOffice/')) {
+        const host = getChatViewHost();
+        const cwd = mainRemoteWorkspaceRoot();
+        const view = host?.getRemoteOfficeTarget();
+        const target = mainRemoteRuntime.remoteTarget();
+        if (host && view) await (await import('../remoteWorkspace/entry')).receiveRemoteOffice('main', message as import('../remoteWorkspace/officeProtocol').RemoteOfficeRequest,
+            { cwd, chatArea: 'main', conversationId: 'main' }, response => { void view.postMessage({ type: 'from-extension', message: response }); },
+            () => getChatViewHost() === host && host.getRemoteOfficeTarget() === view && mainRemoteRuntime.remoteTarget() === target && mainRemoteWorkspaceRoot() === cwd);
+        return;
+    }
     if (message.type.startsWith('imageGeneration/')) return receiveImageMessage('main', message as ImageWebviewRequest);
     // 在入队前取消恢复，避免旧恢复趁附件读取或会话切换排队期间发送。
     if (['user/send', 'user/resend', 'user/cancel', 'session/clear', 'session/resume', 'model/select'].includes(message.type)) {
@@ -197,7 +225,8 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
                 const prompt = buildPromptWithAttachments(message.text, message.attachments);
                 await appendLocalChatMessage('user', prompt, await buildUserDisplaySegments(prompt, message.attachments));
                 requireDeps().armHttpExpectation(prompt);
-                await sendUserMessageToCli(prompt);
+                (await import('../remoteWorkspace/mainRuntime')).beginMainNotificationRun();
+                await sendUserMessageToCli(prompt, { composerInput: message.text });
             }
             return;
         case 'file/pick':
@@ -282,18 +311,30 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
         case 'models/applyPair':
             await handleModelsApplyPair(message.normal, message.taskFlow, message.compaction);
             return;
-        case 'user/cancel':
+        case 'user/cancel': {
+            const runId = mainComposerRunID();
+            if (runId && routes.normal.process?.isRunning()) {
+                const target = mainRemoteRuntime.remoteTarget();
+                await mainRemoteRuntime.stopRemote!(() => mainComposerRunID() === runId && mainRemoteRuntime.remoteTarget() === target);
+                return;
+            }
+            // Before the CLI admits the turn, retain the existing local cancellation fallback.
+            (await import('../remoteWorkspace/mainRuntime')).interruptMainRemote(false, true);
             chatCliCancelState.requested = true;
             requireDeps().clearHttpExpectation('user_cancel');
             requireDeps().cancelPendingResend('user_cancel');
+            requireDeps().cancelAutoContinue('user_cancel');
             getTokenBudgetServiceRef()?.releaseCliCompactions(currentChatCliSessionIdSync(), 'user cancelled');
-            cancelRouteProcess(chatRouteState.active);
+            cancelRouteProcess('normal');
             await appendAssistantSegments([{ kind: 'markdown', text: '\n（已请求取消当前输出）\n' }], true);
             return;
+        }
         case 'user/resend':
             await handleUserResend(message.id, message.text);
             return;
         case 'session/clear':
+            (await import('../remoteWorkspace/mainRuntime')).interruptMainRemote(false);
+            chatSessionState.remoteTargetEpoch = randomUUID();
             await resetImageIdentity(getChatCliConfigService()?.getConfig().cwd ?? '', 'main');
             requestUsageRegistry.clearRequestUsageBindings();
             chatSessionState.messages = [];
@@ -371,6 +412,7 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
             await resetImageIdentity(cwd, 'main');
             await getChatCliSessionStore()?.writeSessionId(cwd, targetSessionId, 'normal');
             requestUsageRegistry.clearRequestUsageBindings();
+            if (mainSessionId() !== targetSessionId) chatSessionState.remoteTargetEpoch = randomUUID();
             routes.normal.sessionId = targetSessionId;
             routes.taskFlow.sessionId = targetSessionId;
             chatSessionRouteById.clear(); chatSessionRouteById.set(targetSessionId, 'normal');

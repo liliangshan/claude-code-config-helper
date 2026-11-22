@@ -51,16 +51,20 @@ test('七种语言均有名称与提示，代码预览位于自动压缩后且�
             HTMLElement: TestElement,
             tokenMeterWrapEl: null,
             composerState: { subagentsEnabled: false, autoCompactEnabled: false, codePreviewEnabled: false, chatRunning: true },
-            createComposerShortcutButton: () => new TestElement(),
+            createComposerShortcutButton: (key: string, click: () => void) => {
+                const button = new TestElement(); button.dataset.i18n = key; button.textContent = translations[language][key] ?? key;
+                button.addEventListener('click', click); return button;
+            },
             t: (key: string) => translations[language][key] ?? key,
             post: (message: unknown) => sent.push(message),
+            remoteOfficeUi: { open: () => sent.push({ type: 'remoteOffice/open' }) },
             renderBrowserAutoApproveHint: () => {}, applyI18n: () => {}, applyRunningDisabledControls: () => {}
         };
         runInNewContext(extract('ensureComposerShortcutBar') + '\nensureComposerShortcutBar();', sandbox);
         const bar = composer.children[0];
         const roles = bar.children.map(label => label.children[0]?.dataset.role).filter(Boolean);
         assert.deepEqual(roles, ['subagents-toggle', 'auto-compact-toggle', 'code-preview-toggle']);
-        const label = bar.children[bar.children.length - 1];
+        const label = bar.children.find(item => item.children[0]?.dataset.role === 'code-preview-toggle')!;
         const input = label.children[0];
         assert.equal(label.children[1].textContent, translations[language].codePreviewLabel);
         assert.equal(input.checked, false);
@@ -68,7 +72,31 @@ test('七种语言均有名称与提示，代码预览位于自动压缩后且�
         input.handlers.change();
         assert.equal(input.disabled, true);
         assert.equal(JSON.stringify(sent), JSON.stringify([{ type: 'codePreview/select', enabled: true }]));
+        const office = bar.children.at(-1)!;
+        assert.equal(office.dataset.role, 'remote-office-open');
+        assert.equal(office.textContent, translations[language].remoteOfficeLabel);
+        assert.equal(office.dataset.i18nTitle, 'remoteOfficeTitle');
+        assert.equal(office.dataset.i18nAriaLabel, 'remoteOfficeLabel');
+        office.handlers.click();
+        assert.equal(JSON.stringify(sent.at(-1)), JSON.stringify({ type: 'remoteOffice/open' }));
     }
+});
+
+test('远程办公按钮不会随运行态禁用，且共享资源适用于两侧聊天', () => {
+    const task = new TestElement();
+    const office = new TestElement();
+    const sandbox = {
+        document: { querySelectorAll: (selector: string) => {
+            if (selector.includes('composer-shortcut-button')) return selector.includes(':not([data-role="remote-office-open"])') ? [task] : [task, office];
+            return [];
+        } },
+        HTMLElement: class {}, HTMLButtonElement: TestElement, HTMLSelectElement: class {}, HTMLInputElement: class {}
+    };
+    runInNewContext(extract('applyRunningDisabledControls') + '\napplyRunningDisabledControls(true);', sandbox);
+    assert.equal(task.disabled, true);
+    assert.equal(office.disabled, false);
+    const left = readFileSync(resolve(__dirname, '../../editorChat/leftView.ts').replace('/out/', '/src/'), 'utf8');
+    assert.ok(left.includes("scriptUri: 'main.js'"));
 });
 
 test('宿主回填更新开关并解除等待状态，运行中也允许切换', () => {

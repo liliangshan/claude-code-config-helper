@@ -3,12 +3,15 @@ import * as vscode from 'vscode';
 import * as fs from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import type { ConfigManager } from '../configManager';
+import { cancelOfficeDialog } from '../remoteWorkspace/officeDialog';
 import { COMMANDS } from '../constants';
 import { ChatCliConfigService } from '../chat/cli/cliConfig';
 import { independentChatDefaults } from './defaults';
 import { leftSessionLabels } from './leftLabels';
 import { EditorChatRuntime, type IndependentChatHost } from './runtime';
 import { EditorConversationStore } from './store';
+import type { ChatComposerAttachment } from '../chat/protocol';
+import { buildEditorAttachment, isPathInside } from '../chatRuntime/chatMessaging';
 
 const LEFT_SESSION_KEY = 'claudeRouter.leftConversation.v1';
 
@@ -18,6 +21,9 @@ export class LeftChatSession {
     private host?: IndependentChatHost;
     private operations: Promise<void> = Promise.resolve();
     private closing = false;
+    private cancelEpoch = 0;
+    private editorContextVersion = 0;
+    private editorAttachment?: { runtime: EditorChatRuntime; attachment: ChatComposerAttachment };
     private readonly changed = new vscode.EventEmitter<void>();
     public readonly onDidChange = this.changed.event;
 
@@ -33,7 +39,7 @@ export class LeftChatSession {
         return this.context.workspaceState.get<{ cwd: string; id: string }>(LEFT_SESSION_KEY);
     }
 
-    /** Open the existing left conversation, its saved selection, or the first history without showing a picker. */
+    /** Load the remembered identity directly; fallback enumeration is used only when it is genuinely absent. */
     public openFirst(): Promise<void> {
         const action = this.operations.then(async () => {
             if (this.closing || this.runtime) return;
@@ -47,8 +53,7 @@ export class LeftChatSession {
                 try { cwd = await fs.realpath(saved.cwd); }
                 catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
                 if (cwd && roots.includes(cwd)) {
-                    const entries = await EditorConversationStore.list(cwd);
-                    if (entries.some(entry => entry.id === saved.id)) { await this.activate(cwd, saved.id); return; }
+                    if (await EditorConversationStore.exists(cwd, saved.id)) { await this.activate(cwd, saved.id); return; }
                 }
             }
             const folder = vscode.window.activeTextEditor ? vscode.workspace.getWorkspaceFolder(vscode.window.activeTextEditor.document.uri) : undefined;
@@ -58,6 +63,21 @@ export class LeftChatSession {
             const first = entries.filter(entry => !entry.error && entry.conversation)
                 .sort((a, b) => (a.conversation!.createdAt - b.conversation!.createdAt) || a.id.localeCompare(b.id))[0];
             if (!first && entries.some(entry => entry.error)) throw new Error('Saved conversation is unavailable; history was preserved');
+            await this.activate(cwd, first?.id);
+        });
+        this.operations = action.catch(() => {}); return action;
+    }
+
+    /** Restore/create only the explicitly authorized directory when selected from the remote parallel tab. */
+    public openRemoteDirectory(cwd: string): Promise<void> {
+        const action = this.operations.then(async () => {
+            cwd = await fs.realpath(cwd);
+            if (this.runtime?.data.cwd === cwd) { await this.runtime.ready(); return; }
+            const saved = this.saved();
+            const entries = await EditorConversationStore.list(cwd);
+            const selected = saved?.cwd === cwd ? entries.find(entry => entry.id === saved.id && !entry.error && entry.conversation) : undefined;
+            const first = selected || entries.filter(entry => !entry.error && entry.conversation).sort((a,b) => a.conversation!.createdAt - b.conversation!.createdAt)[0];
+            if (!first && entries.some(entry => entry.error)) throw new Error('TARGET_UNAVAILABLE');
             await this.activate(cwd, first?.id);
         });
         this.operations = action.catch(() => {}); return action;
@@ -88,8 +108,7 @@ export class LeftChatSession {
         if (data.cliSessionId) {
             const { routes } = await import('../chatRuntime/routeState');
             if (Object.values(routes).some(route => route.sessionId === data.cliSessionId && route.process?.isRunning())) throw new Error('CLI history is already active in the main chat');
-            const entries = await EditorConversationStore.list(cwd);
-            if (entries.some(entry => entry.id !== data.conversationId && entry.occupied && entry.conversation?.cliSessionId === data.cliSessionId)) throw new Error('CLI history is already active in another conversation');
+            await EditorConversationStore.assertSessionAvailable(cwd, data.conversationId, data.cliSessionId);
         }
         try { await store.acquire(); }
         catch (error) {
@@ -111,13 +130,53 @@ export class LeftChatSession {
         this.runtime = new EditorChatRuntime(data, store, presentation, this.manager, this.showList, this.showList);
         await this.context.workspaceState.update(LEFT_SESSION_KEY, { cwd, id: data.conversationId });
         this.changed.fire();
-        await this.runtime.start();
+        // Start in the background so the caller can mount history immediately; no prompts are replayed.
+        const runtime = this.runtime;
+        void runtime.start().catch(error => {
+            if (!this.closing && this.runtime === runtime) void vscode.window.showErrorMessage(`Chat initialization failed: ${String(error)}`);
+        });
     }
 
-    /** Attach the current page without rebuilding or restarting the conversation. */
+    /** Attach this page without restarting the owner, then restore only its editor-context preview. */
     public async attach(host: IndependentChatHost): Promise<void> {
         this.host = host;
         if (this.runtime) { host.title = this.runtime.data.title; await this.runtime.ready(); }
+        await this.refreshEditorAttachment();
+    }
+
+    /** Refresh this left owner's file/selection preview without changing manual attachments, drafts or either CLI. */
+    public async refreshEditorAttachment(): Promise<void> {
+        const version = ++this.editorContextVersion;
+        const host = this.host, runtime = this.runtime;
+        if (this.closing || !host || !runtime) return;
+        const current = () => !this.closing && this.host === host && this.runtime === runtime && version === this.editorContextVersion;
+        const publish = async (attachment?: ChatComposerAttachment): Promise<void> => {
+            if (!current()) return;
+            this.editorAttachment = attachment ? { runtime, attachment } : undefined;
+            await host.webview.postMessage({ type: 'from-extension', message: { type: 'composer/defaultAttachment', attachment } });
+        };
+        if (!vscode.workspace.isTrusted) { await publish(); return; }
+        let candidates = [vscode.window.activeTextEditor].filter((editor): editor is vscode.TextEditor => !!editor);
+        const visible = vscode.window.visibleTextEditors ?? [];
+        if (!candidates.length || candidates[0].document.uri.scheme !== 'file') {
+            const cached = this.editorAttachment;
+            const previous = cached?.runtime === runtime ? visible.find(value => value.document.uri.scheme === 'file'
+                && value.document.uri.fsPath === cached.attachment.path) : undefined;
+            // Focus may already be inside the Webview. Check visible candidates against the owner's real root below.
+            candidates = previous ? [previous] : visible.filter(value => value.document.uri.scheme === 'file');
+        }
+        if (!candidates.length) { await publish(); return; }
+        // Capture selection before async filesystem checks; a newer event invalidates this whole projection.
+        const attachments = candidates.filter(editor => editor.document.uri.scheme === 'file').map(buildEditorAttachment);
+        try {
+            const root = await fs.realpath(runtime.data.cwd);
+            for (const attachment of attachments) {
+                if (!current()) return;
+                const file = await fs.realpath(attachment.path).catch(() => undefined);
+                if (file && isPathInside(file, root)) { await publish(attachment); return; }
+            }
+        } catch { /* A missing/moved owner root clears only its own transient preview. */ }
+        await publish();
     }
 
     /** Open the shared title dialog for this left conversation, without targeting the right main session. */
@@ -128,15 +187,34 @@ export class LeftChatSession {
         } });
     }
 
-    /** Detach a hidden list/settings page without cancelling the independent CLI. */
-    public detach(): void { this.host = undefined; }
+    /** Detach this page and its guide updates without stopping its independent CLI. */
+    public detach(): void {
+        this.editorContextVersion++;
+        if (this.runtime) {
+            cancelOfficeDialog(this.runtime.panelInstanceId);
+            this.runtime.detachOfficeGuide?.();
+        }
+        this.host = undefined;
+    }
 
-    /** Serialize conversation changes while global image settings and help remain immediately accessible. */
+    /** Keep drafts and cancellation out of the queue; serialize identity-changing operations against the owning runtime. */
     public receive(message: Record<string, any>): Promise<void> {
+        if (message.type === 'user/cancel') { this.cancelEpoch++; return this.runtime?.receive(message) ?? Promise.resolve(); }
+        if (message.type === 'editorSession/draft') return this.runtime?.receive(message) ?? Promise.resolve();
+        if (message.type === 'webview/ready') {
+            const runtime = this.runtime;
+            return (runtime?.receive(message) ?? Promise.resolve()).then(async () => { if (this.runtime === runtime) await this.refreshEditorAttachment(); });
+        }
+        if (message.type === 'editorHistory/older' || message.type === 'editorHistory/latest') return this.runtime?.receive(message) ?? Promise.resolve();
+        if (message.type?.startsWith('remoteOffice/')) return this.runtime?.receive(message) ?? Promise.resolve();
         if (message.type?.startsWith('imageGeneration/')) return this.runtime?.receive(message) ?? Promise.resolve();
         if (message.type === 'help/open') return Promise.resolve(vscode.commands.executeCommand(COMMANDS.openHelp)).then(() => {});
-        const runtime = this.runtime;
-        const action = this.operations.then(async () => { if (this.runtime === runtime) await runtime?.receive(message); });
+        const runtime = this.runtime, cancelEpoch = this.cancelEpoch;
+        const action = this.operations.then(async () => {
+            if (this.runtime !== runtime || (message.type === 'user/send' && cancelEpoch !== this.cancelEpoch)) return;
+            await runtime?.receive(message);
+            if (this.runtime === runtime && message.type === 'webview/ready') await this.refreshEditorAttachment();
+        });
         this.operations = action.catch(() => {}); return action;
     }
 

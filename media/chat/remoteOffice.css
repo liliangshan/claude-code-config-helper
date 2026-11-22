@@ -1,0 +1,43 @@
+/* In-chat remote-office modal, shared by main and independent conversations. */
+.remote-office-dialog { width: min(540px, calc(100vw - 28px)); max-height: calc(100vh - 32px); padding: 0; border: 1px solid var(--vscode-widget-border, #555); border-radius: 12px; background: var(--vscode-editorWidget-background, var(--lls-bg-elevated, var(--vscode-editor-background, #252526))); color: var(--vscode-foreground, var(--lls-fg, #ddd)); box-shadow: 0 16px 54px #0006; overflow: auto; }
+.remote-office-dialog::backdrop { background: #0007; }
+.remote-office-dialog__header { display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 16px 20px; border-bottom: 1px solid var(--vscode-widget-border, #555); }
+.remote-office-dialog__title { font: inherit; font-size: 15px; font-weight: 600; margin: 0; }
+.remote-office-dialog__body { padding: 18px 20px; display: grid; gap: 12px; }
+.remote-office-dialog__detail { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; margin: 0; }
+.remote-office-dialog__field { display: grid; gap: 6px; }
+.remote-office-dialog__field input:not([type="hidden"]) { box-sizing: border-box; width: 100%; padding: 9px 10px; border: 1px solid var(--vscode-input-border, #555); border-radius: 6px; background: var(--vscode-input-background, #333); color: var(--vscode-input-foreground, #ddd); font: inherit; }
+/* Fixed route choices stay side by side; long translations wrap without horizontal overflow. */
+.remote-office-dialog__routes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.remote-office-dialog .remote-office-dialog__route { min-width: 0; min-height: 42px; white-space: normal; overflow-wrap: anywhere; line-height: 1.4; }
+.remote-office-dialog .remote-office-dialog__route[aria-checked="true"] { background: var(--vscode-button-background, #0e639c); color: var(--vscode-button-foreground, #fff); border-color: var(--vscode-focusBorder, #3794ff); box-shadow: inset 0 0 0 1px var(--vscode-focusBorder, #3794ff); font-weight: 600; }
+@media (forced-colors: active) { .remote-office-dialog .remote-office-dialog__route[aria-checked="true"] { outline: 2px solid Highlight; outline-offset: -3px; } }
+.remote-office-dialog__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding: 12px 20px 16px; }
+/* Pair secondary surfaces with their own foreground; editor foreground can be dark on a dark button. */
+.remote-office-dialog button { font: inherit; cursor: pointer; border: 1px solid var(--vscode-button-secondaryBorder, var(--vscode-button-border, var(--vscode-widget-border, currentColor))); border-radius: 6px; padding: 7px 12px; color: var(--vscode-button-secondaryForeground, var(--vscode-foreground, var(--lls-fg, #ddd))); background: var(--vscode-button-secondaryBackground, var(--vscode-editorWidget-background, var(--lls-bg-elevated, #252526))); }
+.remote-office-dialog button:not(:disabled):hover { background: var(--vscode-button-secondaryHoverBackground, var(--vscode-button-secondaryBackground, var(--lls-bg-hover, #333))); }
+.remote-office-dialog button:focus-visible, .remote-office-dialog input:focus-visible { outline: 2px solid var(--vscode-focusBorder, #3794ff); outline-offset: 2px; }
+.remote-office-dialog .remote-office-dialog__primary { background: var(--vscode-button-background, #0e639c); color: var(--vscode-button-foreground, #fff); }
+.remote-office-dialog .remote-office-dialog__primary:not(:disabled):hover, .remote-office-dialog .remote-office-dialog__route[aria-checked="true"]:not(:disabled):hover { background: var(--vscode-button-hoverBackground, var(--vscode-button-background, #0e639c)); color: var(--vscode-button-foreground, #fff); }
+.remote-office-dialog .remote-office-dialog__choice { text-align: start; width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
+.remote-office-dialog .remote-office-dialog__close { border: 0; padding: 2px 8px; background: transparent; color: var(--vscode-foreground, var(--lls-fg, #ddd)); font-size: 20px; }
+.remote-office-dialog .remote-office-dialog__close:not(:disabled):hover { background: var(--vscode-toolbar-hoverBackground, var(--lls-bg-hover, #333)); color: var(--vscode-foreground, var(--lls-fg, #ddd)); }
+.remote-office-dialog__notice { color: var(--vscode-descriptionForeground, #aaa); }
+.remote-office-dialog__error { color: var(--vscode-errorForeground, #f48771); }
+.remote-office-dialog button:disabled { opacity: .55; cursor: default; }
+/* Secondary launchers sit below the login actions; no QR image takes space until requested. */
+.remote-office-dialog__body, #remote-office-form { min-width: 0; }
+#remote-office-form { display: grid; gap: 12px; }
+.remote-scan-slot:empty { display: none; }
+.remote-scan { display: grid; min-width: 0; gap: 10px; padding: 12px 20px 16px; border-top: 1px solid var(--vscode-widget-border, #888); }
+.remote-scan__grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100px, 100%), 1fr)); gap: 8px; }
+.remote-scan__entry { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.remote-scan-popup { width: min(350px, calc(100vw - 28px)); }
+.remote-scan-popup .remote-office-dialog__body { justify-items: center; }
+.remote-scan__image { box-sizing: border-box; display: block; width: min(100%, 258px); aspect-ratio: 1; height: auto; padding: 8px; background: white; object-fit: contain; forced-color-adjust: none; }
+.remote-scan__address { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.remote-scan__url { flex: 1 1 150px; min-width: 0; overflow-wrap: anywhere; user-select: text; cursor: text; }
+.remote-scan__copy { max-width: 100%; white-space: normal; }
+.remote-scan__status { font-size: .9em; }
+.remote-scan__status:empty { display: none; }
+@media (max-width: 420px) { .remote-office-dialog__header, .remote-office-dialog__body { padding: 12px; } .remote-office-dialog__actions { padding: 10px 12px; } }

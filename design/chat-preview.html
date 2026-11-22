@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="dark light">
+    <title>LLS CCAI · 聊天区设计样板</title>
+    <style>
+        /* Standalone visual study. No production styles, services or external resources are loaded. */
+        :root {
+            color-scheme: dark;
+            --page: #131517; --shell: #1a1c1f; --surface: #202327; --raised: #25282d;
+            --hover: #2c3036; --line: #30343b; --line-soft: #272b31;
+            --text: #e8eaed; --muted: #9ba2ad; --faint: #737c89;
+            --accent: #91b5ff; --accent-wash: #243147; --accent-solid: #b7ceff; --accent-ink: #152443;
+            --green: #8fceb0; --green-wash: #22342c; --amber: #e7bd7d;
+            --user: #272e39; --code: #15181c; --shadow: 0 24px 80px #0005;
+            --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+        }
+        :root[data-theme="light"] {
+            color-scheme: light;
+            --page: #eceef1; --shell: #fafbfc; --surface: #fff; --raised: #f2f4f7;
+            --hover: #e9edf3; --line: #dde2e9; --line-soft: #e8ebef;
+            --text: #252b36; --muted: #697383; --faint: #7d8795;
+            --accent: #416bbb; --accent-wash: #eaf0fc; --accent-solid: #345eaa; --accent-ink: #fff;
+            --green: #347f59; --green-wash: #e9f4ed; --amber: #9a6b24;
+            --user: #edf1f8; --code: #f4f6f9; --shadow: 0 24px 80px #25334b14;
+        }
+        * { box-sizing: border-box; }
+        body { margin: 0; background: var(--page); color: var(--text); font: 13px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; -webkit-font-smoothing: antialiased; }
+        button, textarea { font: inherit; }
+        button { color: inherit; cursor: pointer; }
+        button:focus-visible, summary:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+        button { -webkit-tap-highlight-color: transparent; }
+        svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+        .symbols { position: absolute; width: 0; height: 0; overflow: hidden; }
+        .design-bar { max-width: 1440px; margin: auto; padding: 22px 36px 20px; display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+        .design-name { display: flex; align-items: center; gap: 12px; }
+        .design-mark { width: 30px; height: 30px; border: 1px solid var(--line); border-radius: 9px; display: grid; place-items: center; color: var(--accent); background: var(--shell); }
+        .design-name strong { font-size: 13px; font-weight: 650; letter-spacing: .02em; }
+        .design-caption { margin-top: 1px; color: var(--faint); font-size: 11px; }
+        .design-controls { display: flex; gap: 10px; align-items: center; }
+        .segmented { display: flex; gap: 3px; background: var(--shell); border: 1px solid var(--line); border-radius: 8px; padding: 3px; }
+        .segmented button { border: 0; background: transparent; color: var(--muted); padding: 4px 12px; border-radius: 5px; font-size: 11px; }
+        .segmented button[aria-pressed="true"] { color: var(--text); background: var(--hover); }
+        .theme-switch { width: 33px; height: 33px; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 8px; background: var(--shell); color: var(--muted); }
+        .workspace { max-width: 1368px; margin: 0 auto 32px; display: grid; grid-template-columns: minmax(0, 1fr) 420px; min-height: 780px; height: calc(100vh - 148px); max-height: 1040px; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; box-shadow: var(--shadow); background: var(--shell); }
+        .workspace[data-layout="wide"] { grid-template-columns: 1fr; max-width: 1000px; }
+        .workspace[data-layout="wide"] .editor { display: none; }
+        .editor { display: flex; flex-direction: column; overflow: hidden; border-right: 1px solid var(--line); background: var(--code); }
+        .editor-tabs { min-height: 43px; display: flex; align-items: stretch; background: var(--shell); border-bottom: 1px solid var(--line-soft); }
+        .editor-tab { display: flex; gap: 9px; align-items: center; padding: 0 18px; border-right: 1px solid var(--line-soft); font-size: 12px; color: var(--muted); }
+        .editor-tab.active { border-top: 2px solid var(--accent); background: var(--code); color: var(--text); }
+        .file-type { font-family: var(--mono); font-size: 10px; color: var(--accent); font-weight: 600; }
+        .editor-path { padding: 13px 26px; color: var(--faint); font-size: 11px; }
+        .editor-code { padding: 12px 28px 0; margin: 0; color: var(--muted); font: 12px/2 var(--mono); white-space: pre; overflow: auto; }
+        .ln { color: var(--faint); opacity: .55; display: inline-block; width: 38px; user-select: none; }
+        .kw { color: #b8a3de; } .str { color: #9cc1a4; } .fn { color: #d8c18e; } .cm { color: var(--faint); } .prop { color: #9ebde5; }
+        :root[data-theme="light"] .kw { color: #845baa; } :root[data-theme="light"] .str { color: #42714b; } :root[data-theme="light"] .fn { color: #94681c; } :root[data-theme="light"] .prop { color: #3c659c; }
+        .editor-empty { padding: 32px 68px; color: var(--faint); font-size: 12px; }
+        .editor-empty span { display: inline-block; border: 1px solid var(--line); border-radius: 4px; font: 10px var(--mono); padding: 2px 5px; margin-right: 5px; }
+        .editor-status { margin-top: auto; padding: 5px 18px; border-top: 1px solid var(--line-soft); color: var(--faint); font-size: 10px; display: flex; justify-content: space-between; }
+        .chat { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--shell); position: relative; }
+        .chat-heading { min-height: 52px; padding: 0 17px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--line-soft); gap: 12px; }
+        .chat-brand { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; letter-spacing: .025em; min-width: 0; }
+        .chat-brand svg { color: var(--accent); }
+        .parallel-label { color: var(--muted); font-weight: 400; font-size: 10px; padding: 1px 6px; background: var(--raised); border-radius: 4px; }
+        .heading-actions { display: flex; gap: 3px; }
+        .icon-button { width: 27px; height: 27px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); display: grid; place-items: center; }
+        .icon-button:hover { color: var(--text); background: var(--hover); }
+        .session-heading { padding: 14px 21px 11px; }
+        .session-heading h1 { margin: 0 0 5px; font-size: 13px; font-weight: 600; line-height: 1.5; }
+        .session-meta { display: flex; gap: 6px; align-items: center; color: var(--faint); font-size: 10px; }
+        .status-dot { height: 5px; width: 5px; background: var(--green); border-radius: 50%; display: inline-block; flex: none; }
+        .messages { overflow: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; flex: 1; min-height: 0; padding: 10px 21px 25px; }
+        .message-inner { max-width: 760px; margin: auto; }
+        .date-divider { display: flex; gap: 12px; align-items: center; color: var(--faint); font-size: 9px; letter-spacing: .04em; margin: 4px 0 22px; }
+        .date-divider::before, .date-divider::after { content: ""; background: var(--line-soft); height: 1px; flex: 1; }
+        .user-message { margin: 0 0 26px 30px; border: 1px solid color-mix(in srgb, var(--accent) 14%, var(--line-soft)); background: var(--user); border-radius: 12px 12px 4px 12px; padding: 12px 14px; font-size: 12px; line-height: 1.85; }
+        .user-message p { margin: 0; }
+        .user-file { display: inline-flex; gap: 5px; align-items: center; margin-top: 10px; border: 1px solid var(--line); border-radius: 5px; padding: 2px 7px; font: 10px/1.6 var(--mono); color: var(--muted); background: color-mix(in srgb, var(--shell) 50%, transparent); }
+        .user-file svg { height: 12px; width: 12px; }
+        .assistant-label { display: flex; align-items: center; gap: 8px; margin-bottom: 9px; }
+        .assistant-avatar { color: var(--accent); width: 21px; height: 21px; display: grid; place-items: center; background: var(--accent-wash); border-radius: 6px; }
+        .assistant-avatar svg { width: 13px; height: 13px; }
+        .assistant-label strong { font-size: 11px; font-weight: 600; }
+        .assistant-label .model-name { color: var(--faint); font: 9px var(--mono); margin-left: auto; }
+        .assistant-message p { margin: 0 0 14px; }
+        .assistant-message h2 { font-size: 13px; margin: 22px 0 10px; font-weight: 600; letter-spacing: .01em; }
+        .assistant-message { font-size: 12px; line-height: 1.9; }
+        .assistant-message strong { font-weight: 600; }
+        .assistant-message code:not(pre code) { font: .92em var(--mono); color: var(--accent); padding: 2px 5px; border: 1px solid var(--line-soft); background: var(--raised); border-radius: 4px; overflow-wrap: anywhere; }
+        .reasoning { margin: 14px 0; }
+        .reasoning summary { color: var(--muted); list-style: none; display: flex; align-items: center; gap: 7px; cursor: pointer; font-size: 10px; user-select: none; }
+        summary::-webkit-details-marker { display: none; }
+        .chevron { width: 12px; height: 12px; transition: transform .16s; color: var(--faint); }
+        details[open] > summary .chevron { transform: rotate(90deg); }
+        .reasoning-content { border-left: 2px solid var(--line); padding: 5px 0 2px 12px; margin: 9px 0 0 5px; color: var(--muted); font-size: 11px; }
+        .tools { border: 1px solid var(--line); border-radius: 9px; background: color-mix(in srgb, var(--surface) 75%, var(--shell)); margin: 13px 0 18px; overflow: hidden; }
+        .tool + .tool { border-top: 1px solid var(--line-soft); }
+        .tool summary { min-height: 37px; list-style: none; display: flex; align-items: center; gap: 8px; padding: 8px 10px; font-size: 10px; cursor: pointer; }
+        .tool summary:hover { background: var(--hover); }
+        .tool-icon { width: 13px; height: 13px; color: var(--muted); }
+        .tool-name { font-weight: 550; white-space: nowrap; }
+        .tool-path { color: var(--faint); font: 9px/1.4 var(--mono); min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+        .tool-result { color: var(--green); margin-left: auto; width: 13px; height: 13px; }
+        .tool .chevron { margin-left: 1px; }
+        .tool-body { border-top: 1px solid var(--line-soft); padding: 10px 12px; font: 10px/1.8 var(--mono); color: var(--muted); background: var(--code); overflow: auto; }
+        .tool-body pre { margin: 0; }
+        .tool-note { color: var(--green); }
+        .change-list { margin: 0 0 16px; padding: 0; list-style: none; }
+        .change-list li { display: flex; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+        .change-list li::before { content: ""; width: 4px; height: 4px; border-radius: 50%; background: var(--faint); flex: none; align-self: start; margin-top: 10px; }
+        .code-block { border: 1px solid var(--line); border-radius: 9px; overflow: hidden; margin: 12px 0 17px; background: var(--code); }
+        .code-heading { padding: 6px 11px; background: var(--surface); display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--line-soft); color: var(--muted); font: 9px/1.8 var(--mono); }
+        .copy-button { border: 0; background: transparent; color: var(--faint); display: flex; align-items: center; gap: 4px; font-size: 9px; border-radius: 3px; padding: 1px 3px; }
+        .copy-button svg { width: 11px; height: 11px; }
+        .code-block pre { padding: 13px; margin: 0; overflow: auto; font: 10px/1.95 var(--mono); }
+        .success-note { border: 1px solid color-mix(in srgb, var(--green) 20%, var(--line-soft)); background: color-mix(in srgb, var(--green-wash) 75%, var(--shell)); border-radius: 8px; padding: 10px 12px; display: flex; gap: 8px; align-items: flex-start; margin: 18px 0 14px; font-size: 11px; }
+        .success-note > svg { color: var(--green); width: 14px; height: 14px; margin-top: 3px; }
+        .success-note small { display: block; font-size: 10px; color: var(--muted); margin-top: 3px; }
+        .response-footer { display: flex; justify-content: space-between; align-items: center; gap: 8px; color: var(--faint); font-size: 9px; padding-top: 3px; }
+        .response-actions { display: flex; gap: 1px; }
+        .response-actions .icon-button { height: 22px; width: 22px; }
+        .response-actions svg { width: 12px; height: 12px; }
+        .usage { font-variant-numeric: tabular-nums; line-height: 1.7; max-width: 80%; }
+        .usage b { font-weight: 500; color: var(--muted); }
+        .composer-area { flex: none; padding: 10px 13px 12px; border-top: 1px solid var(--line-soft); background: var(--shell); }
+        .composer-inner { max-width: 760px; margin: auto; }
+        .composer-context { display: flex; align-items: center; justify-content: space-between; font-size: 9px; color: var(--faint); margin: 0 5px 8px; }
+        .composer-context span { display: flex; gap: 5px; align-items: center; }
+        .composer-context svg { width: 11px; height: 11px; }
+        .composer { border: 1px solid color-mix(in srgb, var(--line) 75%, var(--muted)); border-radius: 11px; background: var(--surface); box-shadow: 0 2px 8px #0000000a; transition: border-color .16s, box-shadow .16s; }
+        .composer:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 10%, transparent); }
+        .composer textarea { display: block; width: 100%; min-height: 71px; max-height: 160px; resize: vertical; padding: 13px 13px 4px; border: 0; outline: none; color: var(--text); background: transparent; font-size: 11px; line-height: 1.8; }
+        .composer textarea::placeholder { color: var(--faint); }
+        .composer-toolbar { display: flex; gap: 6px; align-items: center; justify-content: space-between; padding: 6px 9px 9px; }
+        .composer-options { min-width: 0; display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+        .chip { display: inline-flex; gap: 4px; align-items: center; border: 1px solid transparent; background: transparent; border-radius: 5px; color: var(--muted); font-size: 9px; padding: 3px 5px; white-space: nowrap; }
+        .chip svg { width: 11px; height: 11px; }
+        .chip:hover { background: var(--hover); }
+        .chip.primary { background: var(--raised); border-color: var(--line-soft); color: var(--text); }
+        .send { width: 27px; height: 27px; display: grid; place-items: center; border: 0; border-radius: 8px; background: var(--accent-solid); color: var(--accent-ink); flex: none; }
+        .send svg { width: 15px; height: 15px; }
+        .composer-settings { display: flex; align-items: center; gap: 10px; padding: 9px 4px 0; color: var(--faint); font-size: 9px; }
+        .setting { display: inline-flex; align-items: center; gap: 4px; }
+        .switch { width: 20px; height: 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); display: inline-block; position: relative; }
+        .switch::after { content: ""; position: absolute; width: 7px; height: 7px; border-radius: 50%; top: 1px; left: 1px; background: var(--faint); }
+        .switch.on { background: var(--accent-wash); border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
+        .switch.on::after { left: 10px; background: var(--accent); }
+        .context-budget { margin-left: auto; font-family: var(--mono); white-space: nowrap; }
+        .design-footer { max-width: 1368px; margin: -14px auto 24px; color: var(--faint); font-size: 11px; display: flex; gap: 18px; justify-content: space-between; padding: 0 3px; }
+        .design-footer strong { color: var(--muted); font-weight: 500; }
+        .demo-notice { position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); background: var(--raised); border: 1px solid var(--line); border-radius: 8px; padding: 8px 16px; font-size: 12px; box-shadow: var(--shadow); z-index: 5; }
+        [hidden] { display: none !important; }
+        .workspace[data-layout="wide"] .chat-heading { padding-inline: 25px; }
+        .workspace[data-layout="wide"] .session-heading { max-width: 808px; width: 100%; margin-inline: auto; }
+        .workspace[data-layout="wide"] .messages { padding-inline: 24px; }
+        .workspace[data-layout="wide"] .assistant-message { font-size: 13px; }
+        .workspace[data-layout="wide"] .assistant-message h2 { font-size: 14px; }
+        .workspace[data-layout="wide"] .user-message { margin-left: 120px; font-size: 13px; }
+        .workspace[data-layout="wide"] .composer-area { padding-inline: 24px; }
+        @media (max-width: 1440px) { .workspace, .design-footer { margin-inline: 32px; } .workspace[data-layout="wide"] { margin-inline: auto; } }
+        @media (max-width: 1040px) { .workspace { grid-template-columns: minmax(0, 1fr) 400px; } .editor-code { padding-left: 18px; } .workspace[data-layout="wide"] { margin-inline: 24px; } }
+        @media (max-width: 760px) { .design-bar { padding: 15px 16px; } .design-caption { display: none; } .design-controls { gap: 6px; } .segmented button { padding-inline: 8px; } .workspace, .workspace[data-layout="wide"] { display: flex; margin: 0 12px 26px; min-height: 690px; height: calc(100dvh - 122px); border-radius: 11px; } .editor { display: none; } .chat { width: 100%; } .design-footer { margin: -12px 16px 18px; font-size: 10px; } .design-footer span:last-child { display: none; } .workspace[data-layout="wide"] .user-message { margin-left: 30px; } }
+        @media (max-width: 380px) { .design-name { gap: 7px; } .design-name strong { font-size: 11px; } .design-mark { width: 27px; height: 27px; } .messages { padding-inline: 15px; } .session-heading { padding-inline: 15px; } .composer-settings { gap: 7px; } .parallel-label { display: none; } .chip { font-size: 9px; } }
+        @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; scroll-behavior: auto !important; } }
+    </style>
+</head>
+<body>
+    <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <symbol id="spark" viewBox="0 0 24 24"><path d="m12 3 2.6 6.4L21 12l-6.4 2.6L12 21l-2.6-6.4L3 12l6.4-2.6Z"/></symbol>
+        <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+        <symbol id="history" viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2.6 7.4M3 4v7h7M12 7v5l3 2"/></symbol>
+        <symbol id="more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+        <symbol id="chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+        <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+        <symbol id="file" viewBox="0 0 24 24"><path d="M14 3H6v18h12V7ZM14 3v5h5M9 12h6M9 16h4"/></symbol>
+        <symbol id="code" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-3-14-2 16"/></symbol>
+        <symbol id="terminal" viewBox="0 0 24 24"><path d="m5 7 5 5-5 5m8 0h6"/></symbol>
+        <symbol id="check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+        <symbol id="check-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
+        <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V3H3v13h5"/></symbol>
+        <symbol id="up" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
+        <symbol id="shield" viewBox="0 0 24 24"><path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6Z"/><path d="m8 11 3 3 5-5"/></symbol>
+        <symbol id="image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m3 17 5-5 4 4 4-5 5 6"/></symbol>
+        <symbol id="flow" viewBox="0 0 24 24"><rect x="3" y="3" width="6" height="6" rx="1"/><rect x="15" y="15" width="6" height="6" rx="1"/><path d="M6 9v9h9M9 6h9v9"/></symbol>
+        <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
+        <symbol id="thumb" viewBox="0 0 24 24"><path d="M7 10v11H3V10Zm0 0 5-7c2-1 3 1 2 3l-1 4h6c2 0 2 2 1 4l-2 7H7"/></symbol>
+        <symbol id="refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5M5 7a8 8 0 0 1 13-2l2 3M4 16l2 3a8 8 0 0 0 13-2"/></symbol>
+    </svg>
+
+    <header class="design-bar">
+        <div class="design-name">
+            <span class="design-mark"><svg aria-hidden="true"><use href="#spark"/></svg></span>
+            <div><strong>聊天区 · 设计预览</strong><div class="design-caption">方案 A / 安静、清晰、轻量的开发助手</div></div>
+        </div>
+        <div class="design-controls">
+            <div class="segmented" role="group" aria-label="预览布局">
+                <button type="button" data-layout="sidebar" aria-pressed="true">侧栏</button>
+                <button type="button" data-layout="wide" aria-pressed="false">宽屏</button>
+            </div>
+            <button type="button" class="theme-switch" id="theme-toggle" title="切换为浅色主题" aria-label="切换为浅色主题"><svg aria-hidden="true"><use href="#sun"/></svg></button>
+        </div>
+    </header>
+
+    <main class="workspace" id="workspace" data-layout="sidebar">
+        <section class="editor" aria-label="模拟编辑器，仅用于展示侧栏比例">
+            <div class="editor-tabs"><div class="editor-tab active"><span class="file-type">TS</span> requestUsage.ts <span style="color:var(--green);font-size:10px">M</span></div><div class="editor-tab"><span class="file-type">TS</span> relay.ts</div></div>
+            <div class="editor-path">src <span aria-hidden="true"> / </span> chatRuntime <span aria-hidden="true"> / </span> requestUsage.ts</div>
+            <pre class="editor-code"><code><span class="ln"> 1</span><span class="cm">/** 请求与响应的精确关联。 */</span>
+<span class="ln"> 2</span><span class="kw">export class</span> <span class="fn">RequestUsageRegistry</span> {
+<span class="ln"> 3</span>    <span class="kw">private</span> generation = <span class="prop">0</span>;
+<span class="ln"> 4</span>    <span class="kw">private readonly</span> entries = <span class="kw">new</span> <span class="fn">Map</span>();
+<span class="ln"> 5</span>
+<span class="ln"> 6</span>    <span class="cm">/** 统计归属在请求开始时冻结。 */</span>
+<span class="ln"> 7</span>    <span class="kw">public</span> <span class="fn">registerRequest</span>(context) {
+<span class="ln"> 8</span>        <span class="kw">if</span> (!context.sessionId) <span class="kw">return</span>;
+<span class="ln"> 9</span>
+<span class="ln">10</span>        <span class="kw">this</span>.entries.<span class="fn">set</span>(context.requestId, {
+<span class="ln">11</span>            context,
+<span class="ln">12</span>            generation: <span class="kw">this</span>.generation
+<span class="ln">13</span>        });
+<span class="ln">14</span>    }
+<span class="ln">15</span>
+<span class="ln">16</span>    <span class="cm">/** 清理绑定，拒绝旧会话的迟到报告。 */</span>
+<span class="ln">17</span>    <span class="kw">public</span> <span class="fn">clearRequestUsageBindings</span>() {
+<span class="ln">18</span>        <span class="kw">this</span>.generation++;
+<span class="ln">19</span>        <span class="kw">this</span>.entries.<span class="fn">clear</span>();
+<span class="ln">20</span>    }
+<span class="ln">21</span>}</code></pre>
+            <div class="editor-empty"><span>⌘ S</span> 保存　 <span>⌘ ⇧ P</span> 命令面板</div>
+            <div class="editor-status"><span>⌥ fix/request-usage-isolation</span><span>UTF-8　 TypeScript　Ln 12, Col 18</span></div>
+        </section>
+
+        <section class="chat" aria-label="聊天区设计样板">
+            <header class="chat-heading">
+                <div class="chat-brand"><svg aria-hidden="true"><use href="#spark"/></svg> LLS CCAI <span class="parallel-label">并行任务</span></div>
+                <div class="heading-actions">
+                    <button class="icon-button" type="button" data-demo="这里会打开会话列表" title="会话列表" aria-label="会话列表"><svg aria-hidden="true"><use href="#history"/></svg></button>
+                    <button class="icon-button" type="button" data-demo="这里会新建聊天，本样板不会清空消息" title="新建聊天" aria-label="新建聊天"><svg aria-hidden="true"><use href="#plus"/></svg></button>
+                    <button class="icon-button" type="button" data-demo="这里会显示更多操作" title="更多操作" aria-label="更多操作"><svg aria-hidden="true"><use href="#more"/></svg></button>
+                </div>
+            </header>
+            <div class="session-heading">
+                <h1>修复请求用量关联</h1>
+                <div class="session-meta"><span class="status-dot"></span> 已完成 <span aria-hidden="true">·</span> 当前工作区 <span aria-hidden="true">·</span> 3 个文件已修改</div>
+            </div>
+            <div class="messages" id="messages">
+                <div class="message-inner">
+                    <div class="date-divider">今天 · 13:42</div>
+                    <article class="user-message" aria-label="用户消息">
+                        <p>修复请求用量关联问题。上游重复使用响应 ID 时，统计不要串到其他请求；同时检查左右会话隔离和历史恢复。</p>
+                        <span class="user-file"><svg aria-hidden="true"><use href="#file"/></svg> requestUsage.ts</span>
+                    </article>
+                    <article class="assistant-message" aria-label="助手回复">
+                        <div class="assistant-label"><span class="assistant-avatar"><svg aria-hidden="true"><use href="#spark"/></svg></span><strong>LLS CCAI</strong><span class="model-name">gpt-6.1-sol</span></div>
+                        <p>已定位到问题：旧消息会在收到新统计时重新绑定，遇到重复响应 ID 就可能出现归属错误。</p>
+                        <details class="reasoning">
+                            <summary><svg class="chevron" aria-hidden="true"><use href="#chevron"/></svg>检查关联逻辑与事件顺序 <span style="color:var(--faint)">· 8 秒</span></summary>
+                            <div class="reasoning-content">先确认请求身份如何进入关联表，再检查用量和正文乱序时的回填路径。保持工具调用 ID 和实际 token 数不变，仅隔离下行消息身份。</div>
+                        </details>
+                        <div class="tools" aria-label="工具执行记录">
+                            <details class="tool">
+                                <summary><svg class="tool-icon" aria-hidden="true"><use href="#file"/></svg><span class="tool-name">读取文件</span><span class="tool-path">requestUsage.ts</span><svg class="tool-result" aria-label="成功"><use href="#check"/></svg><svg class="chevron" aria-hidden="true"><use href="#chevron"/></svg></summary>
+                                <div class="tool-body"><pre>src/chatRuntime/requestUsage.ts
+已读取请求关联表与消息绑定逻辑。</pre></div>
+                            </details>
+                            <details class="tool">
+                                <summary><svg class="tool-icon" aria-hidden="true"><use href="#code"/></svg><span class="tool-name">编辑文件</span><span class="tool-path">3 个文件 · +42 −16</span><svg class="tool-result" aria-label="成功"><use href="#check"/></svg><svg class="chevron" aria-hidden="true"><use href="#chevron"/></svg></summary>
+                                <div class="tool-body"><pre>requestUsage.ts       请求身份与代次校验
+responseIdentity.ts   唯一下行消息 ID
+leftUsage.test.ts     初始化顺序回归测试</pre></div>
+                            </details>
+                            <details class="tool">
+                                <summary><svg class="tool-icon" aria-hidden="true"><use href="#terminal"/></svg><span class="tool-name">运行测试</span><span class="tool-path">62 项通过</span><svg class="tool-result" aria-label="成功"><use href="#check"/></svg><svg class="chevron" aria-hidden="true"><use href="#chevron"/></svg></summary>
+                                <div class="tool-body"><pre><span class="tool-note">✓</span> 重复响应 ID 仍按请求独立关联
+<span class="tool-note">✓</span> 用量先到和正文先到均正确回填
+<span class="tool-note">✓</span> 旧会话迟到报告被拒绝
+<span class="tool-note">✓</span> 历史恢复保留已有统计
+
+Tests: 62 passed · 0 failed</pre></div>
+                            </details>
+                        </div>
+                        <h2>已完成的修复</h2>
+                        <ul class="change-list">
+                            <li><span><strong>请求独立归属。</strong> 每次响应分配唯一消息 ID，不再依赖服务商重复的 ID。</span></li>
+                            <li><span><strong>会话之间不串统计。</strong> 旧请求只更新自己的消息，不覆盖新请求的计量条。</span></li>
+                            <li><span><strong>历史可恢复。</strong> 已保存统计保持原归属，缺失数据不做猜测。</span></li>
+                        </ul>
+                        <div class="code-block">
+                            <div class="code-heading"><span>responseIdentity.ts</span><button type="button" class="copy-button" id="copy-code" aria-label="复制代码"><svg aria-hidden="true"><use href="#copy"/></svg><span>复制</span></button></div>
+                            <pre><code id="sample-code"><span class="kw">return</span> <span class="str">`msg_llsccai_${context.requestId}`</span>;</code></pre>
+                        </div>
+                        <p>工具调用 ID、正文、签名和实际 token 数保持不变。</p>
+                        <div class="success-note"><svg aria-hidden="true"><use href="#check-circle"/></svg><div><strong>验证通过，可以开始调试</strong><small>类型检查、编译通过 · 专项测试 62/62<br>连续三轮完整回归均无失败。</small></div></div>
+                        <div class="response-footer">
+                            <div class="usage">输入 <b>3,240</b> · 缓存 <b>24,800</b> · 输出 <b>1,126</b><br>缓存命中 <b>88.45%</b> · 仅为样例数据</div>
+                            <div class="response-actions">
+                                <button type="button" class="icon-button" data-demo="本样板仅演示回复操作" title="复制回复" aria-label="复制回复"><svg aria-hidden="true"><use href="#copy"/></svg></button>
+                                <button type="button" class="icon-button" data-demo="已记录演示反馈，不会上传数据" title="反馈" aria-label="反馈"><svg aria-hidden="true"><use href="#thumb"/></svg></button>
+                                <button type="button" class="icon-button" data-demo="不会重新发送请求或调用模型" title="重新生成" aria-label="重新生成"><svg aria-hidden="true"><use href="#refresh"/></svg></button>
+                            </div>
+                        </div>
+                    </article>
+                </div>
+            </div>
+            <footer class="composer-area">
+                <div class="composer-inner">
+                    <div class="composer-context"><span><svg aria-hidden="true"><use href="#file"/></svg> requestUsage.ts <span style="color:var(--faint)">: 1–48</span></span><span>当前文件</span></div>
+                    <form class="composer" id="composer-form">
+                        <textarea id="composer-input" aria-label="消息输入框" placeholder="继续提问，或描述下一步要做的事…"></textarea>
+                        <div class="composer-toolbar">
+                            <div class="composer-options">
+                                <button type="button" class="chip" data-demo="这里会添加文件或图片" title="添加上下文" aria-label="添加上下文"><svg aria-hidden="true"><use href="#plus"/></svg></button>
+                                <button type="button" class="chip primary" data-demo="这里会打开模型配置"><svg aria-hidden="true"><use href="#spark"/></svg> gpt-6.1-sol <svg aria-hidden="true"><use href="#down"/></svg></button>
+                                <button type="button" class="chip" data-demo="这里会配置任务流模型"><svg aria-hidden="true"><use href="#flow"/></svg> 任务流</button>
+                                <button type="button" class="chip" data-demo="这里会打开图片与 GIF 配置"><svg aria-hidden="true"><use href="#image"/></svg> 图片</button>
+                            </div>
+                            <button type="submit" class="send" title="发送（仅演示）" aria-label="发送（仅演示）"><svg aria-hidden="true"><use href="#up"/></svg></button>
+                        </div>
+                    </form>
+                    <div class="composer-settings"><span class="setting"><svg style="height:11px;width:11px" aria-hidden="true"><use href="#shield"/></svg> 自动编辑</span><span class="setting"><span class="switch on" aria-hidden="true"></span> 自动压缩</span><span class="context-budget">28.0k / 200k</span></div>
+                </div>
+            </footer>
+        </section>
+    </main>
+    <footer class="design-footer"><span><strong>独立视觉样板</strong> · 不连接模型、不修改文件、不影响现有聊天</span><span>工具记录可展开　/　深浅主题切换　/　侧栏与宽屏预览</span></footer>
+    <div class="demo-notice" id="demo-notice" role="status" hidden></div>
+    <script>
+        'use strict';
+        const workspace = document.getElementById('workspace');
+        const notice = document.getElementById('demo-notice');
+        let noticeTimer;
+
+        /** Display local-only feedback; the sample never submits a model or network request. */
+        function showNotice(message) {
+            clearTimeout(noticeTimer);
+            notice.textContent = message;
+            notice.hidden = false;
+            noticeTimer = setTimeout(() => { notice.hidden = true; }, 2800);
+        }
+
+        /** Switch the mock editor/sidebar ratio without changing conversation content. */
+        function setLayout(layout) {
+            workspace.dataset.layout = layout;
+            document.querySelectorAll('.segmented button').forEach(button => {
+                button.setAttribute('aria-pressed', String(button.dataset.layout === layout));
+            });
+        }
+        document.querySelectorAll('.segmented button').forEach(button => {
+            button.addEventListener('click', () => setLayout(button.dataset.layout));
+        });
+
+        /** Toggle two accessible, self-contained color palettes without system or extension settings. */
+        function toggleTheme() {
+            const light = document.documentElement.dataset.theme !== 'light';
+            document.documentElement.dataset.theme = light ? 'light' : 'dark';
+            const button = document.getElementById('theme-toggle');
+            const label = light ? '切换为深色主题' : '切换为浅色主题';
+            button.title = label;
+            button.setAttribute('aria-label', label);
+        }
+        document.getElementById('theme-toggle').addEventListener('click', toggleTheme);
+        document.querySelectorAll('[data-demo]').forEach(button => {
+            button.addEventListener('click', () => showNotice(button.dataset.demo));
+        });
+        document.getElementById('composer-form').addEventListener('submit', event => {
+            event.preventDefault();
+            showNotice('这是设计样板，不会发送消息或调用模型。');
+        });
+
+        /** Exercise the copy affordance only when clipboard access is available in this local preview. */
+        async function copySample() {
+            try {
+                await navigator.clipboard.writeText(document.getElementById('sample-code').textContent);
+                showNotice('示例代码已复制');
+            } catch { showNotice('请选中示例代码手动复制'); }
+        }
+        document.getElementById('copy-code').addEventListener('click', copySample);
+    </script>
+</body>
+</html>

@@ -15,6 +15,8 @@ import * as os from 'os';
 
 import type { ChatComposerAttachment, ChatRoute, ChatSegment, WebviewToExtension } from '../chat/protocol';
 import { Logger } from '../logger';
+import { trackConversationSend } from '../remoteWorkspace/activity';
+import { mainRemoteToken, hasMainRemoteToken, bindMainOutputCommand } from '../remoteWorkspace/mainToken';
 import { readClipboardImage } from './clipboardImages';
 import { getChatViewHost } from '../runtime';
 import { ensureChatCliStarted } from './cliLifecycle';
@@ -310,7 +312,7 @@ export async function buildUserDisplaySegments(prompt: string, attachments?: Cha
 }
 
 /**
- * 从单个附件读取图片并构造 image 片段。
+ * Read only bounded image previews; oversized previews keep the original CLI file reference without inline bytes.
  *
  * @param attachment 用户输入框附件。
  * @returns 图片可读时返回 image 片段；非图片或读取失败时返回 undefined。
@@ -320,7 +322,12 @@ export async function buildImageSegmentFromAttachment(attachment: ChatComposerAt
     const mediaType = getImageMediaTypeFromPath(attachment.path);
     if (!mediaType) return undefined;
     try {
-        const bytes = await vscode.workspace.fs.readFile(vscode.Uri.file(attachment.path));
+        const uri = vscode.Uri.file(attachment.path);
+        const limit = 4 * 1024 * 1024;
+        const info = await vscode.workspace.fs.stat(uri);
+        if (info.size > limit) return { kind: 'fileRef', filePath: attachment.path, text: attachment.name || path.basename(attachment.path) };
+        const bytes = await vscode.workspace.fs.readFile(uri);
+        if (bytes.byteLength > limit) return { kind: 'fileRef', filePath: attachment.path, text: attachment.name || path.basename(attachment.path) };
         const base64 = Buffer.from(bytes).toString('base64');
         return {
             kind: 'image',
@@ -547,7 +554,13 @@ async function waitForCompactionBeforeSend(text: string, hidden: boolean): Promi
  * @param text 用户输入文本。
  * @param options 可选路由、恢复身份及自动通知的投递前守卫；守卫失败不创建新回合。
  */
-export async function sendUserMessageToCli(text: string, options: { hidden?: boolean; suppressResponse?: boolean; forceRoute?: ChatRoute; recovery?: Readonly<RecoveryContext>; signal?: AbortSignal; beforeSend?: () => Promise<void>; isTargetCurrent?: () => boolean } = {}): Promise<void> {
+export async function sendUserMessageToCli(text: string, options: { composerInput?: string; hidden?: boolean; suppressResponse?: boolean; forceRoute?: ChatRoute; recovery?: Readonly<RecoveryContext>; signal?: AbortSignal; beforeSend?: () => Promise<void>; isTargetCurrent?: () => boolean; remoteCommandId?: string } = {}): Promise<void> {
+    const release = trackConversationSend(mainRemoteToken);
+    try { await sendUserMessageToCliOwned(text, options); } finally { release(); }
+}
+
+/** Run the local send workflow and bind this send's output identity across message_stop-created assistant messages. */
+async function sendUserMessageToCliOwned(text: string, options: { composerInput?: string; hidden?: boolean; suppressResponse?: boolean; forceRoute?: ChatRoute; recovery?: Readonly<RecoveryContext>; signal?: AbortSignal; beforeSend?: () => Promise<void>; isTargetCurrent?: () => boolean; remoteCommandId?: string }): Promise<void> {
     if ((await import('../setup/gate')).isCliUpdateInProgress()) throw new Error('CLI update in progress');
     // 压缩在途时先等它结束再发：任务流续推、自愈重发、超时 Continue 都走这里，
     // 若不拦截，新请求会与压缩摘要请求并发，压缩结果也可能被新一轮覆盖。
@@ -559,6 +572,7 @@ export async function sendUserMessageToCli(text: string, options: { hidden?: boo
         await options.beforeSend();
     }
     chatCliCancelState.requested = false;
+    bindMainOutputCommand(options.remoteCommandId);
     chatSessionState.activeAssistantMessageId = undefined;
 
     const route = options.forceRoute ?? chatRouteState.active;
@@ -573,10 +587,11 @@ export async function sendUserMessageToCli(text: string, options: { hidden?: boo
     const suppressResponse = options.suppressResponse === true;
     if (suppressResponse) hiddenCliResponseTurnsByRoute[cliRoute] += 1;
 
-    Logger.info(`用户发送内容(${route}, hidden=${hidden})：${requireDeps().formatLogPreview(outgoingText)}`);
+    Logger.info(outgoingText.startsWith('[image-generation-result]\n') ? `图片结果通知(${route})：length=${outgoingText.length}` : `用户发送内容(${route}, hidden=${hidden})：${requireDeps().formatLogPreview(outgoingText)}`);
 
     if (!hidden) {
         const assistantMessage = await createActiveAssistantMessage(route);
+        if (hasMainRemoteToken(options.remoteCommandId)) assistantMessage.remoteCommandId = options.remoteCommandId;
         Logger.info(`Chat 已创建 ${route} assistant 输出区域：id=${assistantMessage.id}`);
     }
     try {
@@ -594,9 +609,9 @@ export async function sendUserMessageToCli(text: string, options: { hidden?: boo
             const identity = beginRecoveryTurn({ sessionId: getSessionIdForRoute(cliRoute), cliInstanceId, route, originalPrompt: outgoingText, deliveryState: 'unknown' });
             bindRecoveryAdapter(adapter, identity);
         } else if (options.recovery) bindRecoveryAdapter(adapter, options.recovery);
-        noteCliTurn(1);
+        if (options.isTargetCurrent && !options.isTargetCurrent()) throw new Error('Automatic notification target changed');
+        noteCliTurn(1, options.composerInput);
         try {
-            if (options.isTargetCurrent && !options.isTargetCurrent()) throw new Error('Automatic notification target changed');
             if (!options.recovery) {
                 mainCompactionFailures.reset(getSessionIdForRoute(cliRoute));
                 mainCompactionFailures.reset('');
@@ -621,7 +636,7 @@ export async function submitRecoveryMessage(context: Readonly<RecoveryContext>, 
     signal.throwIfAborted();
     if (!context.sessionId || getSessionIdForRoute('normal') !== context.sessionId) throw new Error('Original recovery session unavailable');
     const text = context.deliveryState === 'not_sent' ? context.originalPrompt : 'Continue from the interrupted request using existing tool results. Do not repeat completed operations.';
-    await sendUserMessageToCli(text, { recovery: context, signal });
+    await sendUserMessageToCli(text, { recovery: context, signal, remoteCommandId: hasMainRemoteToken(mainRemoteToken.commandId) ? mainRemoteToken.commandId : undefined });
 }
 
 /**

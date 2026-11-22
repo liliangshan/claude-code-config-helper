@@ -3,6 +3,8 @@
 import * as fs from 'fs/promises';
 import * as vscode from 'vscode';
 
+import { cancelOfficeDialog } from '../remoteWorkspace/officeDialog';
+import { watchOfficeGuide } from '../remoteWorkspace/officeGuide';
 import { CHAT_SECONDARY_VIEW_ID } from '../constants';
 import { Logger } from '../logger';
 import { attachImageView, imageScope } from '../imageTools/entry';
@@ -38,6 +40,7 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
     private imageResultSending = false;
     private disposed = false;
     private imageSubscription?: vscode.Disposable;
+    private releaseOfficeGuide?: () => void;
     private pendingSetupView?: vscode.WebviewView;
     private pendingSetupMessages?: vscode.Disposable;
     private pendingSetupVisibility?: vscode.Disposable;
@@ -86,11 +89,13 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
     public constructor(private readonly context: vscode.ExtensionContext) { this.imageReceipts = new ImageResultReceipts(context.workspaceState); }
 
     /**
-     * Resolve the right chat and automatically activate the shared wizard when setup is incomplete.
+     * Resolve the right chat, gate incomplete setup, and deliver public guide links after the Webview reports ready.
      * @param webviewView Host-created right-side view; no CLI is started before the setup gate succeeds.
      */
     public async resolveWebviewView(webviewView: vscode.WebviewView): Promise<void> {
         this.releaseSetupPlaceholder();
+        this.releaseOfficeGuide?.();
+        this.releaseOfficeGuide = undefined;
         if (!await (await import('../setup/gate')).requireSetup()) {
             const nonce = this.createNonce();
             webviewView.webview.options = { enableScripts: true };
@@ -126,6 +131,10 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
         this.updateNativeTitle();
         webviewView.webview.html = await this.buildHtml(webviewView.webview);
         webviewView.webview.onDidReceiveMessage((message: WebviewToExtension | Record<string, unknown>) => {
+            if (message.type === 'webview/ready' && this.target?.view === webviewView) {
+                this.releaseOfficeGuide?.();
+                this.releaseOfficeGuide = watchOfficeGuide(update => { void this.postMessage(update); });
+            }
             if (message.type === 'leftSessions/show' || message.type === 'leftSessions/list' || message.type === 'editorSession/new' || message.type === 'editorSession/list') {
                 void vscode.commands.executeCommand('claudeRouter.chat.openParallelSessions'); return;
             }
@@ -139,6 +148,8 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
         });
         webviewView.onDidDispose(() => {
             if (this.target?.view === webviewView) {
+                cancelOfficeDialog('main');
+                this.releaseOfficeGuide?.(); this.releaseOfficeGuide = undefined;
                 this.imageSubscription?.dispose(); this.imageSubscription = undefined;
                 this.target = undefined;
             }
@@ -250,6 +261,9 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
         catch { /* A disposed originating view needs no reply. */ }
     }
 
+    /** Capture the resolved Webview identity so a modal response cannot follow a replacement page. */
+    public getRemoteOfficeTarget(): vscode.Webview | undefined { return this.target?.webview; }
+
     /**
      * 判断当前 Chat Webview 是否已经由 VS Code 创建并解析。
      *
@@ -304,11 +318,11 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
         this.pendingSetupView = undefined;
     }
 
-    /**
-     * 释放 WebviewPanel 与事件资源。
-     */
+    /** Release the chat view, guide subscription and event resources. */
     public dispose(): void {
         this.disposed = true;
+        cancelOfficeDialog('main');
+        this.releaseOfficeGuide?.(); this.releaseOfficeGuide = undefined;
         this.imageSubscription?.dispose(); this.imageSubscription = undefined;
         this.releaseSetupPlaceholder();
         this.flushPatchQueue();
@@ -410,6 +424,8 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
             .replace('<body>', '<body class="sidebar-chat">')
             .replace(/{{cspSource}}/g, webview.cspSource)
             .replace(/{{nonce}}/g, nonce)
+            .replace(/{{remoteOfficeStyleUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'remoteOffice.css'))))
+            .replace(/{{remoteOfficeScriptUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'remoteOffice.js'))))
             .replace(/{{imageStyleUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'imageGeneration.css'))))
             .replace(/{{imageScriptUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'imageGeneration.js'))))
             .replace(/{{chatPolishStyleUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'chatPolish.css'))))

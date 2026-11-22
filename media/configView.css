@@ -13,6 +13,8 @@
     --button: var(--vscode-button-background);
     --button-fg: var(--vscode-button-foreground);
     --danger: var(--vscode-errorForeground);
+    /* Error/icon colors are not guaranteed to contrast as small action labels on a theme surface. */
+    --danger-label: color-mix(in srgb, var(--vscode-errorForeground, #c42b1c) 65%, var(--fg));
     --success: #35b66b;
 }
 
@@ -170,7 +172,8 @@ body {
 }
 
 .header .toolbar-actions .toolbar-btn-accent {
-    color: var(--ent-accent);
+    /* Navigation text uses the theme link foreground, never a focus-ring/background color. */
+    color: var(--vscode-textLink-foreground, var(--fg));
 }
 
 .header .toolbar-actions #btn-editor-chat {
@@ -424,14 +427,25 @@ body {
     background: color-mix(in srgb, var(--ent-accent) 14%, transparent);
 }
 
+.provider-head .card-actions button.secondary:not(:disabled):hover,
+.model-table .row-actions button.secondary:not(:disabled):hover {
+    /* Match transparent card actions even when the shared secondary-hover rule has higher specificity. */
+    color: var(--fg);
+    background: var(--vscode-toolbar-hoverBackground, var(--card));
+}
+
 .provider-head .card-actions button.danger {
-    color: var(--danger);
+    color: var(--danger-label);
     background: transparent;
     border-color: color-mix(in srgb, var(--danger) 40%, transparent);
 }
 
-.provider-head .card-actions button.danger:hover {
-    background: color-mix(in srgb, var(--danger) 16%, transparent);
+.provider-head .card-actions button.danger:not(:disabled):hover,
+.model-table .row-actions button.danger:not(:disabled):hover {
+    /* Keep error text on an opaque surface instead of layering two tinted table/card hover backgrounds. */
+    background: var(--bg);
+    color: var(--danger-label);
+    border-color: var(--danger);
 }
 
 .model-table {
@@ -464,7 +478,7 @@ body {
 }
 
 .model-table .row-actions button.danger {
-    color: var(--danger);
+    color: var(--danger-label);
     background: transparent;
     border-color: color-mix(in srgb, var(--danger) 35%, transparent);
 }
@@ -486,14 +500,14 @@ body {
     min-height: 32px;
     padding: 6px 14px;
     border-radius: 8px;
-    background: var(--ent-accent);
-    color: var(--vscode-button-foreground, #fff);
+    background: var(--button);
+    color: var(--button-fg);
     font-weight: 600;
-    transition: filter 0.15s ease;
+    transition: background-color 0.15s ease;
 }
 
-#btn-new-provider:hover {
-    filter: brightness(1.08);
+#btn-new-provider:not(:disabled):hover {
+    background: var(--vscode-button-hoverBackground, var(--button));
 }
 
 .modal {
@@ -539,9 +553,9 @@ body {
     }
     .provider-head .card-actions button {
         width: 100%;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
+        overflow-wrap: anywhere;
+        white-space: normal;
+        line-height: 1.5;
     }
     .model-table th:nth-child(2),
     .model-table td:nth-child(2) {
@@ -674,7 +688,7 @@ body {
 .toolbar-actions .toolbar-btn:hover {
     background: color-mix(in srgb, var(--vscode-button-background) 18%, transparent);
     border-color: color-mix(in srgb, var(--vscode-button-background) 35%, transparent);
-    color: var(--vscode-button-background);
+    color: var(--vscode-textLink-foreground, var(--fg));
     transform: translateY(-1px);
     box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12);
 }
@@ -690,7 +704,7 @@ body {
 }
 
 .toolbar-actions .toolbar-btn-accent {
-    color: var(--vscode-button-background);
+    color: var(--vscode-textLink-foreground, var(--fg));
 }
 
 .toolbar-actions .toolbar-btn-accent:hover {
@@ -744,14 +758,26 @@ button,
     cursor: pointer;
 }
 
+/* Secondary button foreground must match its theme surface, not the editor text color. */
 button.secondary {
-    color: var(--fg);
-    background: var(--vscode-button-secondaryBackground);
+    color: var(--vscode-button-secondaryForeground, var(--fg));
+    background: var(--vscode-button-secondaryBackground, var(--card));
+}
+
+button.secondary:not(:disabled):hover {
+    background: var(--vscode-button-secondaryHoverBackground, var(--vscode-button-secondaryBackground, var(--card)));
 }
 
 button.danger {
-    color: #fff;
-    background: var(--danger);
+    color: var(--danger-label);
+    background: var(--card);
+    outline: 1px solid var(--danger);
+    outline-offset: -1px;
+}
+
+button.danger:focus-visible {
+    outline: 2px solid var(--vscode-focusBorder, var(--fg));
+    outline-offset: 2px;
 }
 
 button:disabled {
@@ -1035,7 +1061,7 @@ textarea {
 }
 
 .switch input:checked + .switch-slider {
-    background: color-mix(in srgb, var(--button) 70%, transparent);
+    background: var(--button);
     border-color: var(--button);
 }
 
@@ -1050,6 +1076,13 @@ textarea {
     border-collapse: collapse;
 }
 
+.model-table td:first-child {
+    overflow-wrap: anywhere;
+}
+.model-table .model-alias {
+    display: block;
+    color: var(--muted);
+}
 .model-table th,
 .model-table td {
     border-top: 1px solid var(--border);

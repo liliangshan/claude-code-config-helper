@@ -87,3 +87,9 @@ export const BROWSER_TOOL_SCHEMAS: readonly McpToolSchema<BrowserToolName>[] = [
 
 /** 判断输入是否为受支持的浏览器工具名。 */
 export const isBrowserToolName = createToolNameGuard(BROWSER_TOOL_SCHEMAS);
+
+/** Match only this extension's registered browser MCP tools when skipping its redundant CLI confirmation. */
+export function isBuiltinBrowserPermissionTool(name: unknown): boolean {
+    return typeof name === 'string' && name.startsWith(BROWSER_FULL_TOOL_PREFIX)
+        && isBrowserToolName(name.slice(BROWSER_FULL_TOOL_PREFIX.length));
+}

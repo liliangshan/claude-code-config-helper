@@ -2,6 +2,77 @@
 
 All notable changes to this extension are documented in this file.
 
+## [3.2.100] - 2026-11-23
+
+### Changed
+
+- Added English and Chinese Marketplace keywords for AI chat, model switching, and remote workspaces.
+
+## [3.2.99] - 2026-11-20
+
+### Added
+
+- Remote Office accepts an image with or without a text prompt in the bound main or parallel conversation. The extension reports image support per ready conversation, not per account.
+- Compatible remote clients can request a restart of the selected idle CLI and receive per-request model usage when the provider reports it.
+
+### Changed
+
+- The extension downloads the JPEG over the computer's saved mainland or international route. It verifies the image digest before passing a local file reference to the CLI. A failed download does not start a text-only task.
+- Image downloads can take up to 180 seconds, within the service's delivery deadline. A matching workspace service records `INPUT_IMAGE_TIMEOUT` separately from an unavailable target.
+
+## [3.2.98] - 2026-11-19
+
+### Fixed
+
+- Remote Office now uses the selected conversation's live send/stop state for new messages. Once a connected, ready main or parallel composer stops generating, an earlier command with an unknown result no longer blocks a new submission or requires manual review first.
+- A new submission gets its own command ID. Older results are kept separately, and a late acknowledgement cannot clear the new turn. A missing receipt does not cause an automatic resend or turn an unknown result into a success.
+
+### Upgrade
+
+- Use the matching workspace service and client for the updated send behavior. Existing directory bindings are retained. Reload VS Code after active tasks finish to load the new extension code.
+
+## [3.2.97] - 2026-11-19
+
+### Changed
+
+- The empty-chat Remote Office guide uses the active connection route for the domain and the current extension language for the `/{language}/remote.html` path. For example, switching from Simplified Chinese to Japanese changes `/zh-cn/remote.html` to `/ja/remote.html` without changing the signed-in route.
+- Guide links update when the language changes, when you switch routes, and when you sign out. Before sign-in, Simplified Chinese defaults to the mainland China route; the other supported languages default to the international route.
+
+### Upgrade
+
+- This release includes the Remote Office and image format fixes from the 3.2.96 builds below. Wait for active tasks to finish before reloading VS Code. Existing bindings and settings are retained.
+
+### Validation
+
+- TypeScript compilation and the full local regression suite passed: 1,017 tests passed, 22 opt-in checks skipped, and no failures.
+
+## [3.2.96] - 2026-11-19
+
+### Added
+
+- **Remote Office** lets you sign in and link the current folder from the chat toolbar. Web, Android and mainland China WeChat mini program clients can view and send tasks to the linked main and parallel conversations independently. The linked computer performs the work; keep VS Code open and online.
+- Compatible remote clients mirror the extension's current send/stop state and can stop an active response in the selected conversation. A stop is tied to that specific run so a delayed request cannot stop a newer response.
+
+### Fixed
+
+- Image generation and editing now discard `frame_count` and `frame_duration_ms` unless `output_format` is explicitly `gif`. An unspecified format stays omitted so the upstream provider can use its default (typically PNG). Explicit GIF requests still validate dimensions and frame settings before submission.
+- Remote Office now identifies the main conversation by its owning VS Code workspace root rather than requiring the current CLI directory to equal the bound root. Moving into a real subdirectory no longer makes an existing main conversation appear unavailable on the website, Android app or WeChat mini-program. A separately opened nested workspace, another root or a symlink leading outside the bound folder does not inherit the grant. Parallel conversations retain their independent bindings.
+- Selecting a live main conversation no longer starts its CLI again. Remote task delivery rechecks the originating workspace and target after asynchronous preparation, before sending the message.
+
+### Changed
+
+- The empty chat now introduces Remote Office instead of Task Flow. Its guide link follows the signed-in route and the current interface language. Before sign-in, Simplified Chinese uses the mainland China route and the other languages use the international route. Task Flow remains available from the chat toolbar.
+- Both the login dialog and the bound-status dialog offer mobile access buttons. The mainland route offers Website, WeChat mini-program and Android app; the international route offers Website and Android app. Each opens its own QR code, and the website address can be copied without changing the binding.
+- Provider settings list models by their actual model IDs. Disabled models remain visible for management but are excluded from the chat model picker.
+
+### Upgrade
+
+- Existing directory bindings can be reused without setting `chat.cliCwd`. Remote stop requires a compatible workspace service and client. Reload the VS Code window after active tasks finish to load the extension update.
+
+### Validation
+
+- TypeScript compilation and the local regression suite passed: 1,017 tests passed, 22 opt-in checks skipped, and no failures. The shared chat page was checked in Chrome for all seven guide translations, all 14 route/locale link combinations, live route changes, and dismissal. These local checks do not replace on-device acceptance.
+
 ## [3.2.95] - 2026-11-11
 
 ### Changed

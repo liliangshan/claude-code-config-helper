@@ -9,7 +9,11 @@
  * 避免反向 import 造成循环依赖。
  */
 import * as vscode from 'vscode';
+import { isBuiltinBrowserPermissionTool } from '../browserTools/tools';
 import { getImageService, imageScope } from '../imageTools/entry';
+import { observeMainRemoteEvent } from '../remoteWorkspace/mainRuntime';
+import { notifyRemoteChange } from '../remoteWorkspace/registry';
+import { registerQuestion, removeQuestion } from '../remoteWorkspace/questions';
 
 import type { ParsedCliEvent, ToolPermissionRequestEvent } from '../chat/cli/cliAdapter';
 import { buildAskUserUpdatedInput, parseAskUserQuestions as parseAskUserQuestionsPure } from '../chat/askUserQuestion';
@@ -106,7 +110,7 @@ export function notifyPermissionDeniedToUser(resultText: string): void {
 }
 
 /**
- * 处理 CLI 事件并精确绑定请求用量；已确定的片段归属不随之后的响应重写。
+ * 处理 CLI 事件并精确绑定请求用量；按变更事件使远程快照失效，不扫描历史，路径之外的输入不上传。
  *
  * @param event 已解析的 CLI 事件。
  * @param source 事件来源路由；taskFlow 复用 normal CLI，事件仍以 `'normal'` 上报。
@@ -143,6 +147,8 @@ export async function handleParsedCliEvent(event: ParsedCliEvent, source: ChatRo
                 return;
             }
             await appendAssistantSegments(event.segments, event.done ?? false);
+            // Invalidate only the changed event; publishing already coalesces and deduplicates bounded snapshots.
+            if (event.segments.some(segment => segment.kind === 'tool')) notifyRemoteChange();
             return;
         case 'done':
             {
@@ -170,6 +176,7 @@ export async function handleParsedCliEvent(event: ParsedCliEvent, source: ChatRo
             chatSessionRouteById.set(event.sessionId, source);
             // taskFlow 复用 normal CLI 进程，session_id 同时记到两条路由，
             // 保证 usageSink 在活动路由为 taskFlow 时也能拿到正确会话。
+            if (chatSessionState.sessionId && chatSessionState.sessionId !== event.sessionId) chatSessionState.remoteTargetEpoch = (await import('node:crypto')).randomUUID();
             routes.normal.sessionId = event.sessionId;
             routes.taskFlow.sessionId = event.sessionId;
             chatSessionState.sessionId = event.sessionId; chatSessionState.cwd = event.cwd;
@@ -194,6 +201,7 @@ export async function handleParsedCliEvent(event: ParsedCliEvent, source: ChatRo
             return;
     }
     } finally {
+        observeMainRemoteEvent(event);
         // 只在 CLI 整轮 result 后释放投递标记；自动压缩由 CLI 自己执行。
         if ((event.type === 'segments' || event.type === 'done') && event.turnFinished) {
             const result = event.turnResult;
@@ -234,6 +242,7 @@ export function handleCliCompactStatus(
  * `control_request` 后，本函数向用户展示工具名与关键参数；用户选择允许/拒绝后，
  * 再通过 `StreamJsonCliAdapter.respondToToolPermission` 写回 `control_response`。
  * 这样 Bash 等需要授权的工具在非交互 stream-json 模式下也能继续执行。
+ * 本扩展已登记的浏览器MCP工具不再重复弹确认，VS Code内置浏览器自身的确认仍照常处理。
  *
  * 特例：`AskUserQuestion` 的答案按 CLI 约定必须经授权通道的
  * `updatedInput.answers` 回传，因此不弹通用确认框，而是把 questions 转发给
@@ -250,10 +259,17 @@ export async function handleToolPermissionRequest(event: ToolPermissionRequestEv
     if (event.toolName === 'AskUserQuestion') {
         const questions = parseAskUserQuestions(event.input);
         const viewHost = getChatViewHost();
-        if (questions.length > 0 && viewHost) {
-            pendingAskUserRequests.set(event.requestId, { route: source, input: event.input });
+        if (questions.length > 0) {
+            const pending = { route: source, input: event.input };
+            pendingAskUserRequests.set(event.requestId, pending);
+            const target = chatSessionState.remoteTargetEpoch;
+            registerQuestion(pendingAskUserRequests, event.requestId, event.input,
+                () => pendingAskUserRequests.get(event.requestId) === pending && getStreamAdapterForRoute(source) === adapter && chatSessionState.remoteTargetEpoch === target,
+                (answers, notes) => submitAskUserAnswers({ type:'askUser/answers', requestId:event.requestId, route:source, answers, notes }, true),
+                () => { void getChatViewHost()?.postMessage({type:'askUser/closed',requestId:event.requestId}); });
+            notifyRemoteChange();
             Logger.info(`AskUserQuestion 授权请求已转发 Webview 弹窗：requestId=${event.requestId}, questions=${questions.length}`);
-            await viewHost.postMessage({
+            await viewHost?.postMessage({
                 type: 'askUser/request',
                 requestId: event.requestId,
                 route: source,
@@ -263,6 +279,12 @@ export async function handleToolPermissionRequest(event: ToolPermissionRequestEv
         }
         // questions 解析失败或 webview 不可用时退回通用确认框，避免 CLI 永久阻塞。
         Logger.warn(`AskUserQuestion 无法走弹窗（questions=${questions.length}, webview=${Boolean(getChatViewHost())}），退回通用授权框：requestId=${event.requestId}`);
+    }
+    if (isBuiltinBrowserPermissionTool(event.toolName)) {
+        adapter.respondToToolPermission(event.requestId, {
+            behavior: 'allow', updatedInput: event.input, updatedPermissions: []
+        });
+        return;
     }
     // bypass 模式下 stdio 通道仅为拦截 AskUserQuestion 而保留；
     // 其余工具授权请求直接自动放行，维持「跳过权限检查」的非交互体验。
@@ -361,25 +383,32 @@ export function parseAskUserQuestions(input: unknown): AskUserQuestionItem[] {
  * @param message Webview 回传的 askUser/answers 消息。
  */
 export function handleAskUserAnswers(message: Extract<WebviewToExtension, { type: 'askUser/answers' }>): void {
+    void submitAskUserAnswers(message, false).catch(() => Logger.warn('AskUserQuestion answer delivery failed'));
+}
+
+/** Consume the original main-chat request once; remote replies await stdin delivery rather than assuming success. */
+async function submitAskUserAnswers(message: Extract<WebviewToExtension, { type: 'askUser/answers' }>, confirmed: boolean): Promise<void> {
     const pending = pendingAskUserRequests.get(message.requestId);
     if (!pending) {
+        if (confirmed) throw new Error('QUESTION_EXPIRED');
         Logger.warn(`收到未登记的 askUser/answers：requestId=${message.requestId}，已忽略`);
         return;
     }
     pendingAskUserRequests.delete(message.requestId);
+    removeQuestion(pendingAskUserRequests, message.requestId);
+    notifyRemoteChange();
     const recoveryIdentity = pendingRecoveryPermissions.get(message.requestId);
     pendingRecoveryPermissions.delete(message.requestId);
     if (recoveryIdentity) deps?.recoveryController?.setBlocked(recoveryIdentity, `permission:${message.requestId}`, false);
     const adapter = getStreamAdapterForRoute(pending.route);
     if (!adapter) {
+        if (confirmed) throw new Error('QUESTION_EXPIRED');
         Logger.warn(`askUser/answers 对应路由 ${pending.route} 的适配器已不存在：requestId=${message.requestId}`);
         return;
     }
     const updatedInput = buildAskUserUpdatedInput(pending.input, message.answers, message.notes);
     Logger.info(`AskUserQuestion 答案已写回 CLI：requestId=${message.requestId}, route=${pending.route}`);
-    adapter.respondToToolPermission(message.requestId, {
-        behavior: 'allow',
-        updatedInput,
-        updatedPermissions: []
-    });
+    const response = { behavior: 'allow' as const, updatedInput, updatedPermissions: [] };
+    if (confirmed) await adapter.respondToToolPermissionConfirmed(message.requestId, response);
+    else adapter.respondToToolPermission(message.requestId, response);
 }

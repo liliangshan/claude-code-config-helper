@@ -1,4 +1,5 @@
 /** @file 内置 Chat Webview 与扩展宿主之间的基础消息协议。 */
+import type { RemoteOfficeRequest, RemoteOfficeResponse } from '../remoteWorkspace/officeProtocol';
 import type { NativeCompactionPolicy } from '../nativeCompactionPolicy';
 import type { RequestUsageSummary } from '../relay/requestUsage';
 export type { RequestUsageSummary } from '../relay/requestUsage';
@@ -173,6 +174,8 @@ export interface ChatMessage {
      * 重发出去的内容与首次发送时等价。
      */
     text?: string;
+    /** Explicit remote command provenance; never inferred from active focus or message text. */
+    remoteCommandId?: string;
     /** 是否仍在流式生成中。 */
     pending?: boolean;
     /** 消息路由来源，用于区分普通模型与专家模型输出。 */
@@ -287,6 +290,10 @@ export type ExtensionToWebview =
           type: 'session/init'; messages: ChatMessage[]; cliPath: string;
           /** Explicit history selection replaces the visible transcript even when message IDs match the cache. */
           replace?: boolean;
+          /** Independent-chat page navigation must not reset actual execution or recovery state. */
+          historyOnly?: boolean;
+          /** Choose page-top versus latest-message scroll after an explicit page change. */
+          historyPosition?: 'older' | 'latest';
       }
     | { type: 'session/title'; title: string; sessionId: string }
     | { type: 'session/edit-title'; title: string; sessionId: string }
@@ -294,7 +301,7 @@ export type ExtensionToWebview =
     | { type: 'request/recovery'; state: RequestRecoveryViewState | null }
     | { type: 'request/usage'; summary: RequestUsageSummary }
     | { type: 'message/append'; message: ChatMessage }
-    | { type: 'message/patch'; id: string; segments: ChatSegment[]; pending?: boolean; append?: boolean }
+    | { type: 'message/patch'; id: string; segments: ChatSegment[]; pending?: boolean; append?: boolean; historyOnly?: boolean }
     | {
           /**
            * 局部截断消息列表。
@@ -338,11 +345,14 @@ export type ExtensionToWebview =
     | { type: 'composer/addAttachments'; attachments: ChatComposerAttachment[]; focus?: boolean }
     | { type: 'composer/clipboardImagesResult'; results: Array<{ clientId: string; attachment?: ChatComposerAttachment }> }
     | { type: 'composer/replaceAttachment'; clientId: string; attachment: ChatComposerAttachment; focus?: boolean }
+    /** Close only the consumed/invalidated local question after another view answers or the CLI changes. */
+    | { type: 'askUser/closed'; requestId: string }
     | { type: 'permissionMode/current'; mode: ChatQuickPermissionMode }
     | { type: 'reasoningEffort/current'; effort: 'auto' | 'low' | 'medium' | 'high' | 'xhigh' }
     | { type: 'cacheTtl/current'; ttl: ChatCacheTtlOption }
     | { type: 'subagents/current'; enabled: boolean }
     /** 工作区代码预览状态；Markdown 和浏览器标签不受此开关限制。 */
+    | RemoteOfficeResponse
     | { type: 'codePreview/current'; enabled: boolean }
     /** 原生自动压缩开关、实际应用策略及待重启标记。 */
     | { type: 'autoCompact/current'; enabled: boolean; pending?: boolean; policy?: NativeCompactionPolicy }
@@ -586,6 +596,8 @@ export type WebviewToExtension =
     | { type: 'subagents/select'; enabled: boolean }
     /** 用户切换工作区代码预览开关。 */
     | { type: 'codePreview/select'; enabled: boolean }
+    /** 用户查看当前宿主目录的远程办公绑定；上下文由宿主提供，不接受网页路径。 */
+    | RemoteOfficeRequest
     /** 用户在输入框下方切换阈值自动压缩开关。 */
     | { type: 'autoCompact/select'; enabled: boolean }
     | {

@@ -833,6 +833,8 @@
         Object.assign(translations[language], { switchParallelSession: labels[0], switchParallelSessionTitle: labels[1] });
     });
 
+    Object.entries({en:'Remote workspace','zh-cn':'远程工作区','zh-tw':'遠端工作區',ja:'リモートワークスペース',ko:'원격 작업 공간',fr:'Espace distant',de:'Remote-Arbeitsbereich'}).forEach(([language,label]) => { translations[language].remoteWorkspace = label; });
+
     /** 读取翻译文案，缺失时回落英文，再回落 key 本身。 */
     function t(key) {
         return translations[currentLanguage]?.[key] || translations.en[key] || key;
@@ -968,9 +970,10 @@
         });
     }
 
-    /** 创建安全文本节点，避免 HTML 注入。 */
+    /** Escape config values used in HTML text or quoted attributes; preserve the original ID in the parsed DOM. */
     function text(value) {
-        return String(value == null ? '' : value);
+        return String(value == null ? '' : value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     }
 
     /** 生成轻量随机 ID。 */
@@ -1087,6 +1090,7 @@
                     </div>
                 </div>
                 <div class="toolbar toolbar-actions">
+                    <button id="btn-remote-workspace" type="button" class="toolbar-btn" data-i18n="remoteWorkspace">Remote workspace</button>
                     <button id="btn-editor-chat" type="button" class="toolbar-btn toolbar-btn-accent" data-i18n-title="switchParallelSessionTitle" data-i18n-aria-label="switchParallelSession" title="Return to the independent chat without restarting the current session." aria-label="Switch to parallel session">
                         <svg class="toolbar-btn-icon" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M2 2h12a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zm0 1v10h5V3zm6 0v10h6V3z"/></svg>
                         <span class="toolbar-btn-label" data-i18n="switchParallelSession">Switch to parallel session</span>
@@ -1253,7 +1257,7 @@
         `;
     }
 
-    /** 渲染提供商下的模型列表。 */
+    /** Render every manageable model by natural ID order without changing its saved order or hiding disabled rows. */
     function renderModels(provider) {
         if (!expandedProviderIds.has(provider.id)) {
             return '';
@@ -1261,13 +1265,16 @@
         if (!provider.models || provider.models.length === 0) {
             return `<div class="empty">${t('noModels')}</div>`;
         }
+        const collator = new Intl.Collator(currentLanguage, { numeric: true, sensitivity: 'base' });
+        const rows = [...provider.models].sort((a, b) => collator.compare(a.modelId, b.modelId)
+            || (a.modelId < b.modelId ? -1 : a.modelId > b.modelId ? 1 : 0));
         return `
             <table class="model-table">
-                <thead><tr><th>${t('displayName')}</th><th>${t('enableModel')}</th><th>${t('operation')}</th></tr></thead>
+                <thead><tr><th>${t('modelId')}</th><th>${t('enableModel')}</th><th>${t('operation')}</th></tr></thead>
                 <tbody>
-                    ${provider.models.map((model) => `
+                    ${rows.map((model) => `
                         <tr data-model-id="${text(model.modelId)}">
-                            <td>${text(model.displayName || model.modelId)}</td>
+                            <td>${text(model.modelId)}${model.displayName && model.displayName !== model.modelId ? `<small class="model-alias">${text(model.displayName)}</small>` : ''}</td>
                             <td>${renderSwitch('js-model-enabled', model.enabled !== false, t('enableModel'))}</td>
                             <td class="row-actions">
                                 <button class="secondary js-edit-model">${t('edit')}</button>
@@ -1419,6 +1426,7 @@
                 post('updateUiLanguage', configuredLanguage);
             });
         });
+        byId('btn-remote-workspace', (el) => el.addEventListener('click', () => post('openRemoteWorkspace')));
         byId('btn-editor-chat', (el) => el.addEventListener('click', () => post('openEditorSession')));
         byId('btn-editor-history', (el) => el.addEventListener('click', () => post('openEditorHistory')));
         document.querySelectorAll('[data-setup]').forEach(button => button.addEventListener('click', () => vscode.postMessage({ type: 'setupAction', action: button.dataset.setup })));

@@ -14,17 +14,26 @@ let identityQueue: Promise<unknown> = Promise.resolve();
 const pending = new Map<string, string>();
 const capabilities = new Map<string, { owner: string; cwd: string }>();
 const views = new Map<string, ImageViewBinding>();
-/** Initialize globally once; failures remain visible when users open image configuration. */
+let environmentRevision = 0;
+let environmentCache: { owner: ImageToolHost | undefined; revision: number; expires: number; value: Record<string, string> } | undefined;
+/** Initialize globally once and invalidate the non-secret CLI environment cache on committed configuration changes. */
 export async function configureImages(context: vscode.ExtensionContext, manager: ConfigManager): Promise<void> {
-    extensionContext = context; service = new ImageToolHost(context, manager); await service.initialize();
+    extensionContext = context; service = new ImageToolHost(context, manager);
+    environmentRevision++; environmentCache = undefined;
+    service.config.on('change', () => { environmentRevision++; environmentCache = undefined; });
+    await service.initialize();
 }
 /** Obtain the host service without exposing it to MCP subprocesses. */
 export function getImageService(): ImageToolHost | undefined { return service; }
-/** Publish only non-sensitive output switches and revision for MCP startup; invalid settings fall back to PNG. */
+/** Reuse only non-secret output switches for warm sends; changes invalidate immediately and a short TTL fences missed watches. */
 export async function imageToolEnvironment(): Promise<Record<string, string>> {
+    const owner = service, revision = environmentRevision;
+    if (environmentCache && environmentCache.owner === owner && environmentCache.revision === revision && environmentCache.expires > Date.now()) return { ...environmentCache.value };
     try {
-        const config = await service?.config.read();
-        return { [IMAGE_FORMATS_ENV]: config ? enabledImageFormats(config).join(',') : 'png', [IMAGE_GIF_ENV]: config?.supportsGif ? '1' : '0', [IMAGE_CONFIG_REVISION_ENV]: String(config?.revision ?? 0) };
+        const config = await owner?.config.read();
+        const value = { [IMAGE_FORMATS_ENV]: config ? enabledImageFormats(config).join(',') : 'png', [IMAGE_GIF_ENV]: config?.supportsGif ? '1' : '0', [IMAGE_CONFIG_REVISION_ENV]: String(config?.revision ?? 0) };
+        if (owner === service && revision === environmentRevision) environmentCache = { owner, revision, expires: Date.now() + 1000, value };
+        return value;
     } catch { return { [IMAGE_FORMATS_ENV]: 'png', [IMAGE_GIF_ENV]: '0', [IMAGE_CONFIG_REVISION_ENV]: 'invalid' }; }
 }
 /** Refresh only already-advertised built-in image tools from committed host capability; never edit CLI history. */
@@ -97,5 +106,6 @@ export async function receiveImageMessage(owner: string, message: ImageWebviewRe
 /** Stop image work before conversation shutdown and release no other extension state. */
 export async function shutdownImages(): Promise<void> {
     capabilities.clear(); views.clear(); const current = service; service = undefined;
+    environmentRevision++; environmentCache = undefined;
     await current?.close(); extensionContext = undefined; pending.clear();
 }

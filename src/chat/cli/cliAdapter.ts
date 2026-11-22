@@ -1,3 +1,4 @@
+/// <reference lib="es2021.weakref" />
 /**
  * @file Claude CLI stream-json 长连接协议适配器。
  *
@@ -32,6 +33,7 @@ import {
 import type { ChatSegment } from '../protocol';
 import { CliProcess } from './cliProcess';
 import type { CliChunk } from './types';
+import { JsonObjectScanner } from './jsonObjectScanner';
 
 // =============================================================================
 // 对外类型契约（与重写前完全兼容）
@@ -210,6 +212,10 @@ interface ContentBlockState {
     toolUseId?: string;
     /** tool_use 的累积 input JSON delta。 */
     toolInputJson: string;
+    /** Incremental tool-argument scanner avoids parsing incomplete prefixes on every token. */
+    inputScanner?: JsonObjectScanner;
+    inputPublishedAt?: number;
+    inputPublishedSize?: number;
     /** 是否已经为该工具入参达到上限记录过警告，避免每个后续分片刷屏。 */
     toolInputLimitWarned?: boolean;
     /** 是否已经达到上限；达到后丢弃该工具剩余入参，避免拼出半截 JSON。 */
@@ -263,6 +269,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
 
     /** stdout 字符缓冲（按 JSON 对象边界 / 行边界消费）。 */
     private stdoutBuffer = '';
+    private readonly stdoutScanner = new JsonObjectScanner();
 
     /** stderr 行缓冲。 */
     private stderrBuffer = '';
@@ -297,7 +304,12 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
     private readonly streamedMessageIds = new Set<string>();
 
     /** tool_use_id → 工具卡片 segment 引用，便于 tool_result 回填。 */
+    /** Active calls stay strong; completed calls retain identity without retaining large history payloads. */
     private readonly toolSegmentById = new Map<string, ChatSegment>();
+    private readonly completedTools = new Map<string, WeakRef<ChatSegment>>();
+    private readonly completedToolFinalizer = new FinalizationRegistry<string>(id => {
+        if (!this.completedTools.get(id)?.deref()) this.completedTools.delete(id);
+    });
 
     /** tool_use_id 集合，用于静默丢弃被隐藏工具的后续 tool_result。 */
     private readonly hiddenToolUseIds = new Set<string>();
@@ -317,13 +329,15 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
      * 创建 stream-json 适配器并订阅 CliProcess 输出。
      *
      * @param process 长连接 CLI 进程封装。
+     * @param onArtifact Host-only observer for a paired successful artifact event before display serialization.
      * @param onPermissionDenied 可选回调：当检测到 Claude CLI 因权限策略拦截工具调用时
      *   触发，宿主可在此弹出 VS Code 通知或引导用户修改 permissionMode 配置。
      *   adapter 内部按 PERMISSION_DENIED_NOTIFY_INTERVAL_MS 节流。
      */
     public constructor(
         private readonly process: CliProcess,
-        private readonly onPermissionDenied?: (resultText: string) => void
+        private readonly onPermissionDenied?: (resultText: string) => void,
+        private readonly onArtifact?: (event: import('../../artifacts/index').ArtifactEvent) => void
     ) {
         this.disposables.push(this.process.onChunk((chunk) => this.handleChunk(chunk)));
         this.disposables.push(
@@ -379,20 +393,19 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
      * @param result 用户确认后的允许或拒绝结果。
      */
     public respondToToolPermission(requestId: string, result: ToolPermissionResponseResult): void {
+        void this.respondToToolPermissionConfirmed(requestId, result).catch(() => {
+            Logger.warn('写回工具授权响应失败');
+        });
+    }
+
+    /** Write one permission response and expose stdin completion for callers that must acknowledge actual delivery. */
+    public async respondToToolPermissionConfirmed(requestId: string, result: ToolPermissionResponseResult): Promise<void> {
         const jsonLine = JSON.stringify({
             type: 'control_response',
-            response: {
-                subtype: 'success',
-                request_id: requestId,
-                response: result
-            }
+            response: { subtype: 'success', request_id: requestId, response: result }
         });
         Logger.info(`stream-json 适配器写回工具授权响应：requestId=${requestId}, behavior=${result.behavior}`);
-        // 该方法对外保持同步签名（调用方是 UI 事件回调），写入失败只记日志，
-        // 但必须挂 catch，否则 send() 的 rejection 会变成未处理的 Promise 拒绝。
-        void this.process.send(jsonLine).catch((err: unknown) => {
-            Logger.warn(`写回工具授权响应失败：${err instanceof Error ? err.message : String(err)}`);
-        });
+        await this.process.send(jsonLine);
     }
 
     /**
@@ -464,6 +477,9 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
         }
         this.emitter.removeAllListeners();
         this.toolSegmentById.clear();
+        for (const reference of this.completedTools.values()) { const segment = reference.deref(); if (segment) this.completedToolFinalizer.unregister(segment); }
+        this.completedTools.clear();
+        this.stdoutScanner.reset();
         this.hiddenToolUseIds.clear();
         this.currentMessage = null;
     }
@@ -514,28 +530,19 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
     private parseStdoutText(text: string): ParsedCliEvent[] {
         this.stdoutBuffer += text;
         const events = this.drainJsonObjectsFromStdoutBuffer();
-        if (events.length > 0) return events;
+        if (events.length > 0 || !text.includes('\n')) return events;
         return this.drainLines('stdout');
     }
 
-    /**
-     * 从 stdout 缓冲中按完整 JSON 对象边界连续提取事件。
-     *
-     * 该方法不依赖换行符，维护字符串/转义/括号深度状态，遇到一个完整顶层
-     * JSON object 后立即解析，适配 Claude CLI 直接输出 JSON chunk 的情况。
-     *
-     * @returns 已成功解析出的事件列表。
-     */
+    /** Consume complete JSON boundaries with one forward scan; validation remains in the normal parseLine path. */
     private drainJsonObjectsFromStdoutBuffer(): ParsedCliEvent[] {
         const events: ParsedCliEvent[] = [];
         while (true) {
-            const extracted = this.extractFirstCompleteJsonObject(this.stdoutBuffer);
+            const extracted = this.stdoutScanner.scan(this.stdoutBuffer);
             if (!extracted) break;
             const prefix = this.stdoutBuffer.slice(0, extracted.start).trim();
-            if (prefix) {
-                events.push(this.parseDisplayText(prefix + '\n'));
-            }
-            events.push(this.parseLine('stdout', extracted.jsonText));
+            if (prefix) events.push(this.parseDisplayText(prefix + '\n'));
+            events.push(this.parseLine('stdout', this.stdoutBuffer.slice(extracted.start, extracted.end)));
             this.stdoutBuffer = this.stdoutBuffer.slice(extracted.end).trimStart();
         }
         return events;
@@ -614,6 +621,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
             newlineIndex = buffer.indexOf('\n');
         }
         if (source === 'stdout') {
+            if (buffer.length !== this.stdoutBuffer.length) this.stdoutScanner.reset();
             this.stdoutBuffer = buffer;
         } else {
             this.stderrBuffer = buffer;
@@ -628,6 +636,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
         const stdout = this.stdoutBuffer.trim();
         const stderr = this.stderrBuffer.trim();
         this.stdoutBuffer = '';
+        this.stdoutScanner.reset();
         this.stderrBuffer = '';
         if (stdout) this.emitParsed(this.parseLine('stdout', stdout));
         if (stderr) this.emitParsed(this.parseLine('stderr', stderr));
@@ -1068,6 +1077,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
         if (event.type !== 'segments') return event;
         for (const segment of event.segments) {
             if (messageId && !segment.responseMessageId) segment.responseMessageId = messageId;
+            if (segment.responseCallId || segment.kind !== 'tool') continue;
             for (const [callId, toolSegment] of this.toolSegmentById) {
                 if (toolSegment === segment || (segment.id && toolSegment.id === segment.id)) {
                     segment.responseCallId = callId;
@@ -1374,7 +1384,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
     }
 
     /**
-     * 处理 input_json_delta：累积 tool_use 入参 partial_json，并把已累积内容更新到工具卡片 detail。
+     * Incrementally collect arguments, publishing bounded partial previews and parsing only completed objects.
      *
      * @param index content block index。
      * @param delta delta 子对象。
@@ -1396,12 +1406,16 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
         }
         block.toolInputJson += partial;
 
-        const segment = block.toolUseId ? this.toolSegmentById.get(block.toolUseId) : undefined;
+        const segment = block.toolUseId ? this.toolSegment(block.toolUseId) : undefined;
         if (!segment) return { type: 'segments', segments: [], done: false };
 
-        // 在 detail 中实时呈现当前累积的 partial JSON（无法完整 parse 也展示原文）
-        const prettyInput = this.tryFormatJson(block.toolInputJson) ?? block.toolInputJson;
-        const parsedInput = this.tryParseJsonObject(block.toolInputJson);
+        // Parse only at a complete boundary; throttle partial presentation by time and growing size.
+        const complete = (block.inputScanner ??= new JsonObjectScanner()).scan(block.toolInputJson);
+        const now = Date.now(), lastSize = block.inputPublishedSize ?? 0;
+        if (!complete && lastSize && (now - (block.inputPublishedAt ?? 0) < 100 || block.toolInputJson.length < Math.max(4096, lastSize * 2))) return { type: 'segments', segments: [], done: false };
+        block.inputPublishedAt = now; block.inputPublishedSize = block.toolInputJson.length;
+        const parsedInput = complete ? this.tryParseJsonObject(block.toolInputJson) : undefined;
+        const prettyInput = parsedInput !== undefined ? JSON.stringify(parsedInput, null, 2) : block.toolInputJson.slice(0, 4096);
         const toolName = block.toolName ?? 'tool';
         segment.tool = {
             ...(segment.tool ?? { name: toolName, status: 'running' }),
@@ -1450,7 +1464,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
                     question
                 };
             }
-            const segment = this.toolSegmentById.get(block.toolUseId);
+            const segment = this.toolSegment(block.toolUseId);
             if (segment) {
                 const pretty = this.tryFormatJson(block.toolInputJson) ?? block.toolInputJson;
                 const parsedInput = this.tryParseJsonObject(block.toolInputJson);
@@ -1753,7 +1767,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
             : '';
         if (!parentToolUseId) return false;
         const toolUseId = typeof block.tool_use_id === 'string' ? block.tool_use_id : '';
-        return !toolUseId || !this.toolSegmentById.has(toolUseId);
+        return !toolUseId || !this.toolSegment(toolUseId);
     }
 
     /**
@@ -2053,12 +2067,21 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
         return { type: 'segments', segments: segment ? [segment] : [], done: false };
     }
 
-    /**
-     * 根据一个完整 tool_use block 构造工具卡片 segment，并登记到 toolSegmentById。
-     *
-     * @param block tool_use 内容块。
-     * @returns 工具卡片 segment。
-     */
+    /** Resolve active or still-visible completed calls so late result patches retain their owning message. */
+    private toolSegment(id: string): ChatSegment | undefined {
+        return this.toolSegmentById.get(id) ?? this.completedTools.get(id)?.deref();
+    }
+    /** Stop retaining completed payloads solely for lookup; visible history continues owning its original segment. */
+    private completeTool(id: string | undefined, segment: ChatSegment): void {
+        if (!id) return;
+        segment.responseCallId = id;
+        this.toolSegmentById.delete(id);
+        this.completedToolFinalizer.unregister(segment);
+        this.completedTools.set(id, new WeakRef(segment));
+        this.completedToolFinalizer.register(segment, id, segment);
+    }
+
+    /** 根据一个完整 tool_use block 构造工具卡片；只登记仍在运行的调用。 */
     private buildSegmentFromCompleteToolUse(block: Record<string, unknown>): ChatSegment {
         const name = typeof block.name === 'string' ? block.name : 'tool';
         const id = typeof block.id === 'string' ? block.id : undefined;
@@ -2105,7 +2128,12 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
             return undefined;
         }
         const isError = block.is_error === true;
-        const resultText = this.stringifyToolResultContent(block.content);
+        const paired = toolUseId ? this.toolSegment(toolUseId) : undefined;
+        const actual = paired?.tool?.name;
+        if (!isError && paired?.id && toolUseId && this.toolSegmentById.has(toolUseId) && actual && (actual === 'Write' || actual === 'Edit' || actual === 'mcp__llsccaiBrowser__browser_screenshot')) {
+            this.onArtifact?.({call:paired.id,name:actual,input:paired.tool?.input,content:actual.endsWith('browser_screenshot')?block.content:undefined});
+        }
+        const resultText = actual === 'mcp__llsccaiBrowser__browser_screenshot' && !isError && Array.isArray(block.content) && block.content.some(v=>v?.type==='image') ? '[screenshot]' : this.stringifyToolResultContent(block.content);
         const isPermissionDenied = isError && this.isPermissionDeniedMessage(resultText);
         const status: 'success' | 'failed' | 'permission_denied' = isPermissionDenied
             ? 'permission_denied'
@@ -2119,7 +2147,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
             this.notifyPermissionDeniedOnce(resultText);
         }
 
-        let segment = toolUseId ? this.toolSegmentById.get(toolUseId) : undefined;
+        let segment = toolUseId ? this.toolSegment(toolUseId) : undefined;
         if (!segment) {
             // 找不到配对的 tool_use：作为孤立结果卡片输出
             segment = {
@@ -2137,7 +2165,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
                 sourceText: resultText,
                 confidence: 'medium'
             };
-            if (toolUseId) this.toolSegmentById.set(toolUseId, segment);
+            this.completeTool(toolUseId, segment);
             return segment;
         }
 
@@ -2157,6 +2185,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
         segment.sourceText = previousTool.detail
             ? `${previousTool.detail}\n\n---\n${resultText}`
             : resultText;
+        this.completeTool(toolUseId, segment);
         return segment;
     }
 

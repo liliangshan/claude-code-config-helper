@@ -28,6 +28,8 @@ import { BROWSER_BRIDGE } from '../../browserTools/bridge';
 import { VSCODE_BRIDGE } from '../../vscodeTools/bridge';
 import { WAKEUP_BRIDGE } from '../../wakeupTools/bridge';
 import { IMAGE_BRIDGE } from '../../imageTools/bridge';
+/** Old model-triggered uploads must not be restored from persisted project MCP settings. */
+function withoutRetiredShare(servers:ChatCliConfig['mcpServers']){if(!servers?.llsccaiWorkspace)return servers;const next={...servers};delete next.llsccaiWorkspace;return next;}
 import { HTTP_BRIDGE, HTTP_CAPABILITY, HTTP_CAPABILITY_ENV } from '../../httpTools/bridge';
 import { currentImageCapability, imageToolEnvironment } from '../../imageTools/entry';
 import type { McpBridgeDescriptor } from '../../mcpKit/registry';
@@ -151,7 +153,7 @@ export class ChatCliConfigService {
         ];
         const finalMcpServers = builtinMcpEnabled.reduce<ChatCliConfig['mcpServers']>(
             (servers, [descriptor, enabled]) => injectBuiltinMcpServer(servers, descriptor, enabled, undefined),
-            mergedMcpServers
+            withoutRetiredShare(mergedMcpServers)
         );
         return {
             enabled: config.get<boolean>(CHAT_ENABLED_KEY, false),
@@ -247,7 +249,7 @@ export class ChatCliConfigService {
             ...baseConfig,
             mcpServers: builtinMcpEnabled.reduce<ChatCliConfig['mcpServers']>(
                 (servers, [descriptor, enabled]) => injectBuiltinMcpServer(servers, descriptor, enabled, relayPort),
-                baseConfig.mcpServers
+                withoutRetiredShare(baseConfig.mcpServers)
             ),
             appendSystemPrompt: dispatcherPrompt
         };
@@ -625,7 +627,7 @@ function injectBuiltinMcpServer(
     relayPort: number | undefined
 ): ChatCliConfig['mcpServers'] {
     if (!enabled) {
-        if (descriptor.serverName === HTTP_BRIDGE.serverName && mcpServers?.[descriptor.serverName]) {
+        if ((descriptor.serverName === HTTP_BRIDGE.serverName) && mcpServers?.[descriptor.serverName]) {
             const next = { ...mcpServers }; delete next[descriptor.serverName]; return next;
         }
         return mcpServers;

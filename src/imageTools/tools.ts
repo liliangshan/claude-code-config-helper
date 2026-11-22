@@ -2,7 +2,7 @@
 import type { McpToolSchema } from '../mcpKit/types';
 import { createToolNameGuard } from '../mcpKit/types';
 import type { ImageFormatCapabilities } from './types';
-import { defaultImageFormat, enabledImageFormats } from './formats';
+import { enabledImageFormats } from './formats';
 
 export const IMAGE_MCP_SERVER_NAME = 'llsccaiImage';
 export type ImageToolName = 'openapi_generate_image' | 'openapi_edit_image' | 'openapi_get_image_task' | 'openapi_list_images' | 'openapi_search_images' | 'openapi_image_generation_info';
@@ -34,14 +34,12 @@ const BASE_IMAGE_TOOL_SCHEMAS: readonly ImageSchema[] = [
  */
 export function imageToolSchemas(capabilities: ImageFormatCapabilities | boolean): readonly ImageSchema[] {
     const formats = enabledImageFormats(capabilities);
-    const fallback = defaultImageFormat(capabilities);
     const gif = formats.includes('gif');
-    const guidance = ` Enabled output formats: ${formats.join(', ')}. `
-        + (fallback ? `Default to a single static ${fallback.toUpperCase()} image (output_format="${fallback}") when the user does not request another format. `
-            : 'No static format is enabled. Ask the user to enable PNG/JPG/SVG for a static request; do not substitute GIF. ')
+    const guidance = ` Enabled explicit output formats: ${formats.join(', ')}. `
+        + 'If the user does not specify a format, omit output_format and let the provider use its default (typically PNG). Do not infer GIF from frame settings. '
         + 'Enabling a format only declares provider capability; it does NOT select that format for every request. Never choose a disabled format. '
         + (gif ? 'Use output_format="gif" ONLY when the user explicitly asks for GIF or animation. Never use a two-frame GIF as a substitute for PNG, JPG, SVG, a static image or a no-animation request. For animated GIF output, choose dimensions divisible by 16; frame_count is 2–64 (default 9), frame_duration_ms is 20–2000 (default 200). ' : 'GIF and animation fields are disabled. ')
-        + 'For png, jpg or svg omit frame_count and frame_duration_ms entirely. If a requested format is disabled, explain that instead of submitting a different paid request.'
+        + 'Omit frame_count and frame_duration_ms unless explicitly requesting GIF. If a requested format is disabled, explain that instead of submitting a different paid request.'
         + (formats.includes('jpg') ? ' JPG is a static JPEG image, never an animation. ' : '')
         + (formats.includes('svg') ? ' SVG must be a self-contained static vector using basic SVG shapes/text/gradients, without scripts, event handlers, stylesheets, embedded HTML, DTDs or external resources. ' : '');
     return BASE_IMAGE_TOOL_SCHEMAS.map(schema => {
@@ -49,7 +47,7 @@ export function imageToolSchemas(capabilities: ImageFormatCapabilities | boolean
         return { ...schema, description: schema.description + guidance,
             inputSchema: { ...schema.inputSchema, properties: { ...schema.inputSchema.properties,
                 size: { ...size, description: size.description + (gif ? ' GIF dimensions only must be multiples of 16.' : '') },
-                output_format: { type: 'string', enum: formats, ...(fallback ? { default: fallback } : {}), description: 'Choose only an enabled format matching the user request. PNG is the preferred static default when enabled. JPG means JPEG. GIF is animation-only by explicit user request, not because its switch is enabled.' },
+                output_format: { type: 'string', enum: formats, description: 'Leave unset to use the provider default. If the user asks for a format, choose an enabled value. JPG means JPEG. GIF requires an explicit animation request.' },
                 ...(gif ? {
                     frame_count: { type: 'integer', minimum: 2, maximum: 64, default: 9, description: 'GIF ONLY. Omit for PNG/JPG/SVG. 2–64 frames; requires explicit output_format="gif".' },
                     frame_duration_ms: { type: 'integer', minimum: 20, maximum: 2000, default: 200, description: 'GIF ONLY. Omit for PNG/JPG/SVG. 20–2000 milliseconds per frame; requires explicit output_format="gif".' }
@@ -58,6 +56,6 @@ export function imageToolSchemas(capabilities: ImageFormatCapabilities | boolean
     });
 }
 
-/** Default descriptor uses explicit PNG output even before a configured bridge environment is available. */
+/** Before bridge configuration is available, PNG is the only advertised explicit format. */
 export const IMAGE_TOOL_SCHEMAS: readonly ImageSchema[] = imageToolSchemas(false);
 export const isImageToolName = createToolNameGuard(IMAGE_TOOL_SCHEMAS);

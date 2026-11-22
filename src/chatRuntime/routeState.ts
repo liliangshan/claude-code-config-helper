@@ -9,10 +9,12 @@
  * 不得反向 import cliLifecycle / webviewMessages 等上层模块。
  */
 import type * as vscode from 'vscode';
+import { randomUUID } from 'node:crypto';
 import type { StreamJsonCliAdapter } from '../chat/cli/cliAdapter';
 import type { CliProcess } from '../chat/cli/cliProcess';
 import type { ChatCliConfig } from '../chat/cli/types';
 import type { ChatRoute } from '../chat/protocol';
+import { notifyRemoteChange } from '../remoteWorkspace/registry';
 import { Logger } from '../logger';
 import { getChatViewHost } from '../runtime';
 
@@ -79,6 +81,26 @@ export function isAnyRouteBusy(): boolean {
     return routes.normal.busy || routes.taskFlow.busy || routes.normal.pendingTurns > 0;
 }
 
+let composerRunId = '';
+let composerInput = '';
+
+/** Return the explicit input for this generation only, never an attachment-expanded or internal prompt. */
+export function mainComposerInput(): string { return composerRunId && isAnyRouteBusy() ? composerInput : ''; }
+
+/** Return the token of the exact active main composer generation. */
+export function mainComposerRunID(): string {
+    if (!isAnyRouteBusy()) { composerRunId = ''; composerInput = ''; }
+    else if (!composerRunId) composerRunId = randomUUID();
+    return composerRunId;
+}
+
+/** Update remote and local observers from the same generation state, including transitions between heartbeats. */
+function publishComposerRunning(route?: ChatRoute): void {
+    const running = !!mainComposerRunID();
+    notifyRemoteChange();
+    void getChatViewHost()?.postMessage({ type: 'chat/running', running, route });
+}
+
 /**
  * relay 请求进出时调整指定路由的在途计数并同步 busy 状态。
  *
@@ -91,7 +113,7 @@ export function setRelayRouteBusy(route: ChatRoute, busy: boolean, reason: strin
     state.relayActiveCount = Math.max(0, state.relayActiveCount + (busy ? 1 : -1));
     state.busy = state.relayActiveCount > 0;
     Logger.info(`Chat CLI 执行状态(${route})：${state.busy ? '执行中' : '空闲'}，reason=${reason}, active=${state.relayActiveCount}`);
-    void getChatViewHost()?.postMessage({ type: 'chat/running', running: isAnyRouteBusy(), route });
+    publishComposerRunning(route);
 }
 
 /** 取指定路由的 CLI 子进程实例。 */
@@ -117,10 +139,13 @@ export function isRouteBusy(route: ChatRoute): boolean {
 /**
  * 登记整轮投递/结束，保护原生设置重启不打断工具执行。
  * @param delta 投递 +1，result 或发送失败 -1。
+ * @param input 已确认的输入框原文；内部回合不传，不使用 CLI 拼装的提示。
  */
-export function noteCliTurn(delta: 1 | -1): void {
+export function noteCliTurn(delta: 1 | -1, input = ''): void {
     routes.normal.pendingTurns = Math.max(0, routes.normal.pendingTurns + delta);
-    void getChatViewHost()?.postMessage({ type: 'chat/running', running: isAnyRouteBusy() });
+    if (delta === 1) { composerRunId = randomUUID(); composerInput = input; }
+    else if (routes.normal.pendingTurns === 0) { composerRunId = ''; composerInput = ''; }
+    publishComposerRunning();
 }
 
 /** 强制把指定路由的在途计数与 busy 状态归零，并同步给 webview。 */
@@ -129,7 +154,7 @@ export function resetRouteBusy(route: ChatRoute): void {
     state.relayActiveCount = 0;
     state.busy = false;
     state.pendingTurns = 0;
-    void getChatViewHost()?.postMessage({ type: 'chat/running', running: isAnyRouteBusy(), route });
+    publishComposerRunning(route);
 }
 
 /** 归零全部两条路由（normal / taskFlow）的 busy 状态。 */

@@ -49,7 +49,7 @@ test('left chat renders per-request usage and context meter with isolated, persi
     const host = { title: '', webview: { postMessage: async (message: any) => { posted.push(message.message); return true; } } };
     try {
         await left.openFirst(); await left.attach(host);
-        const owner = (left as any).runtime; const relay = owner.relay;
+        const owner = (left as any).runtime; await owner.start(); const relay = owner.relay;
         const sessionId = owner.data.cliSessionId || owner.data.conversationId;
         owner.assistant = { id: 'assistant-before-usage', role: 'assistant', createdAt: Date.now(), segments: [] };
         owner.data.messages.push(owner.assistant);

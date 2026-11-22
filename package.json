@@ -2,7 +2,7 @@
     "name": "claude-code-config-helper",
     "displayName": "%extension.displayName%",
     "description": "%extension.description%",
-    "version": "3.2.95",
+    "version": "3.2.100",
     "publisher": "liliangshan",
     "license": "MIT",
     "repository": {
@@ -22,7 +22,12 @@
         "claude-code",
         "anthropic",
         "router",
-        "proxy"
+        "proxy",
+        "ai-chat",
+        "model-switching",
+        "remote-workspace",
+        "远程办公",
+        "模型切换"
     ],
     "activationEvents": [
         "onStartupFinished",
@@ -31,6 +36,11 @@
     "main": "./out/extension.js",
     "contributes": {
         "commands": [
+            {
+                "command": "claudeRouter.remoteWorkspace.open",
+                "title": "%command.remoteWorkspace.open.title%",
+                "category": "LLS CCAI"
+            },
             {
                 "command": "claudeRouter.help.open",
                 "title": "%command.help.open.title%",
@@ -707,7 +717,13 @@
         "typescript": "^5.4.0"
     },
     "dependencies": {
+        "@cwasm/webp": "0.1.5",
         "htmlparser2": "10.0.0",
-        "js-tiktoken": "^1.0.21"
+        "image-size": "2.1.0",
+        "jpeg-js": "0.4.4",
+        "js-tiktoken": "^1.0.21",
+        "omggif": "1.0.10",
+        "pngjs": "7.0.0",
+        "ws": "^8.22.2"
     }
 }

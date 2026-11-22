@@ -72,13 +72,14 @@ export function imageType(bytes: Buffer): { mimeType: string; extension: string 
 export function decodeImage(value: string, limit: number): Buffer {
     const raw = value.replace(/^data:image\/(?:png|jpeg|jpg|webp|gif|svg\+xml);base64,/i, '');
     if (!raw || raw.length > Math.ceil(limit / 3) * 4) throw new ImageError('IMAGE_RESPONSE_TOO_LARGE');
-    if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(raw)) throw new ImageError('IMAGE_FORMAT_UNSUPPORTED');
+    // Avoid repeated capture groups: V8 can overflow its regexp stack on normal multi-megabyte images.
+    if (raw.length % 4 || /[^A-Za-z0-9+/=]/.test(raw)) throw new ImageError('IMAGE_FORMAT_UNSUPPORTED');
     const bytes = Buffer.from(raw, 'base64');
     if (bytes.length > limit || bytes.toString('base64') !== raw) throw new ImageError('IMAGE_FORMAT_UNSUPPORTED');
     imageType(bytes); return bytes;
 }
 /**
- * Send one Images JSON request with an explicit enabled output format; only GIF includes frame settings.
+ * Send one Images JSON request, leaving an omitted format to the provider. Only GIF includes frame settings.
  * JPG uses the provider's standard jpeg value; edits keep images[].image_url and n: 1.
  * Invalid success responses retain a sanitized 500-character excerpt.
  * @param snapshot Frozen provider configuration and credentials.
@@ -92,7 +93,8 @@ export async function generateImages(snapshot: ImageGenerationExecutionSnapshot,
     if (editing && (!sources.length || sources.length > 16 || sources.some(source => typeof source !== 'string' || !source.trim()))) throw new ImageError('IMAGE_ARGUMENT_INVALID');
     const output = imageOutputOptions(input, input.size, snapshot.config);
     const payload = JSON.stringify({ model: editing ? snapshot.config.editModelId || snapshot.config.modelId : snapshot.config.modelId,
-        prompt: input.prompt, size: input.size, ...output, output_format: output.output_format === 'jpg' ? 'jpeg' : output.output_format,
+        prompt: input.prompt, size: input.size, ...output,
+        ...(output.output_format === 'jpg' ? { output_format: 'jpeg' } : {}),
         ...(editing ? { images: sources.map(image_url => ({ image_url })), n: 1 } : {}) });
     const { bytes, status } = await requestBytes(new URL(editing ? snapshot.editUrl : snapshot.generationUrl), 'POST', snapshot.headers, payload, snapshot.config.maxResponseBytes, signal, false);
     const secrets = Object.entries(snapshot.headers).filter(([name]) => !['content-type', 'accept', 'user-agent', 'content-length'].includes(name.toLowerCase()))

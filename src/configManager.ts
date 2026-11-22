@@ -102,6 +102,10 @@ export class ConfigManager implements vscode.Disposable {
     /** 配置变更事件，供 TreeView / Webview 后续刷新使用。 */
     public readonly onDidChange = this.changeEmitter.event;
 
+    /** Provider catalog changes invalidate model candidates, not per-conversation settings or CLI processes. */
+    private readonly providersChanged = new vscode.EventEmitter<void>();
+    public readonly onDidChangeProviders = this.providersChanged.event;
+
     /**
      * Claude settings.json 是否存在的缓存值。
      *
@@ -537,6 +541,7 @@ export class ConfigManager implements vscode.Disposable {
             config.providers.map((provider) => this.normalizeProvider(provider))
         );
         await this.context.globalState.update(CURRENT_MODEL_STATE_KEY, config.currentModel ?? null);
+        this.providersChanged.fire();
         this.changeEmitter.fire();
     }
 
@@ -573,6 +578,7 @@ export class ConfigManager implements vscode.Disposable {
 
     /** 释放事件资源。 */
     public dispose(): void {
+        this.providersChanged.dispose();
         this.changeEmitter.dispose();
     }
 
@@ -590,6 +596,7 @@ export class ConfigManager implements vscode.Disposable {
     /** 更新提供商列表并触发变更事件。 */
     private async updateProviders(providers: ProviderConfigWithoutSecrets[]): Promise<void> {
         await this.context.globalState.update(PROVIDERS_STATE_KEY, providers);
+        this.providersChanged.fire();
         this.changeEmitter.fire();
     }
 

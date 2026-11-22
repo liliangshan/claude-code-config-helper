@@ -215,6 +215,9 @@ export class ConfigWebviewController implements vscode.Disposable {
                 case 'openWorkspaceSharedSettings':
                     await vscode.commands.executeCommand(COMMANDS.openWorkspaceSharedSettings);
                     return;
+                case 'openRemoteWorkspace':
+                    if (!this.pageOptions.embedded) await vscode.commands.executeCommand('claudeRouter.remoteWorkspace.open');
+                    return;
                 case 'openEditorSession':
                 case 'openEditorHistory':
                     await vscode.commands.executeCommand('claudeRouter.chat.openParallelSessions'); return;

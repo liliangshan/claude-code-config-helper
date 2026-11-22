@@ -40,6 +40,7 @@ import type { UpstreamTimeoutKind } from './upstreamTimeouts';
 const RELAY_PATH = '/v1/messages';
 
 import { RequestOutcomeReporter, type RelayRequestOutcome } from './requestOutcome';
+import { relayDiagnosticSecrets, safeRelayDiagnostic } from './failureDiagnostics';
 
 /**
  * 上游适配器拿到的上下文。
@@ -547,12 +548,12 @@ export function createRelayRouter(deps: RelayRouterDeps): RelayRequestHandler {
         }
 
         Logger.info(
-            `Relay 转发：${providerId}/${modelId} -> ${provider.baseUrl}（apiType=${provider.apiType}）`
+            `Relay 转发：${providerId}/${modelId} -> ${safeRelayDiagnostic(provider.baseUrl, relayDiagnosticSecrets({ provider, req }))}（apiType=${provider.apiType}）`
         );
         const usageContext = createRequestUsageContext(parsedBody, route, providerId, modelId, compactCommandTriggered, provider.apiType);
         const requestInfo = { route, providerId, modelId, usageContext };
         onUpstreamRequestStart?.(requestInfo);
-        const outcome = new RequestOutcomeReporter(usageContext, deps.onUpstreamRequestOutcome);
+        const outcome = new RequestOutcomeReporter(usageContext, deps.onUpstreamRequestOutcome, relayDiagnosticSecrets({ provider, req }));
         const selectedEffort = configManager.getChatReasoningEffort?.() ?? 'auto';
         const reasoningEffort = selectedEffort === 'auto' ? undefined : selectedEffort;
         try {
@@ -562,7 +563,7 @@ export function createRelayRouter(deps: RelayRouterDeps): RelayRequestHandler {
             if (compactionModel) await compactionFailures.forward(compactionSessionId, res, outcome, () => forwardDedicatedCompaction(adapter, context));
             else await adapter.handle(context);
         } catch (error) {
-            outcome.fail('upstream_connect', error && typeof error === 'object' && 'code' in error ? String(error.code) : undefined);
+            outcome.fail('upstream_connect', error && typeof error === 'object' && 'code' in error ? String(error.code) : undefined, false, error instanceof Error ? error.message : undefined);
             throw error;
         } finally {
             try { outcome.end(res.statusCode); }

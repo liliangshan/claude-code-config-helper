@@ -115,7 +115,7 @@ test('Images client sends images arrays for edits and preserves text-only genera
         const image = await loadLocalImageSources(['reference.png', 'reference.jpg'], cwd, 1024);
         const result = await generateImages(snapshot(base), { operation: 'edit', prompt: 'combine', size: '1024x1024', image }, new AbortController().signal);
         assert.equal(result.length, 1); assert.equal(requests[0].url, '/edits'); assert.equal(requests[0].headers.authorization, 'Bearer test-only-key');
-        assert.deepEqual(Object.keys(requests[0].body).sort(), ['images', 'model', 'n', 'output_format', 'prompt', 'size']);
+        assert.deepEqual(Object.keys(requests[0].body).sort(), ['images', 'model', 'n', 'prompt', 'size']);
         assert.equal(requests[0].body.n, 1);
         assert.equal(requests[0].headers['content-type'], 'application/json');
         const dataUrl = `data:image/png;base64,${png.toString('base64')}`;
@@ -133,7 +133,7 @@ test('Images client sends images arrays for edits and preserves text-only genera
         assert.equal(requests.length, 2, 'Invalid edit sources must fail before any request');
         await generateImages(snapshot(base), { operation: 'generate', prompt: 'text only', size: '1024x1024' }, new AbortController().signal);
         assert.equal(requests[2].url, '/generations');
-        assert.deepEqual(requests[2].body, { model: 'test-image', prompt: 'text only', size: '1024x1024', output_format: 'png' });
+        assert.deepEqual(requests[2].body, { model: 'test-image', prompt: 'text only', size: '1024x1024' });
         await assert.rejects(generateImages(snapshot(base + '/redirect'), { operation: 'generate', prompt: 'test', size: '1024x1024' }, new AbortController().signal), /IMAGE_HTTP_302/);
         assert.equal(requests.length, 4);
     } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await fs.rm(cwd, { recursive: true, force: true }); }

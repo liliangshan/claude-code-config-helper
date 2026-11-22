@@ -94,3 +94,59 @@ test('parallel editor relays freeze separate settings and closing A leaves B ava
         assert.equal(requests[requests.length - 1].model, 'compact');
     } finally { relays.forEach(relay => relay.dispose()); services.forEach(service => service.dispose()); upstream.closeAllConnections(); await new Promise<void>(resolve => upstream.close(() => resolve())); }
 });
+
+/** Workflow creation and state-update tools traverse real local relays without mutating another side's service or continuation queue. */
+test('workflow tools from separate relays never overwrite another task flow', async () => {
+    const upstream = http.createServer((req, res) => {
+        let raw = '';
+        req.on('data', chunk => { raw += chunk; });
+        req.on('end', () => {
+            const body = JSON.parse(raw);
+            const update = body.messages.at(-1)?.content === 'update';
+            const owner = body.model;
+            const tool = update
+                ? { name: 'update_llsccai_task_workflow', input: { updates: [{ taskId: 'same-task', status: 'completed' }] } }
+                : { name: 'create_llsccai_task_workflow', input: { workflow: { title: owner, summary: 'owned plan', tasks: [{ id: 'same-task', title: owner + ' step', description: '', status: 'pending' }] } } };
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ id: 'same-upstream-id', type: 'message', role: 'assistant', model: owner,
+                content: [{ type: 'tool_use', id: 'same-call', ...tool }], stop_reason: 'tool_use', usage: { input_tokens: 1, output_tokens: 1 } }));
+        });
+    });
+    await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve));
+    const port = (upstream.address() as import('node:net').AddressInfo).port;
+    const manager = { getProviderWithSecret: async () => ({ id: 'p', enabled: true, apiType: 'anthropic', baseUrl: `http://127.0.0.1:${port}`, authMode: 'none', models: [] }),
+        getProviderModel: () => ({}), isModelEnabled: () => true, getGlobalSystemPrompt: () => '', getWorkspaceSystemPrompt: () => '', getResolvedUiLanguage: () => 'en' } as any;
+    const right = new LlsTaskService(manager);
+    right.createWorkflow({ title: 'right', summary: '', tasks: [{ id: 'same-task', title: 'right task', description: '', status: 'pending' }] });
+    const services = [new LlsTaskService(manager), new LlsTaskService(manager)];
+    const continuations = services.map(service => new EditorContinuation(service));
+    const relays = services.map((service, i) => new EditorRelay(manager, service, continuations[i], () => {}));
+    try {
+        await Promise.all(relays.map(relay => relay.start()));
+        relays.forEach((relay, index) => {
+            relay.configure({ normalModel: `p/flow-${index}`, taskFlowModel: '', compactionModel: '', reasoningEffort: 'auto', permissionMode: 'acceptEdits', subagentsEnabled: false, autoCompactEnabled: false, codePreviewEnabled: false, cacheTtl: 'default' });
+            relay.active = true; relay.sessionId = 'workflow-session-' + index;
+        });
+        /** Send workflow traffic only to the explicitly selected capability, using no external provider. */
+        const send = async (index: number, text: string) => {
+            const response = await fetch(`${relays[index].url}/v1/messages`, { method: 'POST', body: JSON.stringify({ messages: [{ role: 'user', content: text }], model: 'ignored', max_tokens: 100 }) });
+            assert.equal(response.status, 200); await response.text();
+        };
+        await Promise.all([send(0, '@llsccai-task left fixture'), send(1, '@llsccai-task parallel fixture')]);
+        assert.deepEqual(services.map(service => service.getSnapshot().workflow?.title), ['flow-0', 'flow-1']);
+        assert.equal(right.getSnapshot().workflow?.title, 'right');
+        assert.equal(continuations[0].consume(), true); assert.equal(continuations[1].consume(), true);
+        await send(0, 'update');
+        assert.equal(services[0].isWorkflowCompleted(), true);
+        assert.equal(services[1].getSnapshot().workflow?.tasks[0].status, 'pending');
+        assert.equal(right.getSnapshot().workflow?.tasks[0].status, 'pending');
+        relays[0].dispose();
+        await send(1, 'update');
+        assert.equal(services[1].isWorkflowCompleted(), true);
+        assert.equal(right.isWorkflowCompleted(), false);
+    } finally {
+        relays.forEach(relay => relay.dispose()); continuations.forEach(continuation => continuation.disposeAll());
+        services.forEach(service => service.dispose()); right.dispose(); upstream.closeAllConnections();
+        await new Promise<void>(resolve => upstream.close(() => resolve()));
+    }
+});

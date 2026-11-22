@@ -36,7 +36,7 @@ test('工具调用 HTTP 空隙不能重启，整轮结束后保留会话应用�
     runtime.setChatViewHost({ postMessage: async (message: Record<string, unknown>) => { messages.push(message); return true; } } as never);
     lifecycle.configureCliLifecycle({
         ensureRelayServerStarted: async () => 23456, syncClaudeCliModelSettingsSafely: async () => undefined,
-        appendAssistantSegments: async () => undefined, finishActiveAssistantMessage: async () => undefined,
+        appendRestartNotice: async () => undefined, getActiveAssistantId: () => undefined, finishActiveAssistantMessage: async () => undefined,
         showChatToast: async () => undefined, clearHttpExpectation() {}, cancelPendingResend() {},
         handleParsedCliEvent: async () => undefined, notifyPermissionDeniedToUser() {}, logMcpInjection() {},
         getCompactionService: () => ({ isCompactionInFlight: () => compacting, releaseCliCompactions() {} } as never)
@@ -87,5 +87,36 @@ test('工具调用 HTTP 空隙不能重启，整轮结束后保留会话应用�
         route.resetAllRouteBusy();
         runtime.setChatViewHost(undefined);
         runtime.setRelayServer(undefined);
+    }
+});
+
+/** Reject expired clicks; only the owned process exit clears the active generation. */
+test('main stop keeps the running button until the owned process exits', async () => {
+    const previous = { ...route.routes.normal };
+    let stops = 0, done = false, release!: () => void, entered!: () => void;
+    const stopping = new Promise<void>(resolve => { entered = resolve; });
+    const exit = new Promise<void>(resolve => { release = resolve; });
+    route.routes.normal.process = { isRunning: () => true, stop: async () => { stops++; entered(); await exit; } } as never;
+    try {
+        route.noteCliTurn(1);
+        const earlier = route.mainComposerRunID();
+        route.noteCliTurn(-1);
+        route.noteCliTurn(1);
+        const latest = route.mainComposerRunID();
+        assert.notEqual(latest, earlier);
+        await assert.rejects(lifecycle.stopMainCliTurn(() => route.mainComposerRunID() === earlier, () => {}, () => {}), /STALE_TARGET/);
+        assert.equal(stops, 0);
+        const operation = lifecycle.stopMainCliTurn(() => route.mainComposerRunID() === latest, () => {}, () => { done = true; });
+        await stopping;
+        assert.equal(route.mainComposerRunID(), latest);
+        assert.equal(done, false);
+        release(); await operation;
+        assert.equal(done, true);
+        assert.equal(stops, 1);
+        assert.equal(route.mainComposerRunID(), '');
+    } finally {
+        release();
+        Object.assign(route.routes.normal, previous);
+        route.resetAllRouteBusy();
     }
 });

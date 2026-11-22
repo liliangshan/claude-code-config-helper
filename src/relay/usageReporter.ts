@@ -18,6 +18,7 @@ import { requestUsageRegistry, type RequestUsageRegistry } from '../chatRuntime/
 import type { UpstreamRequestContext } from './router';
 import { Logger } from '../logger';
 import { bindJsonResponseIdentity, ResponseIdentityStream } from './responseIdentity';
+import { relayDiagnosticSecrets, safeRelayDiagnostic } from './failureDiagnostics';
 
 /** 每个转发上下文共享一个报告器，覆盖尚未收到响应头的失败路径。 */
 const requestReporters = new WeakMap<UpstreamRequestContext, UsageReporter>();
@@ -26,7 +27,10 @@ const requestReporters = new WeakMap<UpstreamRequestContext, UsageReporter>();
 export function getRequestUsageReporter(ctx: UpstreamRequestContext, sink?: UsageSink): UsageReporter {
     let reporter = requestReporters.get(ctx);
     if (!reporter) {
-        reporter = new UsageReporter(sink, ctx.usageContext, ctx.usageRegistry, ctx.usageGeneration);
+        const secrets = relayDiagnosticSecrets(ctx);
+        ctx.outcome?.protect(secrets);
+        reporter = new UsageReporter(sink, ctx.usageContext, ctx.usageRegistry, ctx.usageGeneration,
+            () => ctx.outcome?.diagnostics(), ctx.modelId, secrets);
         requestReporters.set(ctx, reporter);
     }
     return reporter;
@@ -95,9 +99,14 @@ export class UsageReporter {
      * @param context 请求开始时冻结的身份。
      * @param registry 独立会话关联表；主聊天默认使用原关联表。
      * @param generation 请求入口记录的会话代次，拒绝会话切换后的迟到登记。
+     * @param diagnostic Optional log-only snapshot of current upstream failure evidence.
+     * @param requestedModel Fallback model when no response model arrived.
+     * @param diagnosticSecrets Host-known values used only for log redaction.
      */
     public constructor(private readonly sink: UsageSink | undefined, context?: RequestUsageContext,
-        private readonly registry: RequestUsageRegistry = requestUsageRegistry, generation = registry.generationToken()) {
+        private readonly registry: RequestUsageRegistry = requestUsageRegistry, generation = registry.generationToken(),
+        private readonly diagnostic?: () => Record<string, unknown> | undefined,
+        private readonly requestedModel?: string, private readonly diagnosticSecrets: readonly string[] = []) {
         this.report.context = context;
         this.identityStream = new ResponseIdentityStream(context);
         if (context) this.registry.registerRequest(context, generation);
@@ -154,10 +163,10 @@ export class UsageReporter {
         try {
             const json = JSON.parse(body) as unknown;
             this.collectFromAnthropicMessage(json);
-        } catch (err) {
+        } catch {
             this.status = 'error';
-            const message = err instanceof Error ? err.message : String(err);
-            Logger.warn(`[UsageReporter] 非流式响应解析失败：${message}`);
+            // JSON parser errors can quote response content; retain only the fixed classification.
+            Logger.warn('[UsageReporter] 非流式响应解析失败：invalid_json');
         }
         this.flushReport();
     }
@@ -254,7 +263,7 @@ export class UsageReporter {
     }
 
     /**
-     * Publish final usage once and cache it before invoking asynchronous UI sinks.
+     * Publish final usage once, retaining request model/ID and log-only failure evidence when response usage is missing.
      */
     private flushReport(): void {
         if (this.reported) return;
@@ -268,7 +277,13 @@ export class UsageReporter {
         const totalInput = this.report.summary?.totalInputTokens;
         const rate = this.report.summary?.cacheHitRate;
         const hitRate = rate === undefined ? 'N/A' : `${rate.toFixed(2)}%`;
-        Logger.info(`[usage] 请求结束：model=${model || 'unknown'} 输入合计=${totalInput ?? 'N/A'} 输出=${outputTokens ?? 'N/A'} 未缓存输入=${inputTokens ?? 'N/A'} 缓存读取=${cacheReadInputTokens ?? 'N/A'} 缓存写入=${cacheCreationInputTokens ?? 'N/A'} 缓存命中率=${hitRate}`);
+        const modelLabel = safeRelayDiagnostic(model || this.report.context?.modelId || this.requestedModel || 'unknown', this.diagnosticSecrets, 160);
+        const requestId = safeRelayDiagnostic(this.report.context?.requestId, this.diagnosticSecrets, 80) || 'unavailable';
+        const evidence = this.diagnostic?.();
+        const state = this.status === 'timeout' ? 'timeout' : evidence?.status === 'error' || evidence?.status === 'aborted' ? evidence.status : this.status;
+        const line = `[usage] 请求结束：requestId=${requestId} model=${modelLabel} status=${state} 输入合计=${totalInput ?? 'N/A'} 输出=${outputTokens ?? 'N/A'} 未缓存输入=${inputTokens ?? 'N/A'} 缓存读取=${cacheReadInputTokens ?? 'N/A'} 缓存写入=${cacheCreationInputTokens ?? 'N/A'} 缓存命中率=${hitRate}`;
+        if (state === 'error' || state === 'timeout') Logger.warn(line, evidence);
+        else Logger.info(line, state === 'aborted' ? evidence : undefined);
         if (!this.sink) {
             this.reported = true;
             return;

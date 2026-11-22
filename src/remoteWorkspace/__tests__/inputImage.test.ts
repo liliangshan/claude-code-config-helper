@@ -1,0 +1,53 @@
+/** @file Verify bound-route selection, bounded transfer and private storage without contacting production. */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import * as http from 'node:http';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import type { AddressInfo } from 'node:net';
+import { inputDownloadBudget, inputImageURL, materializeInputImage, validInputImage } from '../inputImage';
+import { remoteRouteURL } from '../routes';
+
+const fixture = { userId:'fixture', token:'fixture-token', expiresAt:Date.now()+90000, computer:{id:'pc', credential:'fixture', name:'sample', identityVersion:2} };
+const command = 'command-fixture-0001';
+const route = '/workspace/api/v1/computers/pc/commands/' + command + '/input-image';
+
+test('input photo uses the saved binding domain for either region and respects an older controller deadline', () => {
+    for (const [region, host] of [['cn','work.hlwidc.com'], ['global','www.zhineng.dev']]) {
+        assert.equal(inputImageURL({...fixture,base:remoteRouteURL(region)},command).href, 'https://' + host + route);
+    }
+    assert.equal(inputDownloadBudget(211000,1000),180000);
+    assert.equal(inputDownloadBudget(91000,1000),90000);
+    assert.equal(inputDownloadBudget(31000,1000),30000);
+    assert.throws(() => inputDownloadBudget(900,1000),/INPUT_IMAGE_TIMEOUT/);
+});
+
+test('only the verified JPEG is cached; timeouts cover the response body and redirects are not followed', async t => {
+    const storage = await fs.mkdtemp(path.join(os.tmpdir(),'mobile-photo-'));
+    t.after(() => fs.rm(storage,{recursive:true,force:true}));
+    const data = Buffer.from([255,216,255,217]), digest = createHash('sha256').update(data).digest('hex');
+    const day = new Date(Date.now()+8*3600000).toISOString().slice(0,10), ref = day+'/'+digest;
+    let mode = 'ok', redirected = 0;
+    const server = http.createServer((req,res) => {
+        if (req.url !== route) { redirected++; res.writeHead(404).end(); return; }
+        assert.equal(req.headers.authorization,'Bearer fixture-token');
+        assert.equal(req.headers['x-computer-version'],'2');
+        assert.equal(req.headers['x-computer-credential'],'fixture');
+        if (mode === 'redirect') { res.writeHead(302,{location:'/other'}).end(); return; }
+        res.writeHead(200,{'content-type':'image/jpeg'});
+        if (mode === 'slow') { res.write(data.subarray(0,1)); return; }
+        res.end(data);
+    });
+    await new Promise<void>(resolve => server.listen(0,'127.0.0.1',resolve));
+    t.after(() => { server.closeAllConnections(); return new Promise<void>(resolve => server.close(() => resolve())); });
+    const account = {...fixture,base:`http://127.0.0.1:${(server.address() as AddressInfo).port}/workspace/`};
+    const download = (reference:string, wait=90000) => materializeInputImage(account,command,reference,storage,Date.now()+wait);
+    assert.equal(validInputImage('../'+digest),false);
+    const file = await download(ref);
+    assert.deepEqual(await fs.readFile(file.path),data); assert.equal(path.basename(file.path),digest+'.jpg');
+    await assert.rejects(download(day+'/'+'0'.repeat(64)),/INVALID_IMAGE/);
+    mode='redirect'; await assert.rejects(download(ref),/INPUT_IMAGE_UNAVAILABLE/); assert.equal(redirected,0);
+    mode='slow'; await assert.rejects(download(ref,150),/INPUT_IMAGE_TIMEOUT/);
+});

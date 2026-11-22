@@ -80,6 +80,14 @@ test('respondToToolPermission 携带 updatedInput.answers 时写回正确的 con
     assert.deepEqual(parsed.response.response.updatedPermissions, []);
 });
 
+test('confirmed permission responses reject failed stdin writes instead of acknowledging delivery', async () => {
+    const { fake } = createFakeCliProcess();
+    fake.send = async () => { throw new Error('EPIPE fixture'); };
+    const adapter = new StreamJsonCliAdapter(fake);
+    await assert.rejects(adapter.respondToToolPermissionConfirmed('confirmed-request', { behavior:'allow',updatedInput:{answers:{Q:'A'}} }), /EPIPE fixture/);
+    adapter.dispose();
+});
+
 test('respondToToolPermission deny 分支不携带 updatedInput', () => {
     const { fake, sentLines } = createFakeCliProcess();
     const adapter = new StreamJsonCliAdapter(fake);

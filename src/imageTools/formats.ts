@@ -1,4 +1,4 @@
-/** @file Host-free image output capabilities, default selection and format-specific request validation. */
+/** @file Image output capabilities and validation for explicitly requested formats, shared by the host and bridge. */
 import { ImageError, type ImageAnimationOptions, type ImageFormatCapabilities, type ImageOutputFormat } from './types';
 import { imageAnimationOptions } from './animation';
 
@@ -12,12 +12,6 @@ export function enabledImageFormats(capabilities: ImageFormatCapabilities | bool
     return (Object.keys(capabilityKeys) as ImageOutputFormat[]).filter(format => flags[capabilityKeys[format]]);
 }
 
-/** Prefer PNG, then an enabled static alternative; never choose GIF implicitly for an ordinary image request. */
-export function defaultImageFormat(capabilities: ImageFormatCapabilities | boolean): ImageOutputFormat | undefined {
-    const enabled = enabledImageFormats(capabilities);
-    return (['png', 'jpg', 'svg'] as const).find(format => enabled.includes(format));
-}
-
 /** Parse only public capability tokens from MCP environment, failing closed to PNG on malformed input. */
 export function imageFormatsFromEnvironment(env: NodeJS.ProcessEnv): ImageFormatCapabilities {
     const value = env[IMAGE_FORMATS_ENV];
@@ -28,25 +22,25 @@ export function imageFormatsFromEnvironment(env: NodeJS.ProcessEnv): ImageFormat
 }
 
 /**
- * Validate one requested output format before billing; static requests never acquire animation fields.
+ * Validate the requested format before billing. Ignore stray frame fields unless GIF was explicitly requested.
  * @param input Untrusted model arguments or an immutable accepted submission.
  * @param size Explicit image dimensions; GIF adds its existing alignment and frame checks.
  * @param capabilities Current settings or frozen execution capabilities.
- * @returns An explicit enabled format and, only for GIF, normalized animation fields.
+ * @returns No format if omitted, or a validated explicit format with frame settings only for GIF.
  */
 export function imageOutputOptions(input: ImageAnimationOptions | Record<string, unknown>, size: string, capabilities: ImageFormatCapabilities): ImageAnimationOptions {
-    const format = input.output_format === undefined ? defaultImageFormat(capabilities) : input.output_format;
+    const format = input.output_format;
+    if (format === undefined) return {};
     if (typeof format !== 'string' || !Object.prototype.hasOwnProperty.call(capabilityKeys, format)) throw new ImageError('IMAGE_ARGUMENT_INVALID');
     if (!enabledImageFormats(capabilities).includes(format as ImageOutputFormat)) {
         throw new ImageError(format === 'gif' ? 'IMAGE_GIF_UNSUPPORTED' : 'IMAGE_FORMAT_DISABLED');
     }
     if (format === 'gif') return imageAnimationOptions(input, size, true);
-    if (Object.prototype.hasOwnProperty.call(input, 'frame_count') || Object.prototype.hasOwnProperty.call(input, 'frame_duration_ms')) throw new ImageError('IMAGE_ARGUMENT_INVALID');
     return { output_format: format as ImageOutputFormat };
 }
 
 /** Preserve old no-format records while validating explicitly saved static/GIF metadata independent of current toggles. */
 export function restoredImageOutputOptions(input: ImageAnimationOptions, size: string): ImageAnimationOptions {
-    if (input.output_format === undefined && input.frame_count === undefined && input.frame_duration_ms === undefined) return {};
+    if (input.output_format === undefined) return {};
     return imageOutputOptions(input, size, { supportsPng: true, supportsJpg: true, supportsGif: true, supportsSvg: true });
 }

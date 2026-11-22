@@ -1,7 +1,7 @@
 /** @file 封装 Claude CLI 长生命周期子进程与 stdio JSON Lines 通道。 */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
-import { EventEmitter } from 'events';
+import { EventEmitter, once } from 'events';
 import * as vscode from 'vscode';
 
 import { Logger } from '../../logger';
@@ -53,14 +53,17 @@ export class CliProcess implements vscode.Disposable {
      * 使用给定配置启动 CLI 子进程。
      *
      * @param config 已规范化的 Chat CLI 配置。
-     * @throws 当 transport 不支持、路径为空或 spawn 失败时抛出错误。
+     * @param stillCurrent 远程重启的授权守卫；停止旧进程后、启动新进程前再次检查。
+     * @throws 当 transport 不支持、路径为空、授权变化或 spawn 失败时抛出错误。
      */
-    public async start(config: ChatCliConfig): Promise<void> {
+    public async start(config: ChatCliConfig, stillCurrent?: () => boolean): Promise<void> {
+        if (stillCurrent && !stillCurrent()) throw new Error('STALE_TARGET');
         if (!config.cliPath) throw new Error('Chat CLI 路径未配置');
         if (config.transport !== 'streamJsonStdio') {
             throw new Error(`当前阶段仅支持 streamJsonStdio，实际配置为：${config.transport}`);
         }
         await this.disposeRunningChild('重新启动前清理旧 CLI 进程');
+        if (stillCurrent && !stillCurrent()) { this.setStatus('idle'); throw new Error('STALE_TARGET'); }
         this.currentConfig = config;
         this.setStatus('starting');
         const args = this.buildStreamJsonArgs(config.cliArgs, config.resumeSessionId);
@@ -94,6 +97,7 @@ export class CliProcess implements vscode.Disposable {
         // 配置每次从原始环境生成；托管值显式覆盖父环境，不修改 process.env。
         // 冲突时保留用户原值，禁止移除用户 DISABLE_COMPACT。
         const childEnv = buildCliChildEnv(process.env, config.cliEnv, config.nativeCompactionEnv);
+        // Allow room for preparation and a ten-minute controller upload; preserve longer configured MCP timeouts.
         // 新进程一律从「未退出」开始，避免上一个进程的退出状态串味。
         this.childExited = false;
         this.child = spawn(config.cliPath, args, {
@@ -103,6 +107,8 @@ export class CliProcess implements vscode.Disposable {
             windowsHide: true
         });
         this.bindChildEvents(this.child);
+        // A remote success acknowledges an actual spawn, not merely a ChildProcess handle.
+        if (stillCurrent) await once(this.child, 'spawn');
         this.setStatus('running');
     }
 

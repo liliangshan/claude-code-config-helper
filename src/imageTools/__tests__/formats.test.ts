@@ -8,7 +8,7 @@ import * as http from 'node:http';
 import { spawn } from 'node:child_process';
 import { defaultImageConfig } from '../types';
 import { parseImageConfig } from '../config';
-import { defaultImageFormat, enabledImageFormats, imageFormatsFromEnvironment, imageOutputOptions, restoredImageOutputOptions } from '../formats';
+import { enabledImageFormats, imageFormatsFromEnvironment, imageOutputOptions, restoredImageOutputOptions } from '../formats';
 import { imageToolSchemas } from '../tools';
 import { decodeImage, generateImages, imageType, loadGeneratedImage } from '../imageClient';
 import { ImageTaskStore } from '../taskStore';
@@ -22,8 +22,8 @@ const png = Buffer.from('89504e470d0a1a0a', 'hex');
 const svg = Buffer.from('<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 80"><defs><linearGradient id="g"><stop offset="0" stop-color="#fff"/></linearGradient></defs><rect width="100" height="80" fill="url(#g)"/><text x="2" y="20">文字 &amp; text</text></svg>');
 const all = { supportsPng: true, supportsJpg: true, supportsGif: true, supportsSvg: true };
 
-/** Every nonempty switch combination advertises only enabled formats and never defaults to GIF. */
-test('four format switches migrate old settings and generate exact enums and static-first instructions', () => {
+/** Every nonempty switch combination advertises only enabled formats and leaves the default to the provider. */
+test('four format switches migrate old settings and advertise exact enums without a format default', () => {
     const { supportsPng: _png, supportsJpg: _jpg, supportsSvg: _svg, ...legacy } = defaultImageConfig();
     const restored = parseImageConfig({ ...legacy, supportsGif: true }, 4);
     assert.equal(restored.supportsPng, true); assert.equal(restored.supportsJpg, false); assert.equal(restored.supportsSvg, false); assert.equal(restored.supportsGif, true);
@@ -34,7 +34,8 @@ test('four format switches migrate old settings and generate exact enums and sta
         for (const schema of imageToolSchemas(config).slice(0, 2)) {
             const format = schema.inputSchema.properties.output_format as any;
             assert.deepEqual(format.enum, enabledImageFormats(config));
-            assert.equal(format.default, defaultImageFormat(config));
+            assert.equal('default' in format, false);
+            assert.equal(schema.inputSchema.required.includes('output_format'), false);
             assert.equal('frame_count' in schema.inputSchema.properties, flags.supportsGif);
             assert.match(schema.description, /does NOT select that format/);
             if (flags.supportsGif) assert.match(schema.description, /Never use a two-frame GIF/);
@@ -56,19 +57,25 @@ test('four format switches migrate old settings and generate exact enums and sta
     assert.deepEqual(enabledImageFormats(imageFormatsFromEnvironment({ LLS_IMAGE_SUPPORTS_GIF: '1' })), ['png', 'gif']);
 });
 
-/** Static requests remain static with all switches on, and disabled formats fail before admission or billing. */
-test('output validation defaults to PNG, rejects disabled formats and limits frame arguments to explicit GIF', () => {
-    assert.deepEqual(imageOutputOptions({}, '513x513', all), { output_format: 'png' });
+/** Omitted and static formats ignore stray frame fields without weakening explicit GIF or format checks. */
+test('output validation strips animation fields from default and static requests and rejects disabled formats', () => {
+    const frames = { frame_count: 9, frame_duration_ms: 200 };
+    assert.deepEqual(imageOutputOptions(frames, '513x513', defaultImageConfig()), {});
+    assert.deepEqual(imageOutputOptions(frames, '513x513', { ...all, supportsPng: false }), {});
+    assert.deepEqual(imageOutputOptions(frames, '513x513', { supportsPng: false, supportsJpg: false, supportsGif: true, supportsSvg: false }), {});
+    assert.deepEqual(imageOutputOptions({ frame_count: 'unused', frame_duration_ms: -1 }, '513x513', all), {});
     for (const output_format of ['png', 'jpg', 'svg'] as const) {
-        assert.deepEqual(imageOutputOptions({ output_format }, '513x513', all), { output_format });
-        assert.throws(() => imageOutputOptions({ output_format, frame_count: 2 }, '512x512', all), /IMAGE_ARGUMENT_INVALID/);
+        assert.deepEqual(imageOutputOptions({ output_format, ...frames }, '513x513', all), { output_format });
+        assert.deepEqual(imageOutputOptions({ output_format, frame_count: 'unused', frame_duration_ms: -1 }, '513x513', all), { output_format });
     }
-    assert.deepEqual(imageOutputOptions({ output_format: 'gif' }, '512x512', all), { output_format: 'gif', frame_count: 9, frame_duration_ms: 200 });
-    for (const output_format of ['jpg', 'svg']) assert.throws(() => imageOutputOptions({ output_format }, '512x512', defaultImageConfig()), /IMAGE_FORMAT_DISABLED/);
-    for (const output_format of [null, 1, '', 'webp', 'jpeg']) assert.throws(() => imageOutputOptions({ output_format }, '512x512', all), /IMAGE_ARGUMENT_INVALID/);
-    assert.throws(() => imageOutputOptions({}, '512x512', { ...all, supportsPng: false, supportsJpg: false, supportsSvg: false }), /IMAGE_ARGUMENT_INVALID/);
-    assert.deepEqual(restoredImageOutputOptions({}, '1x1'), {});
-    assert.deepEqual(restoredImageOutputOptions({ output_format: 'svg' }, '1x1'), { output_format: 'svg' });
+    assert.deepEqual(imageOutputOptions({ output_format: 'gif' }, '512x512', all), { output_format: 'gif', ...frames });
+    assert.throws(() => imageOutputOptions({ output_format: 'gif', ...frames }, '513x513', all), /IMAGE_ARGUMENT_INVALID/);
+    assert.throws(() => imageOutputOptions({ output_format: 'gif', ...frames, frame_count: 65 }, '512x512', all), /IMAGE_ARGUMENT_INVALID/);
+    assert.throws(() => imageOutputOptions({ output_format: 'gif', ...frames }, '512x512', defaultImageConfig()), /IMAGE_GIF_UNSUPPORTED/);
+    for (const output_format of ['jpg', 'svg']) assert.throws(() => imageOutputOptions({ output_format, ...frames }, '512x512', defaultImageConfig()), /IMAGE_FORMAT_DISABLED/);
+    for (const output_format of [null, 1, '', 'webp', 'jpeg']) assert.throws(() => imageOutputOptions({ output_format, ...frames }, '512x512', all), /IMAGE_ARGUMENT_INVALID/);
+    assert.deepEqual(restoredImageOutputOptions(frames, '1x1'), {});
+    assert.deepEqual(restoredImageOutputOptions({ output_format: 'svg', ...frames }, '1x1'), { output_format: 'svg' });
 });
 
 /** Complete SVG data is validated as inert local content, never accepted by extension or Content-Type alone. */
@@ -81,8 +88,8 @@ test('SVG validates UTF-8, nesting and inert local references while rejecting ac
     assert.throws(() => imageType(Buffer.concat([Buffer.from('<svg>'), Buffer.from([255]), Buffer.from('</svg>')])), /IMAGE_FORMAT_UNSUPPORTED/);
 });
 
-/** The actual API client sends static output explicitly and never attaches frame defaults to JPG/PNG/SVG. */
-test('local image API receives explicit default PNG, JPEG mapping and opt-in GIF/SVG payloads', async () => {
+/** The API client leaves defaults to the provider and only attaches frame settings to GIF. */
+test('local image API receives omitted defaults, JPEG mapping and opt-in GIF/SVG payloads', async () => {
     const requests: any[] = [];
     const server = http.createServer(async (req, res) => {
         if (req.method === 'GET') { assert.equal(req.headers.authorization, undefined); res.end(svg); return; }
@@ -93,13 +100,22 @@ test('local image API receives explicit default PNG, JPEG mapping and opt-in GIF
     const base = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`;
     const snapshot = { config: { ...defaultImageConfig(), ...all, modelId: 'fixture' }, generationUrl: base, editUrl: base, headers: {}, providerName: 'fixture' };
     try {
-        for (const output_format of [undefined, 'png', 'jpg', 'svg', 'gif'] as const) await generateImages(snapshot, { prompt: 'local fixture', size: '512x512', operation: 'generate', ...(output_format ? { output_format } : {}) }, new AbortController().signal);
-        assert.deepEqual(requests.map(request => request.output_format), ['png', 'png', 'jpeg', 'svg', 'gif']);
+        const signal = new AbortController().signal;
+        const frames = { frame_count: 9, frame_duration_ms: 200 };
+        for (const output_format of [undefined, 'png', 'jpg', 'svg', 'gif'] as const) {
+            await generateImages(snapshot, { prompt: 'local fixture', size: '512x512', operation: 'generate', output_format, ...frames }, signal);
+        }
+        assert.deepEqual(requests.map(request => request.output_format), [undefined, 'png', 'jpeg', 'svg', 'gif']);
         for (const request of requests.slice(0, 4)) { assert.equal('frame_count' in request, false); assert.equal('frame_duration_ms' in request, false); }
-        assert.equal(requests[4].frame_count, 9);
-        await assert.rejects(generateImages({ ...snapshot, config: { ...snapshot.config, supportsSvg: false } }, { prompt: 'no submit', size: '512x512', operation: 'generate', output_format: 'svg' }, new AbortController().signal), /IMAGE_FORMAT_DISABLED/);
-        assert.equal(requests.length, 5);
-        assert.deepEqual(await loadGeneratedImage({ url: base + '/output.svg' }, 4096, new AbortController().signal), svg);
+        assert.equal(requests[4].frame_count, 9); assert.equal(requests[4].frame_duration_ms, 200);
+        const image = 'data:image/png;base64,' + png.toString('base64');
+        await generateImages(snapshot, { prompt: 'edit fixture', size: '513x513', operation: 'edit', image, output_format: 'png', ...frames }, signal);
+        assert.deepEqual(requests[5], { model: 'fixture', prompt: 'edit fixture', size: '513x513', output_format: 'png', images: [{ image_url: image }], n: 1 });
+        await generateImages(snapshot, { prompt: 'default edit', size: '513x513', operation: 'edit', image, ...frames }, signal);
+        assert.deepEqual(requests[6], { model: 'fixture', prompt: 'default edit', size: '513x513', images: [{ image_url: image }], n: 1 });
+        await assert.rejects(generateImages({ ...snapshot, config: { ...snapshot.config, supportsSvg: false } }, { prompt: 'no submit', size: '512x512', operation: 'generate', output_format: 'svg', ...frames }, signal), /IMAGE_FORMAT_DISABLED/);
+        assert.equal(requests.length, 7);
+        assert.deepEqual(await loadGeneratedImage({ url: base + '/output.svg' }, 4096, signal), svg);
     } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
 });
 

@@ -13,8 +13,10 @@ import { ImageTaskStore } from './taskStore';
 import { safeDirectory } from './storage';
 import { loadLocalImageSources } from './localImages';
 import { imageToolSchemas, isImageToolName } from './tools';
-import { imageOutputOptions, defaultImageFormat, enabledImageFormats } from './formats';
+import { imageOutputOptions, enabledImageFormats } from './formats';
 import { isImageTaskTerminal } from './results';
+import { withImageSources } from './resultSources';
+import { imageFailureText, imageErrorDetail } from './errorDetail';
 import { IMAGE_BODY_LIMIT, ImageError, imageErrorCode, type ImageScope, type ImageSubmission, type ImageTask, type ImageWebviewMessage, type ImageWebviewRequest } from './types';
 
 /** A bound presentation supplies its own current task scope and never selects a global model itself. */
@@ -244,7 +246,7 @@ export class ImageToolHost {
             try {
                 const latest = await view.scope();
                 if (this.stopped || latest.id !== scope.id || latest.cwd !== scope.cwd) return;
-                if (await view.complete(scope, task)) delivered.add(task.taskId);
+                if (await view.complete(scope, await withImageSources(cwd, task))) delivered.add(task.taskId);
                 else { this.scheduleResultDelivery(view, scope); return; }
             } finally { delivering.delete(task.taskId); }
         }
@@ -265,19 +267,19 @@ export class ImageToolHost {
         if (Object.keys(args).some(key => !Object.hasOwnProperty.call(schema.inputSchema.properties, key))) throw new ImageError('IMAGE_ARGUMENT_INVALID');
         if (Buffer.byteLength(JSON.stringify({ name, arguments: args })) > IMAGE_BODY_LIMIT) throw new ImageError('IMAGE_PAYLOAD_TOO_LARGE');
     }
-    /** Deduplicate only a stable bridge request identity, never unrelated submissions with equal prompts. */
+    /** Deduplicate only a stable bridge request identity and report submission failures at the submit stage. */
     public execute(scope: ImageScope, name: string, args: Record<string, unknown>, requestId: string, stillCurrent: () => boolean): Promise<McpToolResult> {
         const byteLength = Buffer.byteLength(JSON.stringify({ name, arguments: args }));
         if (byteLength > IMAGE_BODY_LIMIT) return Promise.resolve({ isError: true, content: [{ type: 'text', text: 'IMAGE_PAYLOAD_TOO_LARGE' }] });
         if (name !== 'openapi_generate_image' && name !== 'openapi_edit_image') {
             return this.dispatch(scope, name, args, stillCurrent).then(value => ({ content: [{ type: 'text', text: JSON.stringify(value) }] }),
-                error => ({ isError: true, content: [{ type: 'text', text: imageErrorCode(error) }] }));
+                error => ({ isError: true, content: [{ type: 'text', text: imageFailureText(error) }] }));
         }
         const key = `${scope.cwd}:${scope.id}:${requestId}`; const fingerprint = createHash('sha256').update(JSON.stringify({ name, args })).digest('hex');
         const old = this.calls.get(key);
         if (old) return old.fingerprint === fingerprint ? old.result : Promise.resolve({ isError: true, content: [{ type: 'text', text: 'IMAGE_ARGUMENT_INVALID' }] });
         const result = this.dispatch(scope, name, args, stillCurrent).then(value => ({ content: [{ type: 'text', text: JSON.stringify(value) }] } as McpToolResult),
-            error => ({ isError: true, content: [{ type: 'text', text: imageErrorCode(error) }] } as McpToolResult));
+            error => ({ isError: true, content: [{ type: 'text', text: imageFailureText(error, 'submit') }] } as McpToolResult));
         this.calls.set(key, { fingerprint, result });
         if (this.calls.size > 10000) this.calls.delete(this.calls.keys().next().value!);
         return result;
@@ -297,7 +299,7 @@ export class ImageToolHost {
             const state = await this.config.publicState(); const c = state.config;
             return { enabled: c.enabled, configured: !state.error && !!c.modelId, model: c.modelId, sizeRequired: true,
                 supportsPng: c.supportsPng, supportsJpg: c.supportsJpg, supportsGif: c.supportsGif, supportsSvg: c.supportsSvg,
-                outputFormats: enabledImageFormats(c), defaultOutputFormat: defaultImageFormat(c) ?? null,
+                outputFormats: enabledImageFormats(c), defaultOutputFormat: null, // The upstream provider decides when no format was specified.
                 ...(c.supportsGif ? { gif: { output_format: 'gif', sizeMultiple: 16, frame_count: { min: 2, max: 64, default: 9 }, frame_duration_ms: { min: 20, max: 2000, default: 200 } } } : {}),
                 storageDirectory: '.LLSOAI/openapi-image-generation',
                 editEnabled: c.editEnabled, editInput: 'local-file-paths-only', sourcePathsOutsideWorkspace: true, timeoutMs: c.timeoutMs, maxConcurrent: c.maxConcurrent, maxQueue: c.maxQueue,
@@ -306,7 +308,7 @@ export class ImageToolHost {
         const cwd = await this.workspace(scope.cwd, name === 'openapi_generate_image' || name === 'openapi_edit_image'); const store = new ImageTaskStore(cwd);
         if (name === 'openapi_get_image_task') {
             const local = this.queues.get(cwd)?.visibleTasks(scope.id, []).find(task => task.taskId === args.taskId);
-            return local ?? store.get(scope.id, String(args.taskId ?? ''));
+            return withImageSources(cwd, local ?? await store.get(scope.id, String(args.taskId ?? '')));
         }
         if (name === 'openapi_list_images' || name === 'openapi_search_images') {
             const offset = args.offset ?? 0, limit = args.limit ?? 20;
@@ -376,7 +378,7 @@ export class ImageToolHost {
                 if (path.extname(file) === '.svg') await vscode.commands.executeCommand('vscode.openWith', uri, 'default');
                 else await vscode.commands.executeCommand('vscode.open', uri);
             }
-        } catch (error) { view.post({ type: 'imageGeneration/saveResult', requestId: request.requestId, ok: false, error: imageErrorCode(error) }); }
+        } catch (error) { view.post({ type: 'imageGeneration/saveResult', requestId: request.requestId, ok: false, error: imageErrorCode(error), errorDetail: imageErrorDetail(error, 'query') }); }
     }
     /** Ask only when a user closes a chat with accepted work; extension shutdown skips this prompt. */
     public async closing(scope: ImageScope): Promise<void> {

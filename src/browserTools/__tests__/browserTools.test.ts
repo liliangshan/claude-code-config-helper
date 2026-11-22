@@ -325,6 +325,15 @@ test('invokeTool 抛错时包成 isError 文本结果', async () => {
     assert.match(result.content[0].type === 'text' ? result.content[0].text : '', /tool exploded/);
 });
 
+test('VS Code native browser denial is returned without retries or fabricated success', async () => {
+    let calls = 0;
+    const { host } = makeHost({ invokeTool: async () => { calls++; throw new Error('User denied native browser permission'); } });
+    const result = await host.execute('browser_open', { url: 'https://example.com' });
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].type === 'text' ? result.content[0].text : '', /denied native browser permission/);
+    assert.equal(calls, 1);
+});
+
 test('browser_screenshot: Uint8Array 二进制部件 base64 编码为 image content', async () => {
     const bytes = new Uint8Array([1, 2, 3, 4]);
     const { host } = makeHost({

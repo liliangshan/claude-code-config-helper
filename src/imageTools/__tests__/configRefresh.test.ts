@@ -48,3 +48,21 @@ test('committed image settings refresh all running owners once and ignore duplic
         assert.equal((await host.config.read()).supportsGif, false);
     } finally { peer.dispose(); await host.close(); await fs.rm(root, { recursive: true, force: true }); }
 });
+
+/** Warm sends reuse only non-secret switches; explicit config invalidation bypasses the short-lived cache. */
+test('image tool environment caches switches and immediately invalidates on change', async t => {
+    const entry = await import('../entry');
+    t.mock.method(ImageToolHost.prototype, 'initialize', async () => {});
+    t.mock.method(ImageToolHost.prototype, 'close', async () => {});
+    const manager = { onDidChange: () => ({ dispose() {} }), listProviders: () => [] } as any;
+    await entry.configureImages({ globalStorageUri: { fsPath: '/synthetic-not-written' }, secrets: {} } as any, manager);
+    const host = entry.getImageService()!;
+    let reads = 0, revision = 1;
+    t.mock.method(host.config, 'read', async () => { reads++; return { ...defaultImageConfig(), revision, supportsGif: revision === 2 }; });
+    try {
+        const first = await entry.imageToolEnvironment();
+        assert.deepEqual(await entry.imageToolEnvironment(), first); assert.equal(reads, 1);
+        revision = 2; host.config.refresh();
+        assert.notDeepEqual(await entry.imageToolEnvironment(), first); assert.equal(reads, 2);
+    } finally { await entry.shutdownImages(); host.config.dispose(); }
+});

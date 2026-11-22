@@ -1,0 +1,1525 @@
+/** @file Opt-in computer/path remote connection; absent credentials produce no network traffic. */
+import * as vscode from "vscode";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import type { ConfigManager } from "../configManager";
+import { notifyRemoteChange, onRemoteChange, remoteRuntime, registerRemoteRuntime, type RemoteRuntime } from "./registry";
+import { mainRemoteRuntime } from "./mainRuntime";
+import { getLeftChatView } from "../editorChat/entry";
+import { getChatViewHost } from "../runtime";
+import { ensureChatCliStarted } from "../chatRuntime/cliLifecycle";
+import { bindingScope, type RemoteChatArea } from "./identity";
+import {
+  remoteRequest,
+  remoteSocket,
+  systemURL,
+  type Account,
+  type Machine,
+  type SocketLike,
+} from "./client";
+import { CommandJournal, type JournalEntry } from "./journal";
+import { recoveryLabels, recoverPassword } from './passwordReset';
+import { registrationLabels, verifyRegistration } from './registration';
+import { pairLabels, showPairLogin } from './pairLogin';
+import { remoteLabels } from "./labels";
+import { remoteOfficeLabels, type RemoteOfficeContext } from "./status";
+import { getImageService } from '../imageTools/entry';
+import { clipToolText } from './toolResult';
+import { taskTitle } from './taskTitle';
+import { fitMailFrame, safeMailReply } from './mailReply';
+import { assistantTranscript, type RemoteRecordUsage } from './toolTranscript';
+import { imageCompletion, type RemoteImage, type RemoteImageRecord } from './imageRecords';
+import {ArtifactIndex,type ArtifactEvent} from '../artifacts/index';
+import {serveArtifact} from '../artifacts/transport';
+import type { ChatMessage } from '../chat/protocol';
+import { materializeInputImage, validInputImage } from './inputImage';
+import { uploadRemoteImage } from './imageUpload';
+import { publicImageUrl } from '../imageTools/outputSources';
+import { RemoteSocketDiagnostics } from "./socketDiagnostics";
+import { OfficeCancelled, type OfficePrompts } from "./officeProtocol";
+import { defaultRemoteRoute, remoteRouteForURL, remoteRouteLabels, remoteRouteURL } from "./routes";
+import { setOfficeGuideRoute } from './officeGuide';
+import { openSubscriptionPanel, subscriptionLabel } from './subscription';
+import { forgetRememberedLogin, readRememberedLogin, rememberLogin, reusableMachine, saveMachine, forgetMachine, type ComputerSummary } from "./localState";
+
+/** Saved authorization for one chat, independently of other areas in the same directory. */
+interface Binding {
+  /** Private signing generation; keep the old storage field so existing indexes remain readable. */
+  artifactOptIn?: string;
+  /** One directory opt-in authorizes its two presentation channels. */
+  directoryBinding?: boolean;
+  chatArea?: RemoteChatArea;
+  sessionId?: string;
+  cwd: string;
+  workspacePath: string;
+  target: string;
+  conversationId: string;
+  targetVersion: number;
+}
+interface Dispatch {
+  chatArea?: RemoteChatArea;
+  conversationId?: string;
+  type: string;
+  commandId: string;
+  computerId: string;
+  workspacePath: string;
+  target: string;
+  targetVersion: number;
+  prompt: string;
+  inputImage?: string;
+  deadline: number;
+  epoch: string;
+}
+const ACCOUNT_KEY = "remoteWorkspace.account.v1",
+  BINDINGS_KEY = "remoteWorkspace.bindings.v1";
+/** Hash only stable private storage identities, not the computer's display label. */
+function hash(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+/** Canonicalize this extension host's real root while retaining its remote execution authority. */
+export function workspaceURI(
+  folder: vscode.WorkspaceFolder,
+): Promise<{ cwd: string; workspacePath: string }> {
+  return fs.realpath(folder.uri.fsPath).then((cwd) => ({
+    cwd,
+    workspacePath: folder.uri
+      .with({ path: vscode.Uri.file(cwd).path })
+      .toString(),
+  }));
+}
+/** Project text, images, safe tool paths and results in chat order, then enforce record and frame limits. */
+export function visibleRecords(
+  messages: import("../chat/protocol").ChatMessage[],
+  generated = new Map<string, RemoteImageRecord>(),
+  secrets: string[] = [],
+): Array<{
+  id: string;
+  role: string;
+  text: string;
+  createdAt: number;
+  truncated: boolean;
+  commandId?: string;
+  images?: RemoteImage[];
+  toolName?: string;
+  toolPaths?: string[];
+  toolStatus?: string;
+  toolResult?: string;
+  usage?: RemoteRecordUsage;
+}> {
+  const records: ReturnType<typeof visibleRecords> = [];
+  const displayedUsage = new Set<string>();
+  for (let index = messages.length - 1; index >= 0 && records.length < 20; index--) {
+    const message = messages[index];
+    if (message.role === 'assistant') {
+      records.unshift(...assistantTranscript(message, secrets, 20 - records.length, displayedUsage));
+    } else if (message.role === 'user' && !message.pending) {
+      const completion = generated.get(message.id) || imageCompletion(message);
+      const text = completion?.text || message.segments
+        .filter(segment => segment.kind === 'markdown' && !segment.thinking && !/^>\s*💭/.test(segment.text || ''))
+        .map(segment => segment.text || '').join('\n') || message.text || '';
+      if (text) records.unshift({ id: message.id, role: 'user', text: text.slice(0, 16000), createdAt: message.createdAt,
+        ...(completion ? { images: completion.images.filter(image => !image.src.startsWith('data:')) } : {}),
+        ...(message.remoteCommandId ? { commandId: message.remoteCommandId } : {}), truncated: text.length > 16000 });
+    }
+    if (records.length > 20) records.splice(0, records.length - 20);
+  }
+  while (Buffer.byteLength(JSON.stringify(records)) > 240 * 1024) {
+    const largest = records.reduce<(typeof records)[number] | undefined>((best, record) =>
+      !best || JSON.stringify(record).length > JSON.stringify(best).length ? record : best, undefined);
+    if (largest?.images?.length) { largest.images.pop(); largest.truncated = true; continue; }
+    if (largest?.toolResult?.length) { largest.toolResult = clipToolText(largest.toolResult, Math.floor(largest.toolResult.length / 2)); largest.truncated = true; continue; }
+    if (largest?.toolPaths?.length) { largest.toolPaths.pop(); largest.truncated = true; continue; }
+    if (!largest?.text.length) break;
+    largest.text = clipToolText(largest.text, Math.floor(largest.text.length / 2));
+    largest.truncated = true;
+  }
+  return records;
+}
+
+/** Redact host-known credentials before any content becomes remotely visible. */
+function redactKnown(value: string, secrets: string[]): string {
+  let text = value.replace(
+    /data:[^\s;]+;base64,[A-Za-z0-9+/=]+/g,
+    "[image omitted]",
+  );
+  for (const secret of secrets)
+    if (secret && secret.length >= 8)
+      text = text.split(secret).join("[REDACTED]");
+  return text;
+}
+
+/** Own one account/computer opt-in, directory channel routing, durable receipts and a single authenticated socket. */
+export class RemoteWorkspaceService {
+  private account?: Account;
+  private unresolvedAccountScope?: string;
+  private bindings: Binding[] = [];
+  private socket?: SocketLike;
+  private socketDiagnostics?: RemoteSocketDiagnostics;
+  private artifactServer=false;
+  private epoch = "";
+  private seq = 0;
+  private disposed = false;
+  private reconnect?: NodeJS.Timeout;
+  private timer?: NodeJS.Timeout;
+  private debounce?: NodeJS.Timeout;
+  private unsubscribe?: () => void;
+  private journal?: CommandJournal;
+  private publishing: Promise<void> = Promise.resolve();
+  private publishActive = false;
+  private publishDirty = false;
+  private dispatching: Promise<void> = Promise.resolve();
+  private readonly awaitingReceipts = new Set<string>();
+  private generation = 0;
+  private sentSnapshots = new Map<string, string>();
+  private uploadedImages = new Map<string, RemoteImage>();
+  private imageJobs = new Map<string, Promise<void>>();
+  private imageFailures = new Set<string>();
+  private imageCompletions = new WeakMap<ChatMessage, { text: string | undefined; key: string; value: RemoteImageRecord | undefined }>();
+  private conflicts = new Set<string>();
+  private lastError = "";
+  private officeOperation?: Promise<void>;
+  private subscriptionPanel?: vscode.WebviewPanel;
+  private selecting: Promise<void> = Promise.resolve();
+  private selectedRequests = new Map<string, unknown>();
+  private stopping = new Set<RemoteRuntime>();
+  private restarting = new Set<RemoteRuntime>();
+  private questionReplies = new Map<string, { fingerprint: string; response: Record<string,unknown> }>();
+  private readonly releaseRuntime: () => void;
+  private readonly workspaceSubscription: vscode.Disposable;
+  /**
+   * Register message routing without starting network traffic or changing local workspace admission.
+   * @param context Extension-owned persistence and secret storage.
+   * @param manager Provider configuration used after explicit remote-workspace opt-in.
+   */
+  constructor(
+    private readonly context: vscode.ExtensionContext,
+    private readonly manager: ConfigManager,
+  ) {
+    this.releaseRuntime = registerRemoteRuntime(mainRemoteRuntime);
+    context.subscriptions?.push(vscode.workspace.onDidGrantWorkspaceTrust?.(() => {
+      if (!this.account || !this.artifactServer || !this.epoch) return;
+      void this.provisionArtifactGrants().then(() => this.publish()).catch(() => { this.lastError = 'ARTIFACT_UNAVAILABLE'; });
+    }) ?? { dispose() {} });
+    this.workspaceSubscription = vscode.workspace.onDidChangeWorkspaceFolders?.(
+      () => {
+        this.disconnect();
+        void this.restoreBindings()
+          .then(() => this.start())
+          .catch(() => {
+            this.lastError = "WORKSPACE_CHANGED";
+          });
+      },
+    ) ?? { dispose() {} };
+  }
+  /** Isolate login revocation per host workspace while reusing the global machine identity. */
+  private accountKey(): string {
+    return (
+      ACCOUNT_KEY +
+      "." +
+      hash(
+        this.context.storageUri?.fsPath ??
+          this.context.extensionUri?.fsPath ??
+          JSON.stringify(
+            vscode.workspace.workspaceFolders?.map(
+              (folder) => folder.uri.fsPath,
+            ),
+          ),
+      )
+    );
+  }
+  /** Keep the public guide route in sync without exposing the account or its service credentials. */
+  private setAccount(account?: Account): void {
+    if (this.account !== account) this.subscriptionPanel?.dispose();
+    this.account = account;
+    setOfficeGuideRoute(remoteRouteForURL(account?.base));
+  }
+  /** Restore private credentials and only this workspace's explicitly selected bindings. */
+  async initialize(): Promise<void> {
+    const raw = await this.context.secrets.get(this.accountKey());
+    if (this.disposed || !raw) return;
+    const account = JSON.parse(raw) as Account;
+    if (!account.token || account.expiresAt <= Date.now()) return;
+    systemURL(account.base);
+    this.setAccount(account);
+    await this.restoreBindings();
+    await this.start();
+  }
+  /** Restrict metadata to this account and computer, never inheriting another account's directory choices. */
+  private async restoreBindings(): Promise<void> {
+    const all = this.context.workspaceState.get<Record<string, Binding[]>>(
+      BINDINGS_KEY,
+      {},
+    );
+    this.bindings = all[this.accountScope()] ?? [];
+    const roots = await Promise.all(
+      (vscode.workspace.workspaceFolders ?? []).map((folder) =>
+        fs.realpath(folder.uri.fsPath),
+      ),
+    );
+    this.bindings = this.bindings.filter((binding) =>
+      roots.includes(binding.cwd) && (!binding.chatArea || ["main", "parallel"].includes(binding.chatArea)),
+    );
+    for (const binding of this.bindings) {
+      if (typeof binding.target !== "string" || !binding.conversationId)
+        throw new Error("REMOTE_BINDING_INVALID");
+    }
+  }
+  /** Derive a storage scope from full system base, account and machine identity. */
+  private accountScope(): string {
+    return hash(
+      JSON.stringify([
+        this.account?.base,
+        this.account?.userId,
+        this.account?.computer.id,
+      ]),
+    );
+  }
+  /** Save opt-in directory metadata only in extension storage, never project settings or Settings Sync. */
+  private async saveBindings(): Promise<void> {
+    const all = {
+      ...this.context.workspaceState.get<Record<string, Binding[]>>(
+        BINDINGS_KEY,
+        {},
+      ),
+    };
+    all[this.accountScope()] = this.bindings;
+    await this.context.workspaceState.update(BINDINGS_KEY, all);
+  }
+  /** Retain command-palette presentation while chat actions inject an isolated Webview prompt adapter. */
+  private nativePrompts(): OfficePrompts {
+    return {
+      assertActive() {},
+      showInputBox: options => vscode.window.showInputBox(options),
+      showQuickPick: async <T extends string | vscode.QuickPickItem>(items: readonly T[], options?: vscode.QuickPickOptions): Promise<T | undefined> => {
+        const choices = items.map(item => ({ label: typeof item === "string" ? item : item.label, description: typeof item === "string" ? undefined : item.description, detail: typeof item === "string" ? undefined : item.detail, value: item }));
+        const picked = await vscode.window.showQuickPick(choices, { ...options, canPickMany: false });
+        return picked?.value;
+      },
+      showInformationMessage: (text, options, ...items) => vscode.window.showInformationMessage(text, options, ...items),
+      showWarningMessage: (text, options, ...items) => options ? vscode.window.showWarningMessage(text, options, ...items) : vscode.window.showWarningMessage(text, ...items),
+      showErrorMessage: text => vscode.window.showErrorMessage(text),
+      showWorkspaceFolderPick: options => vscode.window.showWorkspaceFolderPick(options),
+    };
+  }
+  /** Admit only one host mutation flow; other chat dialogs receive a safe busy response. */
+  openOffice(context: RemoteOfficeContext = {}, ui: OfficePrompts = this.nativePrompts()): Promise<void> {
+    if (this.officeOperation) return Promise.reject(new Error("REMOTE_OFFICE_BUSY"));
+    const operation = this.showOffice(context, ui).finally(() => {
+      if (this.officeOperation === operation) this.officeOperation = undefined;
+    });
+    this.officeOperation = operation;
+    return operation;
+  }
+  /** Reuse a directory opt-in from either toolbar while keeping older chat-specific grants explicit. */
+  private matchesContext(binding: Binding, context: RemoteOfficeContext): boolean {
+    const area = context.chatArea || (context.conversationId ? "parallel" : "main");
+    return binding.directoryBinding === true || binding.chatArea === area && binding.conversationId === (area === "main" ? "main" : context.conversationId);
+  }
+  /** Render non-secret business identities consistently in authorization and status dialogs. */
+  private identityText(area: RemoteChatArea | undefined, conversationId: string, sessionId?: string): string {
+    const labels = remoteOfficeLabels(this.manager.getResolvedUiLanguage());
+    return [`${labels.area}: ${area === "main" ? labels.main : area === "parallel" ? labels.parallel : labels.legacy}`, `${labels.conversation}: ${conversationId}`, `${labels.session}: ${sessionId || labels.notInitialized}`].join("\n");
+  }
+  /** Provision signing keys for server-confirmed directory bindings; never expand legacy chat-only access.
+   * Preserve an existing signed index on upgrade, and use a fresh generation if its secret was lost.
+   * A changed account, binding set or trust state invalidates unfinished provisioning.
+   */
+  private async provisionArtifactGrants(): Promise<void> {
+    const account = this.account, bindings = this.bindings, generation = this.generation;
+    const current = () => !this.disposed && this.generation === generation && this.account === account &&
+      !!account && account.expiresAt > Date.now() && vscode.workspace.isTrusted && bindings === this.bindings;
+    if (!current()) return;
+    const directories = new Map<string, Binding[]>();
+    for (const b of bindings) {
+      if (b.directoryBinding !== true) continue;
+      const group = directories.get(b.workspacePath) ?? [];
+      group.push(b); directories.set(b.workspacePath, group);
+    }
+    const updates = new Map<Binding, string>();
+    for (const group of directories.values()) {
+      let sharedGrant: string | undefined;
+      const missing: Binding[] = [];
+      for (const binding of group) {
+        const id = binding.artifactOptIn;
+        if (id && await this.context.secrets.get('artifact.key.' + id)) sharedGrant = id;
+        else missing.push(binding);
+      }
+      if (!current()) return;
+      if (!missing.length) continue;
+      if (!sharedGrant) {
+        sharedGrant = randomUUID();
+        await this.context.secrets.store('artifact.key.' + sharedGrant, randomUUID() + randomUUID());
+      }
+      for (const binding of missing) updates.set(binding, sharedGrant);
+    }
+    if (!current() || !updates.size) return;
+    for (const [binding, id] of updates) binding.artifactOptIn = id;
+    await this.saveBindings();
+  }
+
+  /** Construct an index only for a trusted directory binding, rechecking the grant after secret reads. */
+  private async artifactIndex(binding:Binding,runtime:RemoteRuntime){
+    const account=this.account, grant=binding.artifactOptIn, generation=this.generation;
+    const check=()=>{if(!binding.directoryBinding||!account||!grant||this.disposed||this.generation!==generation||this.account!==account||account.expiresAt<=Date.now()||!this.bindings.includes(binding)||binding.artifactOptIn!==grant||binding.cwd!==runtime.data.cwd||this.bindingRuntime(binding)!==runtime||runtime.remoteTarget()!==binding.target||!vscode.workspace.isTrusted)throw Error('STALE_TARGET');};check();
+    const key=await this.context.secrets.get('artifact.key.'+grant);check();if(!key)throw Error('NOT_FOUND');return {index:new ArtifactIndex(binding.cwd,this.artifactScope(binding),key,check),check};
+  }
+  /** Keep independent grants and conversations separate across account, route and target changes. */
+  private artifactScope(b:Binding){return hash(JSON.stringify([this.accountScope(),b.artifactOptIn,b.workspacePath,b.chatArea,b.conversationId,b.target,b.targetVersion]));}
+  /** Capture original tool output locally; never invoke the network simply because a screenshot was taken. */
+  async captureArtifact(runtime:RemoteRuntime,event:ArtifactEvent){const binding=this.bindings.find(b=>b.directoryBinding&&b.artifactOptIn&&this.bindingRuntime(b)===runtime&&runtime.data.cwd===b.cwd&&runtime.remoteTarget()===b.target);if(!binding)return;const {index}=await this.artifactIndex(binding,runtime);if(await index.capture(event))notifyRemoteChange();}
+  /** Serve only a controller request for this exact, still-enabled desktop binding. */
+  private async artifactFrame(f:any){const binding=this.bindings.find(b=>b.directoryBinding&&b.artifactOptIn&&bindingScope(b)===bindingScope(f)&&b.target===f.target&&b.targetVersion===f.targetVersion&&this.artifactScope(b)===f.grant);const runtime=binding&&this.bindingRuntime(binding),a=this.account;if(!binding||!runtime||!a||a.computer.id!==f.computerId||this.epoch!==f.epoch)return;const {index,check}=await this.artifactIndex(binding,runtime);await serveArtifact(a,f,index,()=>{check();if(this.epoch!==f.epoch||Date.now()>f.deadline)throw Error('STALE_TARGET');});}
+  /** Resolve only the registered owner of the saved conversation, never the focused UI. */
+  private bindingRuntime(binding: Binding): RemoteRuntime | undefined {
+    return binding.chatArea === "main" ? mainRemoteRuntime : remoteRuntime(binding.conversationId);
+  }
+  /** Open only the current account’s subscription panel, closing it on account changes. */
+  private showSubscription(ui: OfficePrompts): void {
+    ui.assertActive();
+    const account = this.account;
+    if (!account || account.expiresAt <= Date.now()) throw new Error('UNAUTHORIZED');
+    if (this.subscriptionPanel) {
+      this.subscriptionPanel.reveal();
+      return;
+    }
+    const panel = openSubscriptionPanel(account, this.manager.getResolvedUiLanguage(), () => !this.disposed && this.account === account, this.context.extensionUri);
+    this.subscriptionPanel = panel;
+    panel.onDidDispose(() => { if (this.subscriptionPanel === panel) this.subscriptionPanel = undefined; });
+  }
+  /** Present a one-use account QR on the authenticated route. A workspace, if present, is only a landing preference. */
+  private async pairAccount(account: Account, ui: OfficePrompts, hint?: Binding): Promise<void> {
+    ui.assertActive();
+    const route = remoteRouteForURL(account.base);
+    if (!route) throw new Error('INVALID_REMOTE_ROUTE');
+    await showPairLogin(account, hint, route, this.manager.getResolvedUiLanguage(),
+      () => !this.disposed && this.account === account && account.expiresAt > Date.now());
+  }
+
+  /** Offer account actions when the invoking window has no bound conversation, without creating or starting one. */
+  private async showUnboundAccount(account: Account, context: RemoteOfficeContext, ui: OfficePrompts, canBind: boolean): Promise<void> {
+    const lang=this.manager.getResolvedUiLanguage(), labels=remoteOfficeLabels(lang), pair=pairLabels(lang)[0];
+    const route=remoteRouteForURL(account.base);
+    const action=await ui.showInformationMessage(`${labels.computer}: ${account.computer.name}\n${labels.system}: ${account.base}\n${labels.unbound}`, {modal:true,boundRoute:route},
+      ...(route?[pair]:[]), ...(canBind?[labels.bind]:[]), labels.manage);
+    ui.assertActive();
+    if(this.account!==account || account.expiresAt<=Date.now())return;
+    if(action===pair && route)await this.pairAccount(account,ui);
+    else if(action===labels.bind && canBind)await this.setup(context,ui);
+    else if(action===labels.manage)await this.manage(context,ui);
+  }
+  /** Show account-level mobile sign-in regardless of chat readiness; only binding management resolves a target. */
+  private async showOffice(context: RemoteOfficeContext, ui: OfficePrompts): Promise<void> {
+    const labels = remoteOfficeLabels(this.manager.getResolvedUiLanguage());
+    try {
+      const folders = vscode.workspace.workspaceFolders ?? [];
+      if (!folders.length || (context.chatArea === 'main' && context.cwd === '')) {
+        const account = await this.loginAccount(ui);
+        if (account) await this.showUnboundAccount(account,context,ui,false);
+        return;
+      }
+      const signedIn=this.account && this.account.expiresAt>Date.now()?this.account:undefined;
+      if(signedIn && !context.cwd && folders.length>1){await this.showUnboundAccount(signedIn,context,ui,true);return;}
+      const requested = context.cwd ? await fs.realpath(context.cwd).catch(()=>undefined) : undefined;
+      const available = await Promise.all(folders.map(async folder => ({ folder, cwd: await fs.realpath(folder.uri.fsPath).catch(()=>undefined) })));
+      const selected = context.cwd ? available.find(item => requested && item.cwd === requested)?.folder
+        : available.length === 1 ? available[0].folder : await ui.showWorkspaceFolderPick({ placeHolder: labels.directory });
+      if (!selected) {
+        if(signedIn)await this.showUnboundAccount(signedIn,context,ui,false);
+        else if(context.cwd)await ui.showWarningMessage(labels.noWorkspace);
+        return;
+      }
+      ui.assertActive();
+      const root = await workspaceURI(selected);
+      const scoped = { ...context, cwd: root.cwd };
+      const account = await this.loginAccount(ui);
+      if (!account) return;
+      ui.assertActive();
+      const desiredArea = context.chatArea || (context.conversationId ? 'parallel' : 'main');
+      const binding = this.bindings.find(item => item.workspacePath === root.workspacePath && item.chatArea === desiredArea && item.conversationId === (desiredArea === 'main' ? 'main' : context.conversationId))
+        ?? this.bindings.find(item => item.workspacePath === root.workspacePath && this.matchesContext(item, scoped));
+      if (!binding) { await this.showUnboundAccount(account, scoped, ui, true); return; }
+      const runtime = this.bindingRuntime(binding);
+      const ready = runtime?.data.cwd === binding.cwd && runtime.remoteTarget() === binding.target && runtime.remoteReady() && vscode.workspace.isTrusted;
+      const connected = this.socket?.readyState === 1 && !!this.epoch && !this.conflicts.has(bindingScope(binding));
+      const state = [
+        `${labels.title}: ${labels.bound}`,
+        binding.directoryBinding ? labels.directoryAccess : this.identityText(binding.chatArea, binding.conversationId, runtime?.remoteTarget() === binding.target ? runtime.data.cliSessionId : binding.sessionId),
+        `${labels.computer}: ${account.computer.name}`,
+        `${labels.directory}: ${root.cwd}`,
+        `${labels.system}: ${account.base}`,
+        connected ? labels.connected : labels.disconnected,
+        ready ? labels.ready : labels.unavailable,
+      ].join("\n");
+      const route = remoteRouteForURL(account.base);
+      const pairLabel = pairLabels(this.manager.getResolvedUiLanguage())[0];
+      const subscription = subscriptionLabel(this.manager.getResolvedUiLanguage());
+      const action = await ui.showInformationMessage(state, { modal: true, boundRoute: route }, labels.manage, labels.website, ...(route ? [pairLabel] : []), subscription);
+      if (action === subscription) {
+        if (this.account === account) this.showSubscription(ui);
+        return;
+      }
+      if(action===pairLabel && route){
+        await this.pairAccount(account, ui, binding.directoryBinding ? binding : undefined);
+        return;
+      }
+      if (action === labels.manage) await this.manage(scoped, ui);
+      else if (action === labels.website) await vscode.env.openExternal(vscode.Uri.parse(account.base));
+    } catch (error) {
+      if (error instanceof OfficeCancelled) return;
+      const code = error instanceof Error && /^[A-Z_0-9]+$/.test(error.message) ? error.message : "REMOTE_OPERATION_FAILED";
+      await ui.showErrorMessage(labels.title + ": " + code);
+    }
+  }
+  /** Manage this host's binding and explicit identity recovery without altering sibling folders' live credentials. */
+  async manage(context: RemoteOfficeContext = {}, ui: OfficePrompts = this.nativePrompts()): Promise<void> {
+    const l =
+      remoteLabels[this.manager.getResolvedUiLanguage()] || remoteLabels.en;
+    try {
+      const account = this.account;
+      const pair = pairLabels(this.manager.getResolvedUiLanguage())[0];
+      const subscription = subscriptionLabel(this.manager.getResolvedUiLanguage());
+      const action = await ui.showQuickPick(
+        account && account.expiresAt > Date.now() ? [l[11], ...(remoteRouteForURL(account.base)?[pair]:[]), l[12], l[13], l[14], l[19], l[5], subscription] : [l[0]],
+        {
+          title: [l[0], this.account?.computer.name, this.lastError]
+            .filter(Boolean)
+            .join(" · "),
+        },
+      );
+      if (!action) return;
+      if (action === l[0]) {
+        const signedIn = await this.loginAccount(ui);
+        if (signedIn) await this.showUnboundAccount(signedIn,context,ui,!!vscode.workspace.workspaceFolders?.length);
+        return;
+      }
+      if (action === pair && account) { await this.pairAccount(account,ui); return; }
+      if (action === subscription) {
+        if (this.account === account) this.showSubscription(ui);
+        return;
+      }
+      if (action === l[12]) {
+        await vscode.env.openExternal(vscode.Uri.parse(this.account!.base));
+        return;
+      }
+      if (action === l[13]) {
+        ui.assertActive();
+        await this.logout();
+        return;
+      }
+      if (action === l[14]) {
+        await this.unbind(context, ui);
+        return;
+      }
+      if (action === l[5]) {
+        const a = this.account!;
+        if (this.awaitingReceipts.size) throw new Error("UNRESOLVED_TASK");
+        ui.assertActive();
+        this.disconnect();
+        await remoteRequest(a.base, "auth/logout", {}, a);
+        await this.context.secrets.delete(this.accountKey());
+        await forgetMachine(this.context, a.base, a.userId);
+        this.setAccount();
+        this.bindings = [];
+        await this.setup(context, ui);
+        return;
+      }
+      if (action === l[19]) {
+        const name = await ui.showInputBox({
+          title: l[19],
+          value: this.account!.computer.name,
+        });
+        if (name) {
+          ui.assertActive();
+          await remoteRequest(
+            this.account!.base,
+            "computers/" + this.account!.computer.id,
+            { name },
+            this.account,
+            "PATCH",
+          );
+          this.account!.computer.name = name;
+          await this.saveAccount();
+        }
+        return;
+      }
+      await this.setup(context, ui);
+    } catch (error) {
+      if (error instanceof OfficeCancelled) return;
+      const code =
+        error instanceof Error && /^[A-Z_0-9]+$/.test(error.message)
+          ? error.message
+          : "REMOTE_OPERATION_FAILED";
+      await ui.showErrorMessage(l[18] + ": " + code);
+    }
+  }
+  /** Authenticate independently of computer binding; a recovery return keeps its selected public route. */
+  private async loginAccount(ui: OfficePrompts, recoveryRoute?: 'cn' | 'global'): Promise<Account | undefined> {
+    const language = this.manager.getResolvedUiLanguage();
+    const l = remoteLabels[language] || remoteLabels.en;
+    if (this.account && this.account.expiresAt <= Date.now()) {
+      // Expired credentials are cleared locally even when the server no longer accepts logout.
+      await this.logout().catch(() => {});
+    }
+    if (!this.account) {
+      // A language change never migrates a live account; new logins default by the current UI language.
+      const originalRoute = this.unresolvedAccountScope
+        ? remoteRouteForURL(this.context.globalState.get<string>("remoteWorkspace.lastBase")) : undefined;
+      const defaultRoute = originalRoute || recoveryRoute || defaultRemoteRoute(language);
+      const routes = remoteRouteLabels(language);
+      const remembered = await readRememberedLogin(this.context);
+      ui.assertActive();
+      const reg = registrationLabels(language);
+      const credentials = ui.login ? await ui.login(defaultRoute, l, routes, remembered, language) : undefined;
+      if (ui.login && !credentials) return;
+      const route = credentials?.route ?? (await ui.showQuickPick(
+        [defaultRoute, defaultRoute === "cn" ? "global" : "cn"].map(key => ({ label: key === "cn" ? routes.cn : routes.global, route: key })),
+        { title: routes.title },
+      ))?.route;
+      if (!route) return;
+      const base = systemURL(remoteRouteURL(route));
+      let register = credentials?.register === true, recover = credentials?.recover === true;
+      if (!ui.login) {
+        const intent = await ui.showQuickPick([
+          {label:reg[8],action:'login'}, ...(!this.unresolvedAccountScope ? [{label:reg[0],action:'register'}] : []),
+          {label:recoveryLabels(language).forgot,action:'recover'},
+        ],{title:l[0]});
+        if (!intent) return;
+        register = intent.action === 'register'; recover = intent.action === 'recover';
+      }
+      if (recover) {
+        const mailbox = await recoverPassword(base, credentials?.email || remembered?.email || '', ui, language, l[2]);
+        if (!mailbox) return;
+        await forgetRememberedLogin(this.context, mailbox);
+        ui.assertActive(); await ui.showInformationMessage(recoveryLabels(language).resetDone, {modal:true});
+        // Recovery is not a login. Begin a fresh prompt with no password taken from the recovery form.
+        ui.assertActive(); return this.loginAccount(ui, route === 'cn' ? 'cn' : 'global');
+      }
+      if (register && this.unresolvedAccountScope) throw new Error('RELOGIN_ORIGINAL_ACCOUNT_REQUIRED');
+      const emailInput = credentials?.email ?? await ui.showInputBox({ title: l[2], value: register ? undefined : remembered?.email });
+      if (!emailInput) return;
+      const email = emailInput.trim();
+      const password = credentials?.password ?? await ui.showInputBox({ title: l[3], password: true, ignoreFocusOut: true,
+        value: !register && remembered?.email.toLowerCase() === email.toLowerCase() ? remembered.password : undefined });
+      if (!password) return;
+      if (register) {
+        if (!ui.login) {
+          const repeat = await ui.showInputBox({title:reg[2],password:true,ignoreFocusOut:true,validateInput:v=>v===password?undefined:reg[3]});
+          if (!repeat || repeat !== password) return;
+        }
+        if (!await verifyRegistration(base,email,password,ui,reg,language)) return;
+      }
+      ui.assertActive();
+      const session = await remoteRequest<{
+        userId: string;
+        token: string;
+        expiresAt: number;
+      }>(base, "auth/login", { email, password, kind: "extension" });
+      ui.assertActive();
+      // Authentication success, not successful computer recovery, defines the last remembered account.
+      await rememberLogin(this.context, { email, password });
+      const list = await remoteRequest<{
+        nextAfter?: string;
+        items: ComputerSummary[];
+      }>(base, "computers", undefined, { token: session.token });
+      while (list.nextAfter) {
+        const page = await remoteRequest<typeof list>(
+          base,
+          "computers?after=" + encodeURIComponent(list.nextAfter),
+          undefined,
+          { token: session.token },
+        );
+        list.items.push(...page.items);
+        list.nextAfter = page.nextAfter;
+      }
+      ui.assertActive();
+      let computer = await reusableMachine(this.context, base, session.userId, list.items);
+      ui.assertActive();
+      if (!computer && this.unresolvedAccountScope)
+        throw new Error("RESTORE_ORIGINAL_COMPUTER_REQUIRED");
+      if (!computer) {
+        const selected = await ui.showQuickPick(
+          [
+            { label: l[4], id: "" },
+            ...list.items.map((item) => ({
+              label: item.name,
+              description: item.id.slice(0, 10),
+              detail: item.lastSeen
+                ? new Date(item.lastSeen).toLocaleString()
+                : undefined,
+              id: item.id,
+            })),
+          ],
+          { title: l[0] },
+        );
+        if (!selected) return;
+        if (selected.id) {
+          // Another window may have saved this host's credential while the computer picker was open.
+          const latest = await reusableMachine(this.context, base, session.userId, list.items);
+          if (latest?.id === selected.id) computer = latest;
+          else {
+            if (list.items.find(item => item.id === selected.id)?.online) throw new Error("LOCAL_COMPUTER_CREDENTIAL_REQUIRED");
+            if ((await ui.showWarningMessage(l[7], { modal: true }, l[8])) !== l[8]) return;
+            ui.assertActive();
+            computer = await remoteRequest<Machine>(
+              base,
+              "computers/" + selected.id + "/recover",
+              { confirmed: true },
+              { token: session.token },
+            );
+          }
+        } else {
+          const name = await ui.showInputBox({
+            title: l[6],
+            validateInput: (value) =>
+              !value.trim() || value.trim().length > 64 ? l[6] : undefined,
+          });
+          if (!name) return;
+          ui.assertActive();
+          computer = await remoteRequest<Machine>(
+            base,
+            "computers",
+            { name, requestID: randomUUID() },
+            { token: session.token },
+          );
+        }
+      }
+      await saveMachine(this.context, base, session.userId, computer);
+      if (
+        this.unresolvedAccountScope &&
+        this.unresolvedAccountScope !==
+          hash(JSON.stringify([base, session.userId, computer.id]))
+      )
+        throw new Error("RELOGIN_ORIGINAL_ACCOUNT_REQUIRED");
+      ui.assertActive();
+      this.setAccount({ ...session, base, computer });
+      await this.saveAccount();
+      await this.context.globalState.update("remoteWorkspace.lastBase", base);
+      await this.restoreBindings();
+    }
+    return this.account;
+  }
+  /** Sign in with optional encrypted recall and reuse the same-host computer before explicitly authorizing a new directory. */
+  private async setup(context: RemoteOfficeContext = {}, ui: OfficePrompts = this.nativePrompts()): Promise<void> {
+    const language = this.manager.getResolvedUiLanguage();
+    const l = remoteLabels[language] || remoteLabels.en;
+    const requested = context.cwd ? await fs.realpath(context.cwd) : undefined;
+    const candidates = await Promise.all((vscode.workspace.workspaceFolders ?? []).map(async folder => ({ folder, cwd: await fs.realpath(folder.uri.fsPath) })));
+    const folder = requested
+      ? candidates.find(item => item.cwd === requested)?.folder
+      : await ui.showWorkspaceFolderPick({ placeHolder: l[17] });
+    if (!vscode.workspace.isTrusted) {
+      await ui.showWarningMessage(remoteOfficeLabels(this.manager.getResolvedUiLanguage()).untrusted);
+      return;
+    }
+    if (!folder) return;
+    const root = await workspaceURI(folder);
+    ui.assertActive();
+    if (!await this.loginAccount(ui)) return;
+    const chatArea = context.chatArea || (context.conversationId ? "parallel" : "main");
+    const runtime = chatArea === "main" ? mainRemoteRuntime : context.conversationId ? remoteRuntime(context.conversationId) : undefined;
+    if (!runtime || runtime.data.cwd !== root.cwd) throw new Error("TARGET_UNAVAILABLE");
+    const identity = { chatArea, conversationId: runtime.data.conversationId };
+    const existing = this.bindings.find(binding => binding.workspacePath === root.workspacePath && this.matchesContext(binding, identity));
+    const details = remoteOfficeLabels(this.manager.getResolvedUiLanguage()).directoryAccess;
+    if ((await ui.showWarningMessage(l[9] + "\n\n" + details, { modal: true }, l[10])) !== l[10]) return;
+    if (existing && existing.target !== runtime.remoteTarget()) {
+      const label = remoteOfficeLabels(this.manager.getResolvedUiLanguage());
+      if ((await ui.showWarningMessage(label.replace + "\n\n" + details, { modal: true }, l[20])) !== l[20]) return;
+    }
+    const binding: Binding = {
+      directoryBinding: true,
+      ...(existing?.directoryBinding && existing.artifactOptIn ? {artifactOptIn:existing.artifactOptIn} : {}),
+      ...root,
+      ...identity,
+      sessionId: runtime.data.cliSessionId,
+      target: runtime.remoteTarget(),
+      targetVersion: existing
+        ? existing.target === runtime.remoteTarget()
+          ? existing.targetVersion
+          : existing.targetVersion + 1
+        : 1,
+    };
+    ui.assertActive();
+    await this.ensure(binding, true);
+    // Once explicit registration commits, retain its local evidence even if the modal was just closed.
+    this.bindings = this.bindings
+      .filter((item) => bindingScope(item) !== bindingScope(binding))
+      .concat(binding);
+    await this.saveBindings();
+    await this.start();
+    await ui.showInformationMessage(l[15], { modal: false });
+  }
+  /** Store the account token separately from non-secret machine identity metadata. */
+  private async saveAccount(): Promise<void> {
+    await this.context.secrets.store(
+      this.accountKey(),
+      JSON.stringify(this.account),
+    );
+    if (this.account)
+      await this.context.globalState.update(
+        "remoteWorkspace.computer." +
+          hash(this.account.base + this.account.userId),
+        { id: this.account.computer.id, name: this.account.computer.name },
+      );
+  }
+  /** Ensure only an explicitly saved computer/path/target identity is registered remotely. */
+  private async ensure(binding: Binding, confirmed = false): Promise<void> {
+    const a = this.account!;
+    await remoteRequest(
+      a.base,
+      "workspaces/ensure",
+      {
+        directoryBinding: binding.directoryBinding,
+        computerID: a.computer.id,
+        confirmed,
+        workspacePath: binding.workspacePath,
+        chatArea: binding.chatArea,
+        conversationId: binding.chatArea ? binding.conversationId : undefined,
+        sessionId: binding.chatArea ? binding.sessionId : undefined,
+        target: binding.target,
+        targetVersion: binding.targetVersion,
+      },
+      a,
+    );
+  }
+  /** Initialize durable receipts and coalesce live progress without starving updates or replaying prompts. */
+  private async start(): Promise<void> {
+    if (this.disposed || !this.account) return;
+    this.disconnect();
+    this.disposed = false;
+    const a = this.account;
+    this.journal = new CommandJournal(
+      path.join(
+        this.context.globalStorageUri.fsPath,
+        "remote-workspace",
+        this.accountScope(),
+        hash(
+          this.context.storageUri?.fsPath ??
+            JSON.stringify(this.context.workspaceState.get(BINDINGS_KEY, {})),
+        ),
+        "commands.json",
+      ),
+    );
+    await this.journal.load();
+    const generation = this.generation, bindings = this.bindings;
+    for (const binding of bindings) await this.ensure(binding);
+    if (this.disposed || this.account !== a || this.generation !== generation || this.bindings !== bindings) return;
+    // Restore and new setup both reach this point only after the controller confirms the saved directories.
+    await this.provisionArtifactGrants().catch(() => { this.lastError = 'ARTIFACT_UNAVAILABLE'; });
+    if (this.disposed || this.account !== a || this.generation !== generation || this.bindings !== bindings) return;
+    this.unsubscribe = onRemoteChange(() => {
+      if (this.debounce) return;
+      this.debounce = setTimeout(() => { this.debounce = undefined; void this.publish(); }, Math.max(250, this.bindings.length * 600));
+    });
+    this.timer = setInterval(() => void this.publish(), 60000);
+    this.connect();
+  }
+  /** Establish the authenticated socket with safe lifecycle diagnostics; generation fencing and retry policy stay unchanged. */
+  private connect(): void {
+    if (this.disposed || !this.account || !this.bindings.length) return;
+    const generation = ++this.generation;
+    const socket = remoteSocket(this.account);
+    const diagnostics = new RemoteSocketDiagnostics(socket);
+    this.socketDiagnostics = diagnostics;
+    this.socket = socket;
+    socket.on("message", (bytes: Buffer) => {
+      if (generation !== this.generation || bytes.length > 256 * 1024) return;
+      let frame: any;
+      try {
+        frame = JSON.parse(bytes.toString("utf8"));
+      } catch {
+        return;
+      }
+      if (frame.type === "hello") {
+        this.artifactServer=frame.artifactPreview===true;
+        diagnostics.hello(frame.connectionId);
+        this.epoch = String(frame.epoch);
+        this.seq = 0;
+        this.sentSnapshots.clear();
+        this.uploadedImages.clear();
+        this.imageFailures.clear();
+        this.conflicts.clear();
+        this.lastError = "";
+        void this.publish();
+      } else if (frame.type === 'run.saved') {
+        const journal = this.journal, entry = journal?.get(String(frame.runId));
+        if (journal && entry?.kind === 'run' && bindingScope({...entry,workspacePath:entry.path})===bindingScope(frame)) void journal.put({...entry,acked:true}).catch(()=>{});
+      } else if (frame.type === "question.answer") {
+        this.selecting = this.selecting.then(() => this.answerQuestionFrame(frame, generation)).catch(() => {});
+      } else if (frame.type === "chat.select") {
+        this.selecting = this.selecting.then(() => this.selectChat(frame, generation)).catch(() => {});
+      } else if(frame.type==='artifact.request'){ void this.artifactFrame(frame).catch(()=>{});
+      } else if (frame.type === "task.stop") {
+        void this.stopFrame(frame, generation);
+      } else if (frame.type === "task.restart") {
+        void this.restartFrame(frame, generation);
+      } else if (frame.type === "task.dispatch") {
+        this.dispatching = this.dispatching
+          .then(() => this.dispatch(frame as Dispatch, generation))
+          .catch(() => {});
+      } else if (
+        frame.type === "task.resultSaved" ||
+        frame.type === "task.resolved"
+      ) {
+        const journal = this.journal;
+        const entry = journal?.get(String(frame.commandId));
+        if (
+          entry &&
+          journal &&
+          (entry.status !== 'unknown' || frame.type === 'task.resolved' || (frame.status === 'unknown' && frame.seq === entry.seq)) &&
+          bindingScope({ workspacePath: frame.workspacePath, chatArea: frame.chatArea, conversationId: frame.conversationId }) === bindingScope({ ...entry, workspacePath: entry.path })
+        ) {
+          // A new dispatch may follow this ACK immediately; clear the old runtime reservation before admitting it.
+          this.dispatching = this.dispatching.then(async () => {
+            if (generation !== this.generation || this.journal !== journal) return;
+            const latest = journal.get(entry.id);
+            if (!latest || latest.seq !== entry.seq || latest.status !== entry.status) return;
+            await journal.put({ ...latest, acked: true });
+            if (generation !== this.generation || this.journal !== journal) return;
+            this.awaitingReceipts.delete(entry.id);
+            if (!this.awaitingReceipts.size) this.unresolvedAccountScope = undefined;
+            remoteRuntime(entry.target.split(":")[0])?.acknowledgeRemote(entry.id);
+            notifyRemoteChange();
+          }).catch(() => {});
+        }
+      } else if (frame.type === "workspace.revoked") {
+        this.bindings = this.bindings.filter(
+          (binding) => frame.directoryBinding ? binding.workspacePath !== frame.workspacePath : bindingScope(binding) !== bindingScope(frame),
+        );
+        void this.saveBindings();
+      } else if (frame.type === "error") {
+        const code = String(frame.code);
+        this.lastError = code;
+        if (
+          code === "RECEIVER_CONFLICT" &&
+          typeof frame.workspacePath === "string"
+        )
+          this.conflicts.add(bindingScope(frame));
+        if (["COMPUTER_AUTH_REQUIRED", "UNAUTHORIZED"].includes(code))
+          this.disconnect();
+      }
+    });
+    socket.on(
+      "unexpected-response",
+      (_request: unknown, response: { statusCode?: number }) => {
+        this.lastError = "REMOTE_HTTP_" + response.statusCode;
+        this.disconnect();
+      },
+    );
+    socket.on("error", () => {});
+    socket.on("close", () => {
+      if (generation !== this.generation) return;
+      this.epoch = "";
+      this.socket = undefined;
+      const delay = 5000 + Math.random() * 2000;
+      diagnostics.retry(delay);
+      this.reconnect = setTimeout(() => this.connect(), delay);
+    });
+  }
+  /** Bound queued output; pressure closes transport so reconnection can send only latest snapshots. */
+  private send(value: unknown): void {
+    if (this.socket?.readyState !== 1 || !this.epoch) return;
+    const raw = JSON.stringify(value);
+    if (Buffer.byteLength(raw) > 256 * 1024) return;
+    if (this.socket.bufferedAmount > 512 * 1024) {
+      this.socket.close();
+      return;
+    }
+    this.socket.send(raw);
+  }
+  /** Project cached image envelopes immediately; at most two uploads run outside status/result publication. */
+  private projectImages(message: ChatMessage, binding: Binding, account: Account, generation: number): RemoteImageRecord | undefined {
+    if (message.role !== 'user' || message.pending) return undefined;
+    let entry = this.imageCompletions.get(message);
+    if (!entry || entry.text !== message.text) {
+      entry = { text: message.text, key: randomUUID(), value: imageCompletion(message) };
+      this.imageCompletions.set(message, entry);
+    }
+    const result = entry.value;
+    if (!result) return undefined;
+    const images: RemoteImage[] = [];
+    let unavailable = false;
+    for (const [index, image] of result.images.entries()) {
+      if (!image.src.startsWith('data:')) { images.push(image); continue; }
+      const key = hash(JSON.stringify([generation, bindingScope(binding), binding.target, binding.targetVersion, entry.key, index]));
+      const cached = this.uploadedImages.get(key);
+      if (cached) { images.push(cached); continue; }
+      unavailable = true;
+      if (this.imageJobs.has(key) || this.imageFailures.has(key) || this.imageJobs.size >= 2) continue;
+      /** Reject stale uploads without sending their references into a changed account or conversation. */
+      const current = () => !this.disposed && generation === this.generation && this.account === account && this.bindings.includes(binding)
+        && this.bindingRuntime(binding)?.remoteTarget() === binding.target;
+      const job = Promise.resolve().then(async () => {
+        if (!current()) return;
+        try {
+          const uploaded = await uploadRemoteImage(account, binding, image.src, image.mimeType);
+          if (current()) {
+            this.uploadedImages.set(key, uploaded);
+            if (this.uploadedImages.size > 320) this.uploadedImages.delete(this.uploadedImages.keys().next().value!);
+          }
+        } catch { if (current()) this.imageFailures.add(key); }
+      }).finally(() => {
+        this.imageJobs.delete(key);
+        if (current()) notifyRemoteChange();
+      });
+      this.imageJobs.set(key, job);
+    }
+    return { text: result.text + (unavailable ? '\nIMAGE_OUTPUT_UNAVAILABLE' : ''), images };
+  }
+  /** Coalesce repeated invalidations into one active pass and one latest follow-up, never a growing promise queue. */
+  private publish(): Promise<void> {
+    this.publishDirty = true;
+    if (this.publishActive) return this.publishing;
+    this.publishActive = true;
+    this.publishing = Promise.resolve().then(async () => {
+      try {
+        while (this.publishDirty && !this.disposed) {
+          this.publishDirty = false;
+          await this.publishLatest();
+          // Yield to cancellation, CLI output and transport callbacks before another pass.
+          if (this.publishDirty) await new Promise<void>(resolve => setImmediate(resolve));
+        }
+      } finally { this.publishActive = false; }
+    });
+    return this.publishing;
+  }
+  /** Publish one current snapshot; durable result evidence remains in the journal until server acknowledgement. */
+  private async publishLatest(): Promise<void> {
+    const generation = this.generation;
+    const account = this.account;
+    const journal = this.journal;
+    await Promise.resolve().then(async () => {
+        if (
+          generation !== this.generation ||
+          !account ||
+          !this.epoch ||
+          !journal ||
+          this.account !== account
+        )
+          return;
+        const a = account;
+        const secrets = [a.token, a.computer.credential];
+        for (const provider of this.manager.listProviders()) {
+          const configured = await this.manager.getProviderWithSecret(
+            provider.id,
+          );
+          if (configured?.apiKey) secrets.push(configured.apiKey);
+          for (const { key: name, value } of configured?.customHeaders || []) {
+            if (typeof value === 'string' && !['content-type', 'accept', 'user-agent'].includes(name.toLowerCase())) secrets.push(value, value.replace(/^(?:Bearer|Basic)\s+/i, ''));
+          }
+        }
+        const imageService = getImageService();
+        if (imageService) {
+          const imageConfig = await imageService.config.read();
+          if (imageConfig.secretRef) {
+            const key = await this.context.secrets.get(imageConfig.secretRef);
+            if (key) secrets.push(key);
+          }
+        }
+        if (generation !== this.generation || this.account !== account) return;
+        for (const binding of this.bindings) {
+          if (this.conflicts.has(bindingScope(binding))) continue;
+          const runtime = this.bindingRuntime(binding),
+            same =
+              runtime?.data.cwd === binding.cwd &&
+              runtime.remoteTarget() === binding.target;
+          const runId = same && vscode.workspace.isTrusted ? runtime.remoteRunID?.() || "" : "";
+          const running = !!same && (runtime.remoteBusy() || this.stopping.has(runtime) || !!runId);
+          const ready = !!same && runtime.remoteReady() && vscode.workspace.isTrusted && !runtime.remotePreparing?.() && !this.restarting.has(runtime);
+          const statusSeq = ++this.seq;
+          this.send({
+            type: "workspace.status",
+            computerId: a.computer.id,
+            workspacePath: binding.workspacePath,
+            chatArea: binding.chatArea,
+            conversationId: binding.chatArea ? binding.conversationId : undefined,
+            sessionId: binding.chatArea ? same ? runtime.data.cliSessionId : binding.sessionId : undefined,
+            target: binding.target,
+            targetVersion: binding.targetVersion,
+            seq: statusSeq,
+            isRunning: running,
+            inputImages: ready,
+            artifactGrant:this.artifactServer && same && binding.directoryBinding && binding.artifactOptIn && vscode.workspace.isTrusted ? this.artifactScope(binding):undefined,
+            isGenerating: runtime?.remoteRunID ? !!runId : undefined,
+            runId: runId || undefined,
+            taskTitle: runId && runtime ? taskTitle(runtime.remoteComposerInput?.() || '', secrets) || undefined : undefined,
+            questionsComplete: !!same && (runtime.questionsComplete?.() ?? false),
+            questions: same && vscode.workspace.isTrusted ? (runtime.remoteQuestions?.() || []).filter(question => {
+              const raw = JSON.stringify(question);
+              return !secrets.some(secret => secret.length >= 8 && raw.includes(secret));
+            }) : [],
+            waitingApproval: !!same && runtime.remoteWaitingApproval(),
+            toolNames: same && running ? (runtime.remoteToolNames?.() || []).filter(name => /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/.test(name) && !secrets.some(secret => secret.length >= 8 && name.includes(secret))).slice(-8) : [],
+            ready,
+            canRestartCli: !!same && vscode.workspace.isTrusted && !!runtime.restartRemote && !running && !runtime.remotePreparing?.() && !runtime.remoteWaitingApproval() && !this.restarting.has(runtime),
+          });
+          if (same) {
+            for (const event of runtime.runCompletions?.() || []) {
+              if (event.target !== binding.target) continue;
+              const reply = safeMailReply(event.result || '', secrets);
+              if (!journal.get(event.runId)) await journal.put({kind:'run',id:event.runId,hash:hash(JSON.stringify([event.runId,event.target,event.status,event.occurredAt])),path:binding.workspacePath,chatArea:binding.chatArea,conversationId:binding.conversationId,target:binding.target,targetVersion:binding.targetVersion,status:event.status,seq:1,occurredAt:event.occurredAt,result:reply.text,truncated:!!event.truncated||reply.truncated});
+              runtime.acknowledgeRun?.(event.runId);
+            }
+            const generated = new Map<string, RemoteImageRecord>();
+            for (const message of runtime.data.messages.slice(-20)) {
+              const result = this.projectImages(message, binding, account, generation);
+              if (result) generated.set(message.id, { ...result, images: result.images.filter(image => image.src.startsWith('/workspace/api/v1/') || !!publicImageUrl(image.src, secrets)) });
+            }
+            if (generation !== this.generation || this.account !== account || runtime.data.cwd !== binding.cwd || runtime.remoteTarget() !== binding.target) return;
+            // No per-card links: maintain the local cache once per day without projecting file metadata into chat.
+            if (this.artifactServer && binding.directoryBinding && binding.artifactOptIn && vscode.workspace.isTrusted) {
+              try { const {index} = await this.artifactIndex(binding, runtime); await index.cleanup(); }
+              catch { /* An unavailable private index must not block ordinary chat. */ }
+            }
+            if(generation!==this.generation||account!==this.account||!this.bindings.includes(binding)||runtime.remoteTarget()!==binding.target)return;
+            const records = visibleRecords(runtime.data.messages, generated, secrets).map(
+                (record) => ({
+                  ...record,
+                  text: redactKnown(record.text, secrets),
+                }),
+              ),
+              fingerprint = hash(JSON.stringify(records));
+            if (this.sentSnapshots.get(bindingScope(binding)) !== fingerprint) {
+              this.send({
+                type: "records.snapshot",
+                computerId: a.computer.id,
+                workspacePath: binding.workspacePath,
+                chatArea: binding.chatArea,
+                conversationId: binding.chatArea ? binding.conversationId : undefined,
+                target: binding.target,
+                targetVersion: binding.targetVersion,
+                seq: ++this.seq,
+                records,
+              });
+              this.sentSnapshots.set(bindingScope(binding), fingerprint);
+            }
+            if (runtime.remoteOutcome) {
+              const previous = journal.get(runtime.remoteOutcome.commandId);
+              // Wait for the dispatch's durable running receipt before publishing a terminal result.
+              if (previous && !previous.acked && previous.status !== 'pending') {
+                const status = runtime.remoteOutcome.status;
+                const finalReply = runtime.remoteOutcome.finalReply === undefined ? undefined : safeMailReply(runtime.remoteOutcome.finalReply, secrets);
+                await journal.put({
+                  ...previous,
+                  status,
+                  ...(finalReply ? {finalReply:finalReply.text,finalReplyTruncated:finalReply.truncated} : {}),
+                  result: redactKnown(
+                    runtime.remoteOutcome.text,
+                    secrets,
+                  ).slice(0, 16000),
+                  truncated: runtime.remoteOutcome.text.length > 16000,
+                  seq: previous.seq + 1,
+                });
+              }
+            }
+          }
+          if (generation !== this.generation || this.account !== account)
+            return;
+        }
+        for (const entry of journal.pending()) {
+          if (entry.kind === 'run') {
+            if (Date.now()-(entry.occurredAt||0)>86400000) { await journal.put({...entry,acked:true});continue; }
+            const reply = safeMailReply(entry.result || '', secrets);
+            this.send(fitMailFrame({type:'run.ended',runId:entry.id,computerId:a.computer.id,workspacePath:entry.path,chatArea:entry.chatArea,conversationId:entry.conversationId,target:entry.target,targetVersion:entry.targetVersion,status:entry.status,occurredAt:entry.occurredAt,result:reply.text,truncated:!!entry.truncated||reply.truncated}, 'result', 'truncated'));continue;
+          }
+          if (["pending", "running"].includes(entry.status)) continue;
+          const finalReply = entry.finalReply === undefined ? undefined : safeMailReply(entry.finalReply, secrets);
+          // A result is evidence for its own command, not permission to send the next turn.
+          this.send(fitMailFrame({
+            type: "task.result",
+            commandId: entry.id,
+            computerId: a.computer.id,
+            workspacePath: entry.path,
+            chatArea: entry.chatArea,
+            conversationId: entry.conversationId,
+            target: entry.target,
+            targetVersion: entry.targetVersion,
+            seq: entry.seq,
+            status: entry.status,
+            code: entry.code,
+            result: entry.result ?? "",
+            truncated: entry.truncated,
+            ...(finalReply ? {finalReply:finalReply.text,finalReplyTruncated:!!entry.finalReplyTruncated||finalReply.truncated} : {}),
+          }, 'finalReply', 'finalReplyTruncated'));
+        }
+      })
+      .catch(() => {});
+  }
+  /** Reply only to an existing local AskUserQuestion, fenced by binding, owner epoch and delivery deadline. */
+  private async answerQuestionFrame(frame: any, generation: number): Promise<void> {
+    const account = this.account;
+    if (!account || generation !== this.generation || frame.epoch !== this.epoch || frame.computerId !== account.computer.id
+      || typeof frame.requestId !== 'string' || !/^[A-Za-z0-9_-]{16,80}$/.test(frame.requestId) || typeof frame.browserId !== 'string' || frame.browserId.length > 128) return;
+    const key = frame.epoch + ':' + frame.browserId + ':' + frame.requestId;
+    const fingerprint = hash(JSON.stringify([bindingScope(frame),frame.target,frame.targetVersion,frame.questionId,frame.selections,frame.notes]));
+    const old = this.questionReplies.get(key);
+    if (old) { if (old.fingerprint === fingerprint) this.send(old.response); return; }
+    let code = '';
+    try {
+      const binding = this.bindings.find(item => bindingScope(item) === bindingScope(frame) && item.target === frame.target && item.targetVersion === frame.targetVersion);
+      const runtime = binding && this.bindingRuntime(binding);
+      if (!binding || !runtime || runtime.data.cwd !== binding.cwd || runtime.remoteTarget() !== binding.target || !runtime.answerRemoteQuestion
+        || !vscode.workspace.isTrusted || !Number.isFinite(frame.deadline) || frame.deadline < Date.now()) throw new Error('TARGET_UNAVAILABLE');
+      await runtime.answerRemoteQuestion(frame.questionId,frame.selections,frame.notes);
+    } catch (error) { code = error instanceof Error && ['INVALID_ANSWER','QUESTION_EXPIRED','TARGET_UNAVAILABLE'].includes(error.message) ? error.message : 'REMOTE_TRANSPORT_ERROR'; }
+    if (generation !== this.generation || this.account !== account || frame.epoch !== this.epoch) return;
+    const response = { type:'question.answered',requestId:frame.requestId,browserId:frame.browserId,questionId:frame.questionId,computerId:frame.computerId,workspacePath:frame.workspacePath,chatArea:frame.chatArea,conversationId:frame.conversationId,epoch:frame.epoch,code };
+    this.questionReplies.set(key,{fingerprint,response});
+    if (this.questionReplies.size>256) this.questionReplies.delete(this.questionReplies.keys().next().value!);
+    this.send(response); void this.publish();
+  }
+
+  /** Stop only the live runtime and turn authorized by the server; never replay or select another area. */
+  private async stopFrame(frame: Dispatch & { runId: string; requestId: string; browserId: string }, generation: number): Promise<void> {
+    const account = this.account, epoch = this.epoch;
+    if (!account || generation !== this.generation || frame.epoch !== epoch || frame.computerId !== account.computer.id ||
+      !/^[A-Za-z0-9_-]{16,80}$/.test(frame.requestId || '') || !/^[A-Za-z0-9_-]{16,80}$/.test(frame.runId || '') ||
+      typeof frame.browserId !== 'string' || !frame.browserId || frame.browserId.length > 128 || !Number.isFinite(frame.deadline)) return;
+    const binding = this.bindings.find(item => bindingScope(item) === bindingScope(frame) && item.target === frame.target && item.targetVersion === frame.targetVersion);
+    const runtime = binding && this.bindingRuntime(binding);
+    const current = () => generation === this.generation && this.account === account && this.epoch === epoch &&
+      Date.now() <= frame.deadline && vscode.workspace.isTrusted && !!binding && this.bindings.includes(binding) &&
+      this.bindingRuntime(binding) === runtime && runtime?.data.cwd === binding.cwd && runtime.remoteTarget() === binding.target &&
+      runtime.remoteRunID?.() === frame.runId;
+    let code = '';
+    if (!runtime?.stopRemote || !current() || this.stopping.has(runtime)) code = 'STALE_TARGET';
+    else {
+      this.stopping.add(runtime);
+      try { await runtime.stopRemote(current); }
+      catch (error) { code = error instanceof Error && error.message === 'STALE_TARGET' ? 'STALE_TARGET' : 'REMOTE_TRANSPORT_ERROR'; }
+      finally { this.stopping.delete(runtime); }
+    }
+    if (generation === this.generation && this.account === account && this.epoch === epoch) {
+      this.send({type:'task.stopAck',browserId:frame.browserId,requestId:frame.requestId,computerId:frame.computerId,
+        workspacePath:frame.workspacePath,chatArea:frame.chatArea,conversationId:frame.conversationId,target:frame.target,targetVersion:frame.targetVersion,runId:frame.runId,epoch,code});
+      void this.publish();
+    }
+  }
+
+  /** Restart only the idle CLI authorized by this exact live channel and short-lived request. */
+  private async restartFrame(frame: Dispatch & { requestId: string; browserId: string }, generation: number): Promise<void> {
+    const account = this.account, epoch = this.epoch;
+    if (!account || generation !== this.generation || frame.epoch !== epoch || frame.computerId !== account.computer.id ||
+        !/^[A-Za-z0-9_-]{16,80}$/.test(frame.requestId || '') || !/^[A-Za-z0-9_-]{1,128}$/.test(frame.browserId || '') || !Number.isFinite(frame.deadline)) return;
+    const binding = this.bindings.find(item => bindingScope(item) === bindingScope(frame) && item.target === frame.target && item.targetVersion === frame.targetVersion);
+    const runtime = binding && this.bindingRuntime(binding);
+    const current = () => generation === this.generation && this.account === account && this.epoch === epoch &&
+      Date.now() <= frame.deadline && vscode.workspace.isTrusted && !!binding && this.bindings.includes(binding) &&
+      this.bindingRuntime(binding) === runtime && runtime?.data.cwd === binding.cwd && runtime.remoteTarget() === binding.target;
+    let code = '';
+    if (!runtime?.restartRemote || !current()) code = 'STALE_TARGET';
+    else if (runtime.remoteBusy() || runtime.remoteWaitingApproval() || this.composerBlocked(runtime)) code = 'BUSY';
+    else {
+      this.restarting.add(runtime);
+      void this.publish();
+      try { await runtime.restartRemote(current); }
+      catch (error) { code = error instanceof Error && ['BUSY','STALE_TARGET','TARGET_UNAVAILABLE'].includes(error.message) ? error.message : 'REMOTE_TRANSPORT_ERROR'; }
+      finally { this.restarting.delete(runtime); }
+    }
+    if (generation === this.generation && this.account === account && this.epoch === epoch) {
+      // Publish refreshed readiness before acknowledging the completed operation.
+      await this.publish();
+      if (generation !== this.generation || this.epoch !== epoch) return;
+      this.send({type:'task.restartAck',browserId:frame.browserId,requestId:frame.requestId,computerId:frame.computerId,
+        workspacePath:frame.workspacePath,chatArea:frame.chatArea,conversationId:frame.conversationId,target:frame.target,targetVersion:frame.targetVersion,epoch,code});
+    }
+  }
+
+  /** Open/create the requested existing local area under a single authorized directory, never a browser-supplied session. */
+  private async selectChat(frame: { requestId: string; browserId: string; computerId: string; workspacePath: string; chatArea: RemoteChatArea; epoch: string; deadline: number }, generation: number): Promise<void> {
+    const account = this.account;
+    if (!account || generation !== this.generation || frame.epoch !== this.epoch || frame.computerId !== account.computer.id || !/^[a-zA-Z0-9-]{16,80}$/.test(frame.requestId) || !["main", "parallel"].includes(frame.chatArea) || !Number.isFinite(frame.deadline) || frame.deadline < Date.now()) return;
+    const key = frame.browserId + ":" + frame.requestId;
+    const cached = this.selectedRequests.get(key);
+    if (cached) { this.send(cached); return; }
+    const authorized = this.bindings.find(binding => binding.directoryBinding && binding.workspacePath === frame.workspacePath);
+    if (!authorized) return;
+    const current = () => generation === this.generation && this.account === account && Date.now() <= frame.deadline && this.bindings.includes(authorized) && vscode.workspace.isTrusted;
+    let result: Record<string, unknown> = { type: "chat.selected", requestId: frame.requestId, browserId: frame.browserId, computerId: frame.computerId, workspacePath: frame.workspacePath, chatArea: frame.chatArea, epoch: frame.epoch };
+    try {
+      if (!current()) throw new Error("TARGET_UNAVAILABLE");
+      let runtime: RemoteRuntime | undefined;
+      if (frame.chatArea === "main") {
+        if (mainRemoteRuntime.data.cwd !== authorized.cwd) throw new Error("TARGET_UNAVAILABLE");
+        await getChatViewHost()?.ensureVisible(false);
+        // Selecting an already live main chat must not rebuild its adapter using the focused editor's config.
+        if (!mainRemoteRuntime.remoteReady()) await ensureChatCliStarted();
+        runtime = mainRemoteRuntime;
+      } else {
+        const view = getLeftChatView();
+        if (!view) throw new Error("TARGET_UNAVAILABLE");
+        await view.session.openRemoteDirectory(authorized.cwd);
+        if (!current()) throw new Error("TARGET_UNAVAILABLE");
+        await view.showConversation();
+        runtime = view.session.activeId ? remoteRuntime(view.session.activeId) : undefined;
+      }
+      if (!current() || !runtime || runtime.data.cwd !== authorized.cwd) throw new Error("TARGET_UNAVAILABLE");
+      const known = this.bindings.find(binding => binding.workspacePath === authorized.workspacePath && binding.chatArea === frame.chatArea && binding.conversationId === runtime.data.conversationId);
+      const previous = this.bindings.find(binding => binding.workspacePath === authorized.workspacePath && binding.chatArea === frame.chatArea);
+      if (previous?.target !== runtime.remoteTarget()) this.sentSnapshots.delete(bindingScope({workspacePath: authorized.workspacePath, chatArea: frame.chatArea, conversationId: runtime.data.conversationId}));
+      const binding: Binding = { cwd: authorized.cwd, workspacePath: authorized.workspacePath, directoryBinding: true, ...(authorized.artifactOptIn ? {artifactOptIn:authorized.artifactOptIn}:{}), chatArea: frame.chatArea, conversationId: runtime.data.conversationId, sessionId: runtime.data.cliSessionId, target: runtime.remoteTarget(), targetVersion: known ? known.target === runtime.remoteTarget() ? known.targetVersion : known.targetVersion + 1 : 1 };
+      await this.ensure(binding);
+      if (!current()) throw new Error("TARGET_UNAVAILABLE");
+      // Re-selecting an unchanged channel is not a revocation. Preserve its live grant object for open QR panels.
+      if (!previous || previous.directoryBinding !== true || previous.cwd !== binding.cwd ||
+          previous.conversationId !== binding.conversationId || previous.target !== binding.target ||
+          previous.targetVersion !== binding.targetVersion || previous.sessionId !== binding.sessionId ||
+          previous.artifactOptIn !== binding.artifactOptIn) {
+        this.bindings = this.bindings.filter(item => item !== previous).concat(binding);
+        await this.saveBindings();
+      }
+      await this.publish();
+      result = { ...result, conversationId: binding.conversationId, sessionId: binding.sessionId, target: binding.target, targetVersion: binding.targetVersion };
+    } catch (error) {
+      const code = error instanceof Error && ["BUSY", "UNRESOLVED_TASK", "REMOTE_TRANSPORT_ERROR"].includes(error.message) ? error.message : "TARGET_UNAVAILABLE";
+      result = { ...result, code };
+    }
+    if (generation !== this.generation || this.account !== account) return;
+    this.selectedRequests.set(key, result);
+    if (this.selectedRequests.size > 128) this.selectedRequests.delete(this.selectedRequests.keys().next().value!);
+    this.send(result);
+  }
+
+  /** Use the local send/stop button for modern runtimes; legacy runtimes only expose the broad busy flag. */
+  private composerBlocked(runtime: RemoteRuntime): boolean {
+    return this.stopping.has(runtime) || this.restarting.has(runtime) || !!runtime.remotePreparing?.() || (runtime.remoteRunID ? !!runtime.remoteRunID() : runtime.remoteBusy());
+  }
+
+  /** Persist and deduplicate remote messages, checking only the selected conversation before delivery. */
+  private async dispatch(frame: Dispatch, generation: number): Promise<void> {
+    const a = this.account,
+      journal = this.journal;
+    if (
+      !a ||
+      !journal ||
+      generation !== this.generation ||
+      frame.epoch !== this.epoch ||
+      frame.computerId !== a.computer.id
+    )
+      return;
+    const binding = this.bindings.find(
+      (item) =>
+        bindingScope(item) === bindingScope(frame) &&
+        item.target === frame.target &&
+        item.targetVersion === frame.targetVersion,
+    );
+    if (!binding) return;
+    const digest = hash(
+      JSON.stringify([
+        ...(frame.chatArea ? [bindingScope(frame)] : []),
+        frame.workspacePath,
+        frame.target,
+        frame.targetVersion,
+        frame.prompt,
+        ...(frame.inputImage ? [frame.inputImage] : []),
+      ]),
+    );
+    const old = journal.get(frame.commandId);
+    if (old) {
+      if (old.hash === digest) await this.publish();
+      return;
+    }
+    const runtime = this.bindingRuntime(binding);
+    // Selecting the same area refreshes the Binding object, but does not revoke its exact grant.
+    const stillAuthorized = () => generation === this.generation && this.epoch === frame.epoch && this.account === a && vscode.workspace.isTrusted &&
+      !!runtime && this.bindingRuntime(binding) === runtime && runtime.data.cwd === binding.cwd && runtime.remoteTarget() === binding.target &&
+      this.bindings.some(item => item.cwd === binding.cwd && bindingScope(item) === bindingScope(binding) &&
+        item.conversationId === binding.conversationId && item.target === binding.target && item.targetVersion === binding.targetVersion);
+    let entry: JournalEntry = {
+      id: frame.commandId,
+      hash: digest,
+      path: binding.workspacePath,
+      chatArea: binding.chatArea,
+      conversationId: binding.chatArea ? binding.conversationId : undefined,
+      target: binding.target,
+      targetVersion: binding.targetVersion,
+      status: "pending",
+      seq: 1,
+    };
+    try {
+      if (
+        !runtime ||
+        runtime.data.cwd !== binding.cwd ||
+        runtime.remoteTarget() !== binding.target ||
+        !runtime.remoteReady() ||
+        !frame.commandId ||
+        !/^[a-zA-Z0-9-]{16,128}$/.test(frame.commandId) ||
+        typeof frame.prompt !== "string" ||
+        (!frame.prompt.trim() && !frame.inputImage) ||
+        (frame.inputImage !== undefined && frame.inputImage !== '' && !validInputImage(frame.inputImage)) ||
+        !Number.isFinite(frame.deadline) ||
+        frame.deadline < Date.now() ||
+        !vscode.workspace.isTrusted ||
+        frame.prompt.length > 16000
+      )
+        throw new Error("TARGET_UNAVAILABLE");
+      if (this.composerBlocked(runtime)) throw new Error("BUSY");
+      const deadline = frame.deadline;
+      // Resolve the attachment before acknowledging or invoking the CLI; an unavailable image is never a text-only send.
+      const image = frame.inputImage ? await materializeInputImage(a, frame.commandId, frame.inputImage, this.context.globalStorageUri.fsPath, deadline) : undefined;
+      if (!stillAuthorized() || Date.now() > deadline) throw new Error('STALE_TARGET');
+      if (this.composerBlocked(runtime)) throw new Error('BUSY');
+      const claimed = await journal.claim(entry);
+      if (!claimed) {
+        await journal.put({ ...entry, status: "unknown", seq: 2 });
+        await this.publish();
+        return;
+      }
+      // The journal retains old outcomes independently of the runtime's single current-turn slot.
+      const prior = runtime.previousRemoteCommand?.();
+      if (prior && prior !== frame.commandId) {
+        await this.publish();
+        const saved = journal.get(prior);
+        // The previous slot can belong to a replaced main target. Preserve its own journal provenance.
+        if (!saved) throw new Error('UNRESOLVED_TASK');
+        if (!stillAuthorized() || Date.now() > deadline) throw new Error('STALE_TARGET');
+        if (this.composerBlocked(runtime)) throw new Error('BUSY');
+        if (saved.status === 'pending' || saved.status === 'running') await journal.put({...saved,status:'unknown',seq:saved.seq+1});
+        runtime.acknowledgeRemote(prior,true);
+      }
+      await journal.put(entry);
+      if (!stillAuthorized() || Date.now() > deadline || !runtime.remoteReady() || this.composerBlocked(runtime)) {
+        await journal.put({ ...entry, status: "rejected", code: this.composerBlocked(runtime) ? "BUSY" : "STALE_TARGET", seq: 2 });
+        await this.publish();
+        return;
+      }
+      this.awaitingReceipts.add(frame.commandId);
+      this.send({
+        type: "task.ack",
+        computerId: a.computer.id,
+        workspacePath: binding.workspacePath,
+        chatArea: binding.chatArea,
+        conversationId: binding.chatArea ? binding.conversationId : undefined,
+        sessionId: binding.chatArea ? binding.sessionId : undefined,
+        target: binding.target,
+        targetVersion: binding.targetVersion,
+        commandId: frame.commandId,
+        seq: entry.seq,
+        status: "accepted",
+      });
+      // CLI preparation may await a restart: revalidate the exact grant before writing to stdin.
+      await runtime.sendRemote(frame.prompt, frame.commandId, stillAuthorized, image);
+      entry = { ...entry, status: "running", seq: 2 };
+      await journal.put(entry);
+      if (generation !== this.generation || this.account !== a) return;
+      this.send({
+        type: "task.status",
+        computerId: a.computer.id,
+        workspacePath: binding.workspacePath,
+        chatArea: binding.chatArea,
+        conversationId: binding.chatArea ? binding.conversationId : undefined,
+        sessionId: binding.chatArea ? binding.sessionId : undefined,
+        target: binding.target,
+        targetVersion: binding.targetVersion,
+        commandId: frame.commandId,
+        seq: 2,
+        status: "running",
+      });
+      await this.publish();
+    } catch (error) {
+      const uncertain = !!journal.get(frame.commandId);
+      const reason = error instanceof Error && ["BUSY", "STALE_TARGET", "TARGET_UNAVAILABLE", "UNRESOLVED_TASK", "INPUT_IMAGE_TIMEOUT", "INPUT_IMAGE_UNAVAILABLE", "INVALID_IMAGE", "IMAGE_TOO_LARGE"].includes(error.message) ? error.message : "TARGET_UNAVAILABLE";
+      entry = {
+        ...entry,
+        status: uncertain ? "unknown" : "rejected",
+        code: uncertain ? undefined : reason,
+        seq: Math.max(entry.seq, journal.get(frame.commandId)?.seq ?? 0) + 1,
+        result: "",
+      };
+      await journal.put(entry).catch(() => {});
+      if (!uncertain) this.awaitingReceipts.delete(frame.commandId);
+      await this.publish();
+    }
+  }
+  /** Revoke this host's login without pretending local operations have been cancelled. */
+  private async logout(): Promise<void> {
+    const previous = this.account;
+    if (this.awaitingReceipts.size) this.unresolvedAccountScope = this.accountScope();
+    this.disconnect();
+    this.setAccount();
+    this.bindings = [];
+    await this.context.secrets.delete(this.accountKey());
+    if (previous)
+      await remoteRequest(previous.base, "auth/logout", {}, previous);
+  }
+  /** Unbind only the invoking or explicitly selected directory; local work remains untouched. */
+  private async unbind(context: RemoteOfficeContext = {}, ui: OfficePrompts = this.nativePrompts()): Promise<void> {
+    const a = this.account;
+    if (!a) return;
+    const requested = context.cwd ? await fs.realpath(context.cwd) : undefined;
+    const scoped = requested ? this.bindings.find(item => item.cwd === requested && this.matchesContext(item, context)) : undefined;
+    const binding = requested
+      ? scoped ? { value: scoped } : undefined
+      : await ui.showQuickPick(this.bindings.map(item => ({ label: item.cwd, detail: this.identityText(item.chatArea, item.conversationId, item.sessionId), value: item })));
+    if (!binding) return;
+    const l =
+      remoteLabels[this.manager.getResolvedUiLanguage()] || remoteLabels.en;
+    if (
+      (await ui.showWarningMessage(
+        l[14],
+        { modal: true },
+        l[20],
+      )) !== l[20]
+    )
+      return;
+    ui.assertActive();
+    await remoteRequest(
+      a.base,
+      "computers/" + a.computer.id + "/workspaces",
+      { workspacePath: binding.value.workspacePath, chatArea: binding.value.chatArea, conversationId: binding.value.chatArea ? binding.value.conversationId : undefined },
+      a,
+      "DELETE",
+    );
+    this.bindings = this.bindings.filter((item) => binding.value.directoryBinding ? item.workspacePath !== binding.value.workspacePath : item !== binding.value);
+    await this.saveBindings();
+    await this.start();
+  }
+  /** Attribute local disconnects, then fence callbacks without blocking or cancelling local work. */
+  private disconnect(): void {
+    this.socketDiagnostics?.dispose();
+    this.socketDiagnostics = undefined;
+    this.artifactServer=false;
+    this.generation++;
+    this.epoch = "";
+    if (this.timer) clearInterval(this.timer);
+    if (this.debounce) clearTimeout(this.debounce);
+    this.debounce = undefined;
+    if (this.reconnect) clearTimeout(this.reconnect);
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+    const socket = this.socket;
+    this.socket = undefined;
+    socket?.removeAllListeners();
+    socket?.on("error", () => {});
+    socket?.close();
+  }
+  /** Close account views and flush receipts without cancelling or replaying task execution. */
+  async close(): Promise<void> {
+    this.subscriptionPanel?.dispose();
+    if (this.socket?.readyState === 1 && this.account) {
+      for (const binding of this.bindings)
+        this.send({
+          type: "workspace.status",
+          computerId: this.account.computer.id,
+          workspacePath: binding.workspacePath,
+          chatArea: binding.chatArea,
+          conversationId: binding.chatArea ? binding.conversationId : undefined,
+          target: binding.target,
+          targetVersion: binding.targetVersion,
+          seq: ++this.seq,
+          isRunning: this.bindingRuntime(binding)?.remoteBusy() ?? false,
+          ready: false,
+        });
+      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    }
+    this.disposed = true;
+    this.disconnect();
+    setOfficeGuideRoute();
+    this.releaseRuntime();
+    this.workspaceSubscription.dispose();
+    await this.publishing;
+    await this.dispatching;
+    await this.journal?.flush();
+  }
+}

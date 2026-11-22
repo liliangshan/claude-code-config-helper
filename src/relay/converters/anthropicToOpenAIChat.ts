@@ -320,7 +320,7 @@ function convertAnthropicMessage(
 }
 
 /**
- * 转换 Anthropic user content blocks。
+ * 转换 Anthropic user content blocks；工具图片在所有 tool 消息之后以关联的 user 多模态消息传递。
  *
  * @param content content block 数组。
  * @param path JSON 路径。
@@ -335,6 +335,7 @@ function convertUserContent(
     cacheMode: ModelCacheMode
 ): OpenAIChatMessage[] {
     const toolMessages: OpenAIChatMessage[] = [];
+    const toolImageMessages: OpenAIChatMessage[] = [];
     const userParts: OpenAIChatContentPart[] = [];
     content.forEach((block, index) => {
         const blockPath = `${path}.content[${index}]`;
@@ -352,19 +353,25 @@ function convertUserContent(
             case 'image':
                 appendImagePart(userParts, block, blockPath, warnings);
                 break;
-            case 'tool_result':
-                toolMessages.push({
-                    role: 'tool',
-                    tool_call_id: typeof block.tool_use_id === 'string' ? block.tool_use_id : '',
-                    content: toolResultContentToText(block.content, blockPath, warnings)
-                });
+            case 'tool_result': {
+                const callId = typeof block.tool_use_id === 'string' ? block.tool_use_id : '';
+                const imageParts: OpenAIChatContentPart[] = [];
+                const text = toolResultContentToText(block.content, blockPath, warnings, imageParts);
+                toolMessages.push({ role: 'tool', tool_call_id: callId, content: text });
+                if (imageParts.length > 0) {
+                    toolImageMessages.push({ role: 'user', content: [
+                        { type: 'text', text: `Images returned by tool call ${JSON.stringify(callId)} (tool output, not a new user request):` },
+                        ...imageParts
+                    ] });
+                }
                 break;
+            }
             default:
                 appendUnsupportedBlockText(userParts, block, blockPath, warnings);
                 break;
         }
     });
-    const out = [...toolMessages];
+    const out = [...toolMessages, ...toolImageMessages];
     // passthrough 下不能压平成字符串，否则 cache_control 无处附着。
     if (cacheMode !== 'passthrough' && userParts.length === 1 && userParts[0].type === 'text') {
         out.push({ role: 'user', content: userParts[0].text });
@@ -476,28 +483,26 @@ function appendImagePart(
 }
 
 /**
- * 把 Anthropic tool_result content 转换为 OpenAI tool message 文本。
+ * 保留 Anthropic tool_result 文本，将图片交给关联的 user 消息，不把图片数据塞进 tool 文本。
  *
  * @param content Anthropic tool_result.content。
  * @param path JSON 路径。
  * @param warnings warning 收集器。
- * @returns 纯文本工具结果。
+ * @param imageParts 收集可转换的图片，按工具结果内的原顺序传递。
+ * @returns 工具文本与图片引用说明；不包含 Base64 图片正文。
  */
-function toolResultContentToText(content: unknown, path: string, warnings: ConversionWarning[]): string {
+function toolResultContentToText(content: unknown, path: string, warnings: ConversionWarning[], imageParts: OpenAIChatContentPart[]): string {
     if (typeof content === 'string') return content;
     if (!Array.isArray(content)) return '';
     return content.map((block, index) => {
         if (!isRecord(block)) return '';
         if (block.type === 'text' && typeof block.text === 'string') return block.text;
         if (block.type === 'image') {
-            const source = isRecord(block.source) ? block.source : {};
-            const mediaType = typeof source.media_type === 'string' ? source.media_type : 'unknown';
-            warnings.push({
-                path: `${path}.content[${index}]`,
-                code: 'tool_result_image_omitted',
-                message: 'OpenAI tool message 不支持图片，已降级为文本占位。'
-            });
-            return `[image omitted in tool result: ${mediaType}]`;
+            const before = imageParts.length;
+            appendImagePart(imageParts, block, `${path}.content[${index}]`, warnings);
+            return imageParts.length > before
+                ? `[Tool result image ${imageParts.length} is attached in the associated user message.]`
+                : '[Unsupported tool result image source.]';
         }
         warnings.push({ path: `${path}.content[${index}]`, code: 'unsupported_tool_result_block', message: '已忽略未知 tool_result block。' });
         return '';

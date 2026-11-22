@@ -30,6 +30,7 @@ import { injectLlsTaskRequestBody, type LlsTaskRequestInjectionDeps } from './ta
 import type { TokenBudgetService } from './tokenBudget/service';
 import { bindClientAbortToUpstream } from './upstreamAbort';
 import { UPSTREAM_FIRST_BYTE_TIMEOUT_MS, UPSTREAM_STREAM_IDLE_TIMEOUT_MS } from './upstreamTimeouts';
+import { relayDiagnosticSecrets, safeRelayDiagnostic } from './failureDiagnostics';
 import { getRequestUsageReporter, type UsageSink } from './usageReporter';
 
 /** Anthropic 协议默认转发路径；provider.baseUrl 已自行决定是否包含 /v1。 */
@@ -305,12 +306,15 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
      */
     public async handle(ctx: UpstreamRequestContext): Promise<void> {
         const { req, res, provider, modelId, rawBody, parsedBody } = ctx;
+        getRequestUsageReporter(ctx, this.usageSink); // Capture requested model and redaction values before validation.
         const startedAt = Date.now();
         let upstreamUrl: URL;
         try {
             upstreamUrl = buildUpstreamUrl(provider.baseUrl);
         } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
+            ctx.outcome?.fail('upstream_connect', 'invalid_upstream_url');
+            getRequestUsageReporter(ctx, this.usageSink).end('error');
             this.writeErrorJson(res, 502, 'bad_gateway', `上游 baseUrl 不合法：${message}`);
             await this.safeRecord({
                 providerId: provider.id,
@@ -371,9 +375,7 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
         headers['content-length'] = String(bodyBuffer.byteLength);
 
         Logger.info(
-            `Anthropic 透传：${upstreamUrl.toString()} model=${modelId} headers=${JSON.stringify(
-                redactHeaders(headers)
-            )}`
+            `Anthropic 透传：${safeRelayDiagnostic(upstreamUrl.toString(), relayDiagnosticSecrets(ctx))} model=${modelId} requestId=${ctx.usageContext?.requestId || 'unavailable'} headers=${safeRelayDiagnostic(JSON.stringify(redactHeaders(headers)), relayDiagnosticSecrets(ctx), 2000)}`
         );
 
         const transport = upstreamUrl.protocol === 'http:' ? http : https;
@@ -413,7 +415,7 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
                 if (gotHeaders) return;
                 const seconds = Math.round(UPSTREAM_FIRST_BYTE_TIMEOUT_MS / 1000);
                 errorMessage = `上游首字节超时（${seconds}s）`;
-                Logger.error(`Anthropic 透传上游首字节 ${seconds}s 超时，主动断开：${upstreamUrl.toString()}`);
+                Logger.error(`Anthropic 透传上游首字节 ${seconds}s 超时，主动断开：${safeRelayDiagnostic(upstreamUrl.toString(), relayDiagnosticSecrets(ctx))}`);
                 ctx.outcome?.fail('upstream_first_byte', 'first_byte_timeout');
                 ctx.onUpstreamTimeout?.('first_byte');
                 try {
@@ -437,7 +439,7 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
                     upstreamRes.setTimeout(UPSTREAM_STREAM_IDLE_TIMEOUT_MS, () => {
                         const seconds = Math.round(UPSTREAM_STREAM_IDLE_TIMEOUT_MS / 1000);
                         errorMessage = `上游流式响应空闲超时（${seconds}s）`;
-                        Logger.error(`Anthropic 透传上游流式响应空闲 ${seconds}s 超时，主动断开：${upstreamUrl.toString()}`);
+                        Logger.error(`Anthropic 透传上游流式响应空闲 ${seconds}s 超时，主动断开：${safeRelayDiagnostic(upstreamUrl.toString(), relayDiagnosticSecrets(ctx))}`);
                         ctx.outcome?.fail('upstream_stream', 'stream_idle_timeout');
             ctx.onUpstreamTimeout?.('stream_idle');
                         try {
@@ -489,9 +491,9 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
                     }
                 });
                 upstreamRes.on('error', (err) => {
-                    ctx.outcome?.fail('upstream_stream', (err as NodeJS.ErrnoException).code);
+                    ctx.outcome?.fail('upstream_stream', (err as NodeJS.ErrnoException).code, false, err.message);
                     errorMessage = err.message;
-                    Logger.error(`上游响应流错误：${err.message}`);
+                    Logger.error(`上游响应流错误：${safeRelayDiagnostic(err.message, relayDiagnosticSecrets(ctx))}`);
                     if (!res.writableEnded) {
                         res.end();
                     }
@@ -542,9 +544,9 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
 
             upstreamReq.on('error', (err) => {
                 if (settled) return;
-                ctx.outcome?.fail('upstream_connect', (err as NodeJS.ErrnoException).code);
+                ctx.outcome?.fail('upstream_connect', (err as NodeJS.ErrnoException).code, false, err.message);
                 errorMessage = err.message;
-                Logger.error(`上游请求错误：${err.message}`);
+                Logger.error(`上游请求错误：${safeRelayDiagnostic(err.message, relayDiagnosticSecrets(ctx))}`);
                 this.writeErrorJson(res, 502, 'bad_gateway', `上游请求失败：${err.message}`);
                 usageReporter.end('error');
                 finish();

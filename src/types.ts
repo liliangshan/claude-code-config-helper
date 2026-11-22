@@ -224,6 +224,7 @@ export type WebviewMessage =
     | { type: 'reloadWindow' }
     | { type: 'openEditorSession' }
     | { type: 'openEditorHistory' }
+    | { type: 'openRemoteWorkspace' }
     | { type: 'setupAction'; action: 'open' | 'download' | 'update' | 'verify' | 'rollback' }
     | { type: 'selectChatCliPath' }
     | { type: 'renameClaudeSettings' }

@@ -11,7 +11,7 @@ export const COMPACTION_FAILED_CODE = 'dedicated_compaction_failed';
 /** Error text is bounded and sanitized; optional outcome also stops extension recovery for preflight failures. */
 export function writeCompactionFailure(res: http.ServerResponse, reason: string, outcome?: RequestOutcomeReporter): void {
     outcome?.disableRetry();
-    outcome?.fail('upstream_inline_error', COMPACTION_FAILED_CODE);
+    outcome?.fail('upstream_inline_error', COMPACTION_FAILED_CODE, false, reason);
     if (res.destroyed || res.writableEnded) return;
     if (res.headersSent) { res.end(); return; }
     for (const header of res.getHeaderNames()) res.removeHeader(header);

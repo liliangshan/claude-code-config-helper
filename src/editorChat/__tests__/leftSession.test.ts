@@ -61,6 +61,7 @@ test('left conversation survives hidden UI and reload restoration without creati
         restored = new LeftChatSession(context, manager, async () => {});
         const selection = restored.saved()!; assert.equal(selection.id, id);
         await restored.openFirst();
+        await (restored as any).runtime.start();
         assert.equal((restored as any).runtime.data.cliSessionId, sessionId);
         assert.equal((restored as any).runtime.data.messages.filter((message: any) => message.role === 'user').length, 1);
         const update = await restored.prepareCliUpdate(); assert.deepEqual(update.errors, []);
@@ -84,6 +85,7 @@ test('direct left entry selects the first history and never skips an occupied or
     const entries = [{ id: 'second', occupied: false, conversation: { createdAt: 20 } },
         { id: 'first', occupied: false, conversation: { createdAt: 10 } }] as import('../store').EditorHistoryEntry[];
     t.mock.method(EditorConversationStore, 'list', async () => entries);
+    t.mock.method(EditorConversationStore, 'exists', async (_cwd: string, id: string) => entries.some(entry => entry.id === id));
     const opened: Array<string | undefined> = [];
     const left = new LeftChatSession(context, manager, async () => {});
     const owner = { close: async () => {} };
@@ -105,4 +107,30 @@ test('direct left entry selects the first history and never skips an occupied or
         entries.splice(0, entries.length, { id: 'broken', occupied: false, error: 'Invalid metadata' });
         await assert.rejects(left.openFirst(), /history was preserved/);
     } finally { await left.shutdown(); await fs.rm(cwd, { recursive: true, force: true }); }
+});
+
+/** Remote tabs target their authorized directory and never recreate the active owner. */
+test('remote parallel tab creates once, restores saved selection and reuses active work', async t => {
+    const cwd = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'left-remote-tab-')));
+    stub.workspaceFolderFsPath = cwd;
+    const values = new Map<string, unknown>();
+    const context = { workspaceState: { get: (key: string) => values.get(key), update: async (key: string,value: unknown) => { values.set(key,value); } } } as any;
+    const left = new LeftChatSession(context, {} as any, async()=>{});
+    let entries: import('../store').EditorHistoryEntry[] = [];
+    const opened: Array<string|undefined> = [];
+    let reused = 0;
+    t.mock.method(EditorConversationStore,'list',async()=>entries);
+    t.mock.method(left as any,'activate',async(root:string,id?:string)=>{
+        assert.equal(root,cwd); opened.push(id);
+        (left as any).runtime = {data:{cwd,conversationId:id || 'created-once'},ready:async()=>{reused++;},close:async()=>{}};
+    });
+    try {
+        await Promise.all([left.openRemoteDirectory(cwd),left.openRemoteDirectory(cwd)]);
+        assert.deepEqual(opened,[undefined]); assert.equal(reused,1);
+        entries = [{id:'saved-parallel',conversation:{createdAt:1},occupied:false}] as any;
+        values.set('claudeRouter.leftConversation.v1',{cwd,id:'saved-parallel'});
+        (left as any).runtime = undefined;
+        await left.openRemoteDirectory(cwd);
+        assert.equal(opened[1],'saved-parallel');
+    } finally { await left.shutdown(); await fs.rm(cwd,{recursive:true,force:true}); }
 });

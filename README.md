@@ -6,9 +6,9 @@ Step away from your desk without losing your place in Claude Code. Open the same
 
 ### See it in 7 seconds
 
-<video controls muted playsinline preload="none" aria-label="7-second remote workspace preview" src="https://zhinengdev.oss-ap-northeast-1.aliyuncs.com/seedance-cgt-20261123044335-00bsz.mp4"></video>
+https://github.com/user-attachments/assets/a15dd59b-eb30-4030-9bfd-c122e9216b1f
 
-[Open the 7-second preview](https://zhinengdev.oss-ap-northeast-1.aliyuncs.com/seedance-cgt-20261123044335-00bsz.mp4) · [Click to watch the full 30-second split-screen demo](https://www.zhineng.dev/en/demo.html)
+[Watch the full 30-second split-screen demo](https://www.zhineng.dev/en/demo.html)
 
 [Install from the VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=liliangshan.claude-code-config-helper) · [Remote setup guide](https://www.zhineng.dev/en/remote.html#tutorial)
 

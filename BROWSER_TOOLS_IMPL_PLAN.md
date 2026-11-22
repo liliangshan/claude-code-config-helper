@@ -160,7 +160,15 @@ Claude CLI ──tools/call(browser_*)──► browserMcpServer.ts（子进程�
 8. 删除本文与 NOTES 里标注为「一次性探测」的内容（或归档），更新 `BROWSER_TOOLS_DESIGN.md` 的「集成方式」一节为「LM tool」结论。
 9. 版本号 +patch，更新 CHANGELOG/README，打包。
 
-## 8. 风险与回退
+## 8. 移除扩展重复确认（2026-11-14，按用户要求）
+
+- 用户要求去掉“我们自己的确认”，范围仅为扩展内置 `llsccaiBrowser` 的六个浏览器工具。主区、左区及独立编辑区收到这些工具的CLI权限请求时，直接按原输入写回允许，不再显示扩展的“允许本次执行／Allow once”弹窗。
+- 只匹配完整MCP服务器前缀及现有工具清单，不放行未知 `browser_*`、其他MCP服务器、Bash／文件工具或AskUserQuestion。提问弹窗及其他工具原权限策略不变。
+- 不修改 `chat.tools.global.autoApprove`、CLI权限模式或VS Code配置；VS Code内置浏览器工具原生确认、工作区信任与私有Relay能力校验仍保留，不伪造批准或绕过其拒绝结果。
+- 验证主区和独立会话在非bypass模式下六项工具均无扩展弹窗，原始输入不改写，未知／同名外部工具仍需确认，AskUserQuestion仍等待回答。仅编译验证，不自动安装或重载用户窗口。
+- 已实现并编译：VS Code诊断0错误／0警告，浏览器与独立会话47项针对性测试通过；全量回归降低并发至4后940项通过、22项跳过、0失败。首次默认高并发全量运行有2项压缩100ms超时场景失败（HTTP503状态缺失、HTTP429请求计数为0）；该文件单跑39项通过，未修改压缩逻辑或权限配置。未安装扩展、未调用真实浏览器操作验证或自动开启全局放行。
+
+## 9. 风险与回退
 
 - **风险**：未来 VS Code 改 LM 工具名/入参（snake_case → 其它），或对第三方扩展收紧 `invokeTool` 内置工具的权限。
   - 缓解：工具名集中在 `LM_BROWSER_TOOLS` 常量；`invokeTool` 失败统一回 isError 文本，不崩溃。

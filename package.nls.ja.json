@@ -1,3 +1,4 @@
 {
-    "command.help.open.title": "ヘルプを開く"
+    "command.help.open.title": "ヘルプを開く",
+    "command.remoteWorkspace.open.title": "リモートワークスペース"
 }

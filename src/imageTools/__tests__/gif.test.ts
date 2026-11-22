@@ -101,8 +101,8 @@ test('GIF client supports signatures and sends normalized fields without changin
         await generateImages(snapshot, { prompt: 'edit', size: '512x512', operation: 'edit', image: 'data:image/gif;base64,' + gif.toString('base64'), output_format: 'gif', frame_count: 64, frame_duration_ms: 20 }, new AbortController().signal);
         assert.equal(requests[1].frame_count, 64); assert.equal(requests[1].frame_duration_ms, 20);
         assert.equal(requests[1].images.length, 1); assert.equal(requests[1].n, 1); assert.equal('image' in requests[1], false);
-        await generateImages(snapshot, { prompt: 'static', size: '513x513', operation: 'generate' }, new AbortController().signal);
-        assert.deepEqual(requests[2], { model: 'gif-model', prompt: 'static', size: '513x513', output_format: 'png' });
+        await generateImages(snapshot, { prompt: 'static', size: '513x513', operation: 'generate', frame_count: 9, frame_duration_ms: 200 }, new AbortController().signal);
+        assert.deepEqual(requests[2], { model: 'gif-model', prompt: 'static', size: '513x513' });
         await assert.rejects(generateImages({ ...snapshot, config: { ...snapshot.config, supportsGif: false } }, { prompt: 'no', size: '512x512', operation: 'generate', output_format: 'gif' }, new AbortController().signal), /IMAGE_GIF_UNSUPPORTED/);
         assert.equal(requests.length, 3);
         assert.deepEqual(await loadGeneratedImage({ url: base + '/result.gif' }, 1024, new AbortController().signal), gif);
@@ -127,7 +127,10 @@ test('GIF task admission, output persistence, completion and image opening retai
     t.mock.method(host as any, 'autoOpenImages', (root: string, task: any) => { const result = autoOpen(root, task); opening.push(result); return result; });
     const server = http.createServer(async (req, res) => {
         let body = ''; for await (const chunk of req) body += chunk;
-        requests.push(JSON.parse(body)); res.end(JSON.stringify({ data: [{ b64_json: gif.toString('base64') }] }));
+        const request = JSON.parse(body);
+        requests.push(request);
+        const output = request.output_format === 'gif' ? gif : Buffer.from('89504e470d0a1a0a', 'hex');
+        res.end(JSON.stringify({ data: [{ b64_json: output.toString('base64') }] }));
     });
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
     const base = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`;
@@ -157,5 +160,16 @@ test('GIF task admission, output persistence, completion and image opening retai
         assert.ok(opened.includes(file)); assert.equal(requests.length, 1);
         const info = await host.execute(scope, 'openapi_image_generation_info', {}, randomUUID(), () => true);
         assert.equal(JSON.parse(String(info.content[0].text)).supportsGif, true);
+
+        const staticArgs = { prompt: 'static fixture', size: '513x513', frame_count: 9, frame_duration_ms: 200 };
+        const staticResult = await host.execute(scope, 'openapi_generate_image', staticArgs, randomUUID(), () => true);
+        assert.equal(staticResult.isError, undefined, JSON.stringify(staticResult));
+        await (await (host as any).queue(cwd)).idle(); await Promise.all(opening);
+        const staticTask = await store.get(scope.id, JSON.parse(String(staticResult.content[0].text)).taskId);
+        assert.equal(staticTask.status, 'succeeded'); assert.equal(staticTask.output_format, undefined);
+        assert.equal(staticTask.images[0].mimeType, 'image/png');
+        assert.equal(staticTask.frame_count, undefined); assert.equal(staticTask.frame_duration_ms, undefined);
+        assert.equal(requests.length, 2, 'The default-format task sends exactly one upstream request');
+        assert.deepEqual(requests[1], { model: 'gif-model', prompt: 'static fixture', size: '513x513' });
     } finally { await host.close(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await fs.rm(root, { recursive: true, force: true }); }
 });

@@ -30,8 +30,10 @@ export interface ImageGenerationPublicState {
 }
 /** Task ownership originates in the host, never in model arguments. */
 export interface ImageScope { cwd: string; id: string; title: string }
-/** Published file metadata contains no source URL or inline bytes. */
-export interface ImageFile { id: string; relativePath: string; mimeType: string; bytes: number }
+/** Saved generated-output metadata; dataUrl is transient and never written into task checkpoints. */
+export interface ImageFile { id: string; relativePath: string; mimeType: string; bytes: number; url?: string; dataUrl?: string; inlineUnavailable?: string }
+/** Safe operation evidence uses fixed explanations, never raw exception messages or filesystem paths. */
+export interface ImageErrorDetail { stage: string; reason: string; message: string; errno?: string; operation?: string }
 /** Redacted upstream response prefix, capped at 500 Unicode characters; never a complete response archive. */
 export interface ImageResponsePreview { status: number; body: string; truncated: boolean }
 /** Selectable output formats; JPG maps to the upstream Images API's jpeg spelling. */
@@ -45,7 +47,7 @@ export interface ImageTask extends ImageAnimationOptions {
     version: 1; taskId: string; scopeId: string; operation: 'generate' | 'edit'; prompt: string;
     model: string; configRevision: number; size: string;
     status: 'queued' | 'running' | 'succeeded' | 'partially_failed' | 'failed' | 'interrupted';
-    createdAt: number; startedAt?: number; finishedAt?: number; images: ImageFile[]; error?: string; responsePreview?: ImageResponsePreview;
+    createdAt: number; startedAt?: number; finishedAt?: number; images: ImageFile[]; error?: string; errorDetail?: ImageErrorDetail; responsePreview?: ImageResponsePreview;
 }
 /** Host-prepared transient submission; image contains complete Base64 Data URLs, never model-supplied inline data. */
 export interface ImageSubmission extends ImageAnimationOptions { prompt: string; size: string; operation: 'generate' | 'edit'; image?: string | string[] }
@@ -58,7 +60,7 @@ export type ImageWebviewRequest =
 /** Host-to-view messages never include credential references, headers, or source images. */
 export type ImageWebviewMessage =
     | { type: 'imageGeneration/state'; state: ImageGenerationPublicState; requestId?: string }
-    | { type: 'imageGeneration/saveResult'; requestId: string; ok: boolean; checked?: boolean; error?: string }
+    | { type: 'imageGeneration/saveResult'; requestId: string; ok: boolean; checked?: boolean; error?: string; errorDetail?: ImageErrorDetail }
     | { type: 'imageGeneration/taskUpdate'; scopeId: string; tasks: ImageTask[]; requestId?: string };
 /** Stable error code with an optional already-redacted, bounded upstream response excerpt. */
 export class ImageError extends Error {
@@ -67,11 +69,15 @@ export class ImageError extends Error {
      * @param code A stable public error code.
      * @param responsePreview Optional sanitized diagnostic created by the image response reader.
      */
-    public constructor(public readonly code: string, public readonly responsePreview?: ImageResponsePreview) { super(code); this.name = 'ImageError'; }
+    public constructor(public readonly code: string, public readonly responsePreview?: ImageResponsePreview, public readonly detail?: ImageErrorDetail) { super(code); this.name = 'ImageError'; }
 }
-/** Convert unexpected errors to a safe code rather than exposing URLs, keys or file contents. */
+/** Convert unexpected errors to safe, specific codes without exposing URLs, keys or file contents. */
 export function imageErrorCode(error: unknown): string {
-    return error instanceof ImageError ? error.code : 'IMAGE_STORAGE_FAILED';
+    if (error instanceof ImageError) return error.code;
+    const errno = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (typeof errno === 'string' && ['EACCES', 'EPERM', 'ENOENT', 'ENOSPC', 'EDQUOT', 'EROFS', 'EIO', 'EBUSY', 'EEXIST', 'ENOTDIR', 'EISDIR', 'EMFILE', 'ENFILE', 'ENAMETOOLONG'].includes(errno)) return 'IMAGE_STORAGE_' + errno;
+    if (error instanceof RangeError) return 'IMAGE_PROCESSING_LIMIT';
+    return error instanceof SyntaxError ? 'IMAGE_STORAGE_INVALID_JSON' : 'IMAGE_STORAGE_FAILED';
 }
 /** Fresh disabled defaults: PNG output, opt-in JPG/GIF/SVG, 100 tasks in flight and a 20-minute deadline. */
 export function defaultImageConfig(): ImageGenerationConfig {

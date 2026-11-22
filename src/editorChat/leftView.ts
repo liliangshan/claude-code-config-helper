@@ -20,9 +20,19 @@ export class LeftChatView {
     private generation = 0;
     private readonly subscriptions: vscode.Disposable[] = [];
 
-    /** Bind the left conversation and locale updates without exposing a history-list action in chat. */
+    /** Bind locale and editor-context updates only to this left presentation, never the right-chat singleton. */
     public constructor(private readonly context: vscode.ExtensionContext, private readonly manager: ConfigManager) {
         this.session = new LeftChatSession(context, manager, () => this.showConversation());
+        const refreshEditor = () => {
+            if (this.visible && this.mode === 'chat') void this.session.refreshEditorAttachment().catch(error => this.report(error));
+        };
+        for (const subscription of [
+            vscode.window.onDidChangeActiveTextEditor?.(refreshEditor),
+            vscode.window.onDidChangeTextEditorSelection?.(event => {
+                if (event.textEditor === vscode.window.activeTextEditor) refreshEditor();
+            }),
+            vscode.window.onDidChangeVisibleTextEditors?.(refreshEditor)
+        ]) if (subscription) this.subscriptions.push(subscription);
         this.subscriptions.push(this.session.onDidChange(() => { if (this.visible && this.mode === 'list') void this.refresh().catch(() => {}); }),
             manager.onDidChange(() => {
                 if (!this.visible) return;
@@ -124,7 +134,7 @@ export class LeftChatView {
         const nonce = randomUUID().replace(/-/g, '');
         let html = await fs.readFile(vscode.Uri.joinPath(root, 'index.html').fsPath, 'utf8');
         const replacements: Record<string, string> = { cspSource: view.webview.cspSource, nonce };
-        for (const [key, file] of Object.entries({ chatPolishStyleUri: 'chatPolish.css', thinkingScriptUri: 'thinking.js', imageStyleUri: 'imageGeneration.css', imageScriptUri: 'imageGeneration.js', styleUri: 'style.css', cacheSolutionScriptUri: 'cacheSolution.js', clipboardUri: 'clipboard.js', scriptUri: 'main.js' })) {
+        for (const [key, file] of Object.entries({ chatPolishStyleUri: 'chatPolish.css', thinkingScriptUri: 'thinking.js', remoteOfficeStyleUri: 'remoteOffice.css', remoteOfficeScriptUri: 'remoteOffice.js', imageStyleUri: 'imageGeneration.css', imageScriptUri: 'imageGeneration.js', styleUri: 'style.css', cacheSolutionScriptUri: 'cacheSolution.js', clipboardUri: 'clipboard.js', scriptUri: 'main.js' })) {
             replacements[key] = String(view.webview.asWebviewUri(vscode.Uri.joinPath(root, file)));
         }
         html = html.replace(/{{(\w+)}}/g, (match, key: string) => replacements[key] ?? match)

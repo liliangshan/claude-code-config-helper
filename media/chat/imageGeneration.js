@@ -23,15 +23,15 @@
     };
     keys.push('restartHint');
     Object.entries(rows).forEach(([language, values]) => { translations[language] = Object.fromEntries(keys.map((key, index) => [key, [...values, restartRows[language]][index]])); });
-    /** Output switches declare availability, not a forced GIF preference; captions cover all seven locales. */
+    /** Output switches limit explicit format choices; an omitted format uses the provider's default. */
     const formatRows = {
-        en: ['Output formats', 'PNG (default)', 'JPG', 'GIF animation', 'SVG vector', 'Enable only formats supported by your provider. PNG is the default. JPG, GIF and SVG are opt-in; at least one format must stay enabled. GIF is used only for an explicit animation request, never instead of a static image. SVG opens as source text.'],
-        'zh-cn': ['输出格式', 'PNG（默认）', 'JPG', 'GIF 动画', 'SVG 矢量图', '只开启服务商支持的格式，默认 PNG。JPG、GIF、SVG 可独立开关，至少保留一种。仅明确要求动画时使用 GIF，不能代替静态图；SVG 以源码文本打开。'],
-        'zh-tw': ['輸出格式', 'PNG（預設）', 'JPG', 'GIF 動畫', 'SVG 向量圖', '只開啟服務商支援的格式，預設 PNG。JPG、GIF、SVG 可獨立開關，至少保留一種。僅明確要求動畫時使用 GIF，不代替靜態圖；SVG 以原始碼文字開啟。'],
-        ja: ['出力形式', 'PNG（既定）', 'JPG', 'GIF アニメーション', 'SVG ベクター', '対応形式のみ有効にしてください。既定は PNG。JPG・GIF・SVG は個別に選択し、1つ以上を有効にします。GIF は明示的なアニメーション要求だけに使い、静止画の代用にしません。SVG はテキストで開きます。'],
-        ko: ['출력 형식', 'PNG (기본)', 'JPG', 'GIF 애니메이션', 'SVG 벡터', '제공자가 지원하는 형식만 켜세요. 기본은 PNG이며 JPG/GIF/SVG는 개별 선택합니다. 하나 이상 켜야 합니다. GIF는 명시적 애니메이션 요청에만 사용합니다. SVG는 소스 텍스트로 열립니다.'],
-        fr: ['Formats de sortie', 'PNG (par défaut)', 'JPG', 'Animation GIF', 'SVG vectoriel', 'Activez uniquement les formats compatibles. PNG par défaut ; JPG/GIF/SVG sont facultatifs. Gardez au moins un format. GIF uniquement pour une animation demandée, jamais à la place d’une image fixe. SVG s’ouvre en texte source.'],
-        de: ['Ausgabeformate', 'PNG (Standard)', 'JPG', 'GIF-Animation', 'SVG-Vektor', 'Nur unterstützte Formate aktivieren. PNG ist Standard; JPG/GIF/SVG sind einzeln wählbar. Mindestens eines muss aktiv bleiben. GIF nur bei ausdrücklichem Animationswunsch, nie als Ersatz für Standbilder. SVG wird als Quelltext geöffnet.']
+        en: ['Output formats', 'PNG', 'JPG', 'GIF animation', 'SVG vector', 'Enable at least one format supported by your provider. If no format is requested, the provider uses its own default. GIF is used only for an explicit animation request. SVG opens as source text.'],
+        'zh-cn': ['输出格式', 'PNG', 'JPG', 'GIF 动画', 'SVG 矢量图', '至少开启一种服务商支持的格式。未指定格式时使用服务商的默认格式。仅明确要求动画时使用 GIF；SVG 以源码文本打开。'],
+        'zh-tw': ['輸出格式', 'PNG', 'JPG', 'GIF 動畫', 'SVG 向量圖', '至少開啟一種服務商支援的格式。未指定格式時使用服務商的預設格式。僅明確要求動畫時使用 GIF；SVG 以原始碼文字開啟。'],
+        ja: ['出力形式', 'PNG', 'JPG', 'GIF アニメーション', 'SVG ベクター', 'プロバイダーが対応する形式を1つ以上有効にしてください。形式を指定しない場合は、プロバイダーの既定形式を使用します。GIF は明示的なアニメーション要求だけに使います。SVG はソーステキストで開きます。'],
+        ko: ['출력 형식', 'PNG', 'JPG', 'GIF 애니메이션', 'SVG 벡터', '제공자가 지원하는 형식을 하나 이상 켜세요. 형식을 지정하지 않으면 제공자의 기본 형식을 사용합니다. GIF는 애니메이션을 명시적으로 요청한 경우에만 사용합니다. SVG는 소스 텍스트로 열립니다.'],
+        fr: ['Formats de sortie', 'PNG', 'JPG', 'Animation GIF', 'SVG vectoriel', 'Activez au moins un format pris en charge. Si aucun format n’est demandé, le fournisseur utilise son format par défaut. Le GIF est réservé aux demandes explicites d’animation. Le SVG s’ouvre en texte source.'],
+        de: ['Ausgabeformate', 'PNG', 'JPG', 'GIF-Animation', 'SVG-Vektor', 'Mindestens ein vom Anbieter unterstütztes Format aktivieren. Ohne Formatangabe verwendet der Anbieter sein Standardformat. GIF wird nur bei ausdrücklichem Animationswunsch verwendet. SVG wird als Quelltext geöffnet.']
     };
     keys.push('formats', 'supportsPng', 'supportsJpg', 'supportsGif', 'supportsSvg', 'formatsHint');
     Object.entries(formatRows).forEach(([language, values]) => {
@@ -198,6 +198,7 @@
                 const heading = document.createElement('strong'); heading.textContent = t(task.status) + ' · ' + task.model + ' · ' + task.size;
                 const text = document.createElement('p'); text.textContent = task.prompt; card.append(heading, text);
                 if (task.error) { const error = document.createElement('p'); error.textContent = t('error') + ' · ' + task.error; card.append(error); }
+                if (task.errorDetail) { const detail = document.createElement('pre'); detail.className = 'image-picker__response'; detail.textContent = [task.errorDetail.stage, task.errorDetail.reason, task.errorDetail.operation, task.errorDetail.message].filter(Boolean).join(' · ').slice(0, 500); card.append(detail); }
                 if (task.responsePreview) {
                     const preview = document.createElement('pre'); preview.className = 'image-picker__response';
                     preview.textContent = 'HTTP ' + task.responsePreview.status + '\n' + Array.from(String(task.responsePreview.body || '')).slice(0, 500).join('') + (task.responsePreview.truncated ? '\n…' : '');
@@ -239,10 +240,10 @@
                     if (message.requestId === openingId) { fill(); openingId = ''; }
                     else if (dialog.open && draftRevision !== state.config.revision) feedback.textContent = t('conflict');
                 } else if (message.type === 'imageGeneration/saveResult') {
-                    if (message.requestId !== operationId) { if (!message.ok && dialog.open) feedback.textContent = t('error') + ' · ' + message.error; return; }
+                    if (message.requestId !== operationId) { if (!message.ok && dialog.open) feedback.textContent = t('error') + ' · ' + message.error + (message.errorDetail ? ' · ' + [message.errorDetail.stage, message.errorDetail.reason, message.errorDetail.message].filter(Boolean).join(' · ').slice(0, 500) : ''); return; }
                     save.disabled = false; check.disabled = false; operationId = '';
                     if (message.ok && !message.checked) dialog.close();
-                    else feedback.textContent = message.ok ? t('checked') : t(message.error === 'IMAGE_CONFIG_CONFLICT' ? 'conflict' : 'error') + ' · ' + message.error;
+                    else feedback.textContent = message.ok ? t('checked') : t(message.error === 'IMAGE_CONFIG_CONFLICT' ? 'conflict' : 'error') + ' · ' + message.error + (message.errorDetail ? ' · ' + [message.errorDetail.stage, message.errorDetail.reason, message.errorDetail.message].filter(Boolean).join(' · ').slice(0, 500) : '');
                 } else if (message.type === 'imageGeneration/taskUpdate') {
                     if (message.requestId === tasksId) { scopeId = message.scopeId; tasksId = ''; }
                     else if (!scopeId || message.scopeId !== scopeId) return;

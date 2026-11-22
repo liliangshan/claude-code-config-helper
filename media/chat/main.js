@@ -118,6 +118,20 @@
     Object.assign(chatTranslations.fr, { codePreviewLabel: 'Aperçu du code', codePreviewTitle: 'Ouvrir automatiquement les fichiers utilisés par Read/Edit. Désactivé par défaut, enregistré par espace de travail. Markdown et onglets du navigateur inchangés, sans redémarrage.' });
     Object.assign(chatTranslations.de, { codePreviewLabel: 'Codevorschau', codePreviewTitle: 'Dateien von Read/Edit automatisch öffnen. Standardmäßig aus, pro Arbeitsbereich gespeichert. Markdown und Browser-Tabs bleiben unverändert; kein Neustart nötig.' });
 
+    /** 两边聊天共享远程办公入口的七语言名称与无障碍提示。 */
+    const remoteOfficeTranslations = {
+        en: ['Remote office', 'View this directory’s remote binding status or sign in and bind'],
+        'zh-cn': ['远程办公', '查看当前目录的远程绑定状态，未绑定时登录并绑定'],
+        'zh-tw': ['遠端辦公', '檢視目前目錄的遠端綁定狀態，未綁定時登入並綁定'],
+        ja: ['リモートワーク', 'このディレクトリの登録状態を確認、未登録ならログインして登録'],
+        ko: ['원격 근무', '현재 디렉터리의 원격 연결 상태 확인 또는 로그인 후 연결'],
+        fr: ['Télétravail', 'Voir l’association distante de ce dossier ou se connecter pour l’associer'],
+        de: ['Remote-Arbeit', 'Remote-Bindung dieses Verzeichnisses prüfen oder anmelden und binden']
+    };
+    Object.entries(remoteOfficeTranslations).forEach(([language, labels]) => {
+        Object.assign(chatTranslations[language], { remoteOfficeLabel: labels[0], remoteOfficeTitle: labels[1] });
+    });
+
     /** 缓存低命中解决方案文案，动态弹窗打开时按当前语言读取。 */
     Object.assign(chatTranslations.en, { cacheSolutionLink: 'Solution', cacheSolutionTitle: 'Improve prompt cache hits', cacheSolutionSteps: 'Cache hit rate is below 80%. In the provider list, choose View Models, find “{model}”, select Edit, enable Explicit Prompt Cache, and save.', cacheSolutionSettings: 'Open extension settings', cacheSolutionSessionHint: 'The current session_id is used automatically as the cache key; no manual value is needed.', cacheSolutionCaveat: 'The first request warms the cache. A 30-minute expiry, prefix changes, or a short static prefix can still reduce hits; enabling it does not guarantee 80%.', cacheSolutionUnknownModel: 'the model used for this response', cacheSolutionClose: 'Got it' });
     Object.assign(chatTranslations['zh-cn'], { cacheSolutionLink: '解决方案', cacheSolutionTitle: '提高提示缓存命中率', cacheSolutionSteps: '缓存命中率低于 80%。请在提供商列表中点击“查看模型”，找到“{model}”，点击“编辑”，开启“显式缓存”并保存。', cacheSolutionSettings: '打开扩展设置', cacheSolutionSessionHint: '缓存键自动使用当前会话的 session_id，无需手填。', cacheSolutionCaveat: '首次请求需要预热；30 分钟过期、前缀变化或静态前缀较短仍可能低命中，开启后不保证达到 80%。', cacheSolutionUnknownModel: '本次响应使用的模型', cacheSolutionClose: '知道了' });
@@ -517,70 +531,19 @@
         contextWindowCompact: 'Konversation komprimieren'
     });
 
-    /** 补齐空会话「任务流工作模式」推荐卡片文案。 */
-    Object.assign(chatTranslations.en, {
-        taskflowGuideTitle: 'Recommended: Task flow mode',
-        taskflowGuideStep1: '1. Let the main model draft a plan/spec document first.',
-        taskflowGuideStep2: '2. Use the ＋ button in the file area above the input to add that document into context.',
-        taskflowGuideStep3: '3. Click the CC task flow button at the bottom of the input box.',
-        taskflowGuideStep4: '4. Then send.',
-        taskflowGuideDismiss: 'Dismiss',
-        taskflowGuideLink: 'View the full guide →'
-    });
-    Object.assign(chatTranslations['zh-cn'], {
-        taskflowGuideTitle: '推荐用法：任务流模式',
-        taskflowGuideStep1: '1. 先让主模型写好方案文档。',
-        taskflowGuideStep2: '2. 用输入框上方文件区的「＋」按钮把该文档加入上下文。',
-        taskflowGuideStep3: '3. 点击输入框底部的「CC任务流」。',
-        taskflowGuideStep4: '4. 然后发送。',
-        taskflowGuideDismiss: '关闭',
-        taskflowGuideLink: '查看完整使用介绍 →'
-    });
-    Object.assign(chatTranslations['zh-tw'], {
-        taskflowGuideTitle: '建議用法：任務流模式',
-        taskflowGuideStep1: '1. 先讓主模型寫好方案文件。',
-        taskflowGuideStep2: '2. 用輸入框上方文件區的「＋」按鈕把該文件加入上下文。',
-        taskflowGuideStep3: '3. 點擊輸入框底部的「CC任務流」。',
-        taskflowGuideStep4: '4. 然後傳送。',
-        taskflowGuideDismiss: '關閉',
-        taskflowGuideLink: '查看完整使用介紹 →'
-    });
-    Object.assign(chatTranslations.ko, {
-        taskflowGuideTitle: '추천 사용법: 태스크 플로우 모드',
-        taskflowGuideStep1: '1. 먼저 기본 모델이 계획/명세 문서를 작성하게 하세요.',
-        taskflowGuideStep2: '2. 입력 위 파일 영역의 ＋ 버튼으로 해당 문서를 컨텍스트에 추가하세요.',
-        taskflowGuideStep3: '3. 입력 상자 아래쪽의 CC 태스크 플로우 버튼을 클릭하세요.',
-        taskflowGuideStep4: '4. 그런 다음 전송하세요.',
-        taskflowGuideDismiss: '닫기',
-        taskflowGuideLink: '전체 가이드 보기 →'
-    });
-    Object.assign(chatTranslations.ja, {
-        taskflowGuideTitle: 'おすすめ: タスクフロー モード',
-        taskflowGuideStep1: '1. まずメインモデルに計画/仕様書を作成させます。',
-        taskflowGuideStep2: '2. 入力欄上のファイルエリアの＋ボタンでその文書をコンテキストに追加します。',
-        taskflowGuideStep3: '3. 入力欄下部の CC タスクフロー ボタンをクリックします。',
-        taskflowGuideStep4: '4. その後、送信します。',
-        taskflowGuideDismiss: '閉じる',
-        taskflowGuideLink: 'ガイド全体を見る →'
-    });
-    Object.assign(chatTranslations.fr, {
-        taskflowGuideTitle: 'Recommandé : mode flux de tâche',
-        taskflowGuideStep1: '1. Faites d’abord rédiger un document de plan/spécification par le modèle principal.',
-        taskflowGuideStep2: '2. Utilisez le bouton ＋ de la zone de fichiers au-dessus de la saisie pour ajouter ce document au contexte.',
-        taskflowGuideStep3: '3. Cliquez sur le bouton CC flux de tâche en bas de la zone de saisie.',
-        taskflowGuideStep4: '4. Puis envoyez.',
-        taskflowGuideDismiss: 'Fermer',
-        taskflowGuideLink: 'Voir le guide complet →'
-    });
-    Object.assign(chatTranslations.de, {
-        taskflowGuideTitle: 'Empfohlen: Task-Flow-Modus',
-        taskflowGuideStep1: '1. Lassen Sie das Hauptmodell zuerst ein Plan-/Spezifikationsdokument erstellen.',
-        taskflowGuideStep2: '2. Fügen Sie das Dokument über die ＋-Schaltfläche im Dateibereich über der Eingabe zum Kontext hinzu.',
-        taskflowGuideStep3: '3. Klicken Sie unten im Eingabefeld auf die CC-Task-Flow-Schaltfläche.',
-        taskflowGuideStep4: '4. Senden Sie dann.',
-        taskflowGuideDismiss: 'Schließen',
-        taskflowGuideLink: 'Vollständige Anleitung ansehen →'
-    });
+    /** 空会话远程办公卡片的标题、使用步骤和操作文案，覆盖七种界面语言。 */
+    const remoteOfficeGuideCopy = {
+        en: ['Remote Office is available', 'Click Remote Office below the message box, sign in, and link this folder.', 'View conversations, send tasks, and stop a running reply from the web, Android app, or WeChat mini program (mainland China route).', 'Tasks run on the linked computer. Keep VS Code open and online.', 'Dismiss', 'View the Remote Office guide →'],
+        'zh-cn': ['支持远程办公', '点击输入框下方的「远程办公」，登录并绑定当前目录。', '通过网页、安卓 APP 或微信小程序（中国大陆线路）查看对话、发送任务和停止生成。', '任务在绑定的电脑上运行，请保持 VS Code 在线。', '关闭', '查看远程办公使用介绍 →'],
+        'zh-tw': ['支援遠端辦公', '點擊輸入框下方的「遠端辦公」，登入並綁定目前的資料夾。', '透過網頁、Android APP 或微信小程式（中國大陸線路）查看對話、傳送任務和停止生成。', '任務在綁定的電腦上執行，請保持 VS Code 連線。', '關閉', '查看遠端辦公使用介紹 →'],
+        ko: ['원격 근무 지원', '입력란 아래의 원격 근무를 클릭하고 로그인한 후 현재 폴더를 연결하세요.', '웹, Android 앱 또는 WeChat 미니 프로그램(중국 본토 경로)에서 대화를 보고 작업을 보내거나 응답을 중지할 수 있습니다.', '작업은 연결된 컴퓨터에서 실행되므로 VS Code를 열어 두고 인터넷에 연결하세요.', '닫기', '원격 근무 사용 안내 보기 →'],
+        ja: ['リモートワークに対応', '入力欄の下にある「リモートワーク」をクリックし、ログインして現在のフォルダーを連携します。', 'Web、Android アプリ、または WeChat ミニプログラム（中国本土ルート）から会話の確認、タスクの送信、応答の停止ができます。', 'タスクは連携先の PC で実行されます。VS Code を起動し、オンラインにしておいてください。', '閉じる', 'リモートワークの使い方を見る →'],
+        fr: ['Le télétravail est disponible', 'Cliquez sur Télétravail sous la zone de saisie, connectez-vous et associez ce dossier.', 'Consultez vos conversations, envoyez des tâches et arrêtez une réponse depuis le Web, l’application Android ou le mini-programme WeChat (accès Chine continentale).', 'Les tâches s’exécutent sur l’ordinateur associé. Gardez VS Code ouvert et connecté.', 'Fermer', 'Voir le guide du télétravail →'],
+        de: ['Remote-Arbeit wird unterstützt', 'Klicken Sie unter dem Eingabefeld auf Remote-Arbeit, melden Sie sich an und verbinden Sie diesen Ordner.', 'Lesen Sie Chats, senden Sie Aufgaben und stoppen Sie Antworten im Web, in der Android-App oder im WeChat-Miniprogramm (Zugang für Festlandchina).', 'Aufgaben laufen auf dem verbundenen Computer. Lassen Sie VS Code geöffnet und online.', 'Schließen', 'Anleitung zur Remote-Arbeit ansehen →']
+    };
+    for (const [language, [title, step1, step2, step3, dismiss, link]] of Object.entries(remoteOfficeGuideCopy)) {
+        Object.assign(chatTranslations[language], { remoteOfficeGuideTitle: title, remoteOfficeGuideStep1: step1, remoteOfficeGuideStep2: step2, remoteOfficeGuideStep3: step3, remoteOfficeGuideDismiss: dismiss, remoteOfficeGuideLink: link });
+    }
     /** 请求统计文案覆盖全部现有界面语言。 */
     var usageTranslations = {
         en: ['Uncached input', 'Cache read', 'Cache write', 'Output', 'Cache hit', 'Request interrupted / usage may be incomplete'],
@@ -597,6 +560,7 @@
     });
     const vscode = acquireVsCodeApi();
     const imageGenerationUi = window.createImageGenerationUi?.(post);
+    const remoteOfficeUi = window.createRemoteOfficeUi?.(post, text => chatClipboard.write(text));
     const thinkingUi = window.createThinkingUi(DEFAULT_CHAT_LANGUAGE);
     let thinkingRenderMessageId = '';
     let thinkingConversationId = '';
@@ -711,6 +675,8 @@
     let activeResendEditor = null;
     let toastTimer = 0;
     let currentLanguage = DEFAULT_CHAT_LANGUAGE;
+    // The host supplies public guide URLs for its active route; no login state is stored in the page.
+    let remoteOfficeGuideLinks;
     let currentCliPath = '';
     let currentCliStatus = '';
     let currentCliDetail = '';
@@ -728,11 +694,13 @@
     /** 对聊天页静态 DOM 应用当前语言。 */
     function applyI18n() {
         imageGenerationUi?.language(currentLanguage);
+        remoteOfficeUi?.language(currentLanguage);
         document.documentElement.lang = currentLanguage;
         document.querySelectorAll('[data-i18n]').forEach(function (el) { el.textContent = t(el.dataset.i18n); });
         document.querySelectorAll('[data-i18n-title]').forEach(function (el) { el.setAttribute('title', t(el.dataset.i18nTitle)); });
         document.querySelectorAll('[data-i18n-placeholder]').forEach(function (el) { el.setAttribute('placeholder', t(el.dataset.i18nPlaceholder)); });
         document.querySelectorAll('[data-i18n-aria-label]').forEach(function (el) { el.setAttribute('aria-label', t(el.dataset.i18nAriaLabel)); });
+        updateRemoteOfficeGuideLink();
     }
 
     /** 更新当前聊天页语言，并按需重绘动态 DOM。 */
@@ -1115,7 +1083,7 @@
     }
 
     /**
-     * 确保蓝色输入框下方存在 CC 任务流快捷按钮（专家模型下拉已迁移到顶部模型条 + 弹窗）。
+     * 创建两边聊天共享的快捷操作栏，远程办公入口固定放在代码预览之后。
      *
      * 该区域通过运行时脚本动态注入，避免直接修改静态 index.html 结构。
      */
@@ -1191,6 +1159,14 @@
         codePreviewText.textContent = t('codePreviewLabel');
         codePreviewLabel.append(codePreviewInput, codePreviewText);
         shortcutBar.appendChild(codePreviewLabel);
+
+        const remoteOfficeButton = createComposerShortcutButton('remoteOfficeLabel', () => remoteOfficeUi?.open());
+        remoteOfficeButton.dataset.role = 'remote-office-open';
+        remoteOfficeButton.dataset.i18nTitle = 'remoteOfficeTitle';
+        remoteOfficeButton.dataset.i18nAriaLabel = 'remoteOfficeLabel';
+        remoteOfficeButton.title = t('remoteOfficeTitle');
+        remoteOfficeButton.setAttribute('aria-label', t('remoteOfficeLabel'));
+        shortcutBar.appendChild(remoteOfficeButton);
 
         composerBox.insertAdjacentElement('afterend', shortcutBar);
         renderBrowserAutoApproveHint();
@@ -2155,7 +2131,7 @@
     }
 
     /**
-     * 运行中禁用底部交互控件：模型选择、权限模式选择、专家模型选择、CC 任务流按钮。
+     * 运行中禁用会改变任务的控件；远程办公仅查看/明确管理绑定，保持可点击。
      *
      * 通过原生 `disabled` 属性禁止点击和聚焦，同时给容器加 `is-running-disabled`
      * 标记，便于 CSS 在需要时进一步降低视觉强度。
@@ -2166,7 +2142,7 @@
         const selectors = [
             '[data-role="model-select"]',
             '[data-role="permission-mode-select"]',
-            '[data-role="composer-shortcut-bar"] .composer-shortcut-button'
+            '[data-role="composer-shortcut-bar"] .composer-shortcut-button:not([data-role="remote-office-open"])'
         ];
         for (const sel of selectors) {
             const nodes = document.querySelectorAll(sel);
@@ -2484,84 +2460,89 @@
         await uploadBlobFiles(imageFiles, 'paste');
     }
 
-    /** 任务流使用介绍文档地址（GitHub main 分支）。 */
-    const TASKFLOW_GUIDE_URL = 'https://github.com/liliangshan/claude-code-config-helper/blob/main/docs/taskflow-usage-guide.md';
+    /** 线路或语言变化时更新现有卡片链接，不重绘聊天；未收到宿主链接时不展示入口。 */
+    function updateRemoteOfficeGuideLink(link = messagesEl?.querySelector('[data-role="remote-office-guide-link"]')) {
+        if (!link) return;
+        const url = remoteOfficeGuideLinks?.[currentLanguage];
+        link.hidden = typeof url !== 'string' || !/^https:\/\/(?:work\.hlwidc\.com|www\.zhineng\.dev)\/(?:en|zh-cn|zh-tw|ja|ko|fr|de)\/remote\.html$/.test(url);
+        if (!link.hidden) {
+            link.href = url;
+            link.title = url;
+        } else {
+            link.removeAttribute('href');
+            link.removeAttribute('title');
+        }
+    }
 
     /**
-     * 构造「任务流工作模式」推荐卡片（仅在空会话时展示）。
-     *
-     * 四步引导用户按推荐流程使用任务流：先让主模型写方案文档 → 用文件区「＋」
-     * 把文档加入上下文 → 点输入框底部「CC任务流」→ 发送。所有文案通过 data-i18n
-     * 绑定，切换语言时由 applyI18n() 自动刷新，无需重建节点。
-     *
-     * @returns {HTMLElement} 推荐卡片根节点。
+     * 构造空会话的远程办公卡片。文案随 Webview 语言更新，教程在浏览器中打开。
+     * @returns {HTMLElement} 远程办公卡片根节点。
      */
-    function buildTaskFlowGuideCard() {
+    function buildRemoteOfficeGuideCard() {
         const card = document.createElement('div');
-        card.className = 'taskflowGuide_07S1Yg';
-        card.dataset.role = 'taskflow-guide';
+        card.className = 'remoteOfficeGuide_07S1Yg';
+        card.dataset.role = 'remote-office-guide';
 
         const head = document.createElement('div');
-        head.className = 'taskflowGuideHead_07S1Yg';
+        head.className = 'remoteOfficeGuideHead_07S1Yg';
 
         const badge = document.createElement('span');
-        badge.className = 'taskflowGuideBadge_07S1Yg';
-        badge.textContent = '⚡';
+        badge.className = 'remoteOfficeGuideBadge_07S1Yg';
+        badge.textContent = '🌐';
+        badge.setAttribute('aria-hidden', 'true');
         head.appendChild(badge);
 
         const title = document.createElement('div');
-        title.className = 'taskflowGuideTitle_07S1Yg';
-        title.textContent = t('taskflowGuideTitle');
-        title.setAttribute('data-i18n', 'taskflowGuideTitle');
+        title.className = 'remoteOfficeGuideTitle_07S1Yg';
+        title.textContent = t('remoteOfficeGuideTitle');
+        title.dataset.i18n = 'remoteOfficeGuideTitle';
         head.appendChild(title);
         card.appendChild(head);
 
-        const steps = document.createElement('ol');
-        steps.className = 'taskflowGuideSteps_07S1Yg';
-        for (let i = 1; i <= 4; i += 1) {
+        const steps = document.createElement('ul');
+        steps.className = 'remoteOfficeGuideSteps_07S1Yg';
+        for (let i = 1; i <= 3; i += 1) {
             const li = document.createElement('li');
-            li.className = 'taskflowGuideStep_07S1Yg';
-            li.textContent = t('taskflowGuideStep' + i);
-            li.setAttribute('data-i18n', 'taskflowGuideStep' + i);
+            li.className = 'remoteOfficeGuideStep_07S1Yg';
+            li.dataset.i18n = 'remoteOfficeGuideStep' + i;
+            li.textContent = t(li.dataset.i18n);
             steps.appendChild(li);
         }
         card.appendChild(steps);
 
         const link = document.createElement('a');
-        link.className = 'taskflowGuideLink_07S1Yg';
-        link.href = TASKFLOW_GUIDE_URL;
+        link.className = 'remoteOfficeGuideLink_07S1Yg';
+        link.dataset.role = 'remote-office-guide-link';
         link.target = '_blank';
         link.rel = 'noopener noreferrer';
-        link.textContent = t('taskflowGuideLink');
-        link.setAttribute('data-i18n', 'taskflowGuideLink');
-        link.title = TASKFLOW_GUIDE_URL;
+        link.textContent = t('remoteOfficeGuideLink');
+        link.dataset.i18n = 'remoteOfficeGuideLink';
+        updateRemoteOfficeGuideLink(link);
         card.appendChild(link);
 
         const dismiss = document.createElement('button');
         dismiss.type = 'button';
-        dismiss.className = 'taskflowGuideDismiss_07S1Yg';
+        dismiss.className = 'remoteOfficeGuideDismiss_07S1Yg';
         dismiss.textContent = '×';
-        dismiss.setAttribute('data-i18n-title', 'taskflowGuideDismiss');
-        dismiss.title = t('taskflowGuideDismiss');
+        dismiss.dataset.i18nTitle = 'remoteOfficeGuideDismiss';
+        dismiss.dataset.i18nAriaLabel = 'remoteOfficeGuideDismiss';
+        dismiss.title = t('remoteOfficeGuideDismiss');
+        dismiss.setAttribute('aria-label', dismiss.title);
         dismiss.addEventListener('click', () => {
-            // 记录到 webview 状态，本次会话内不再展示（不写磁盘，重载后恢复）。
-            try { vscode.setState(Object.assign({}, vscode.getState() || {}, { taskflowGuideDismissed: true })); } catch (_) { /* ignore */ }
+            // 使用独立状态键，曾关闭任务流卡片的用户仍能看到新的远程办公入口。
+            try { vscode.setState(Object.assign({}, vscode.getState() || {}, { remoteOfficeGuideDismissed: true })); } catch (_) { /* ignore */ }
             card.remove();
         });
         card.appendChild(dismiss);
         return card;
     }
 
-    /**
-     * 清空消息列表并显示空状态提示（参考项目风格）。
-     *
-     * 空会话时附带「任务流工作模式」推荐卡片，用户手动关闭后本次会话不再展示。
-     */
+    /** 清空消息列表并显示空状态；仅在当前 Webview 未关闭远程办公卡片时附上该卡片。 */
     function renderEmptyState() {
         if (!messagesEl) return;
         messagesEl.innerHTML = '';
         let dismissed = false;
-        try { dismissed = !!(vscode.getState() && vscode.getState().taskflowGuideDismissed); } catch (_) { /* ignore */ }
+        try { dismissed = !!vscode.getState()?.remoteOfficeGuideDismissed; } catch (_) { /* ignore */ }
         const empty = document.createElement('div');
         empty.className = 'emptyState_07S1Yg';
         const content = document.createElement('div');
@@ -2572,7 +2553,7 @@
         text.setAttribute('data-i18n', 'emptyState');
         content.appendChild(text);
         if (!dismissed) {
-            content.appendChild(buildTaskFlowGuideCard());
+            content.appendChild(buildRemoteOfficeGuideCard());
         }
         empty.appendChild(content);
         messagesEl.appendChild(empty);
@@ -3509,6 +3490,14 @@
 
     /** 当前正在展示弹窗的 askUser/request；无弹窗时为 null。 */
     var activeAskUserRequest = null;
+    /** Cleanup callback for exactly the active question, including a remotely consumed request. */
+    var closeActiveAskUserRequest = null;
+
+    /** Remove one host-invalidated question without submitting it or disturbing another pending dialog. */
+    function closeAskUserRequest(requestId) {
+        askUserQueue = askUserQueue.filter(function (request) { return request.requestId !== requestId; });
+        if (activeAskUserRequest && activeAskUserRequest.requestId === requestId && closeActiveAskUserRequest) closeActiveAskUserRequest();
+    }
 
     /**
      * 接收宿主转发的 AskUserQuestion 授权提问，入队并按序弹窗。
@@ -3615,7 +3604,7 @@
         try {
             messages.forEach(function (message) { appendMessage(message); });
         } finally {
-            historyReplayMode = false;
+            finalizeHistoryReplayAskUser();
         }
         for (let index = 0; index < messages.length; index++) {
             var cached = messages[index];
@@ -3628,6 +3617,7 @@
         messagesEl.querySelectorAll('[data-segment-id]').forEach(function (node) {
             if (expandedTools.has(node.dataset.segmentId)) {
                 node.classList.remove('is-collapsed');
+                if (node.ensureToolBody) node.ensureToolBody();
                 var button = node.querySelector(':scope > .toolSummary_ZUQaOA');
                 if (button) button.setAttribute('aria-expanded', 'true');
             }
@@ -3645,12 +3635,10 @@
         // noop：弹窗改由 askUser/request 驱动，历史回放不再补弹。
     }
 
-    /**
-     * 历史回放结束钩子：复位回放标志。
-     * 授权通道模式下答案已写进 tool_result，不再补弹历史问询。
-     */
+    /** Finish a history batch with a single header reconciliation, never once per restored message. */
     function finalizeHistoryReplayAskUser() {
         historyReplayMode = false;
+        reconcileRequestUsageHeaders();
     }
 
     /**
@@ -3917,11 +3905,12 @@
 
         /**
          * 关闭并清理弹窗 DOM，并推进 FIFO 队列展示下一个提问。
-         * 仅在提交成功后调用——用户无法主动取消。
+         * 提交或宿主通知已回答/已失效时调用；关闭本身不会回传答案。
          */
         function closeModal() {
             if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
             document.removeEventListener('keydown', onKeydown);
+            closeActiveAskUserRequest = null;
             activeAskUserRequest = null;
             showNextAskUserRequest();
         }
@@ -3977,6 +3966,7 @@
             closeModal();
         });
 
+        closeActiveAskUserRequest = closeModal;
         updateSubmitState();
         document.addEventListener('keydown', onKeydown);
         document.body.appendChild(overlay);
@@ -3990,8 +3980,8 @@
      *
      * 渲染流程：
      * 1. 构造摘要行：图标 + 工具名 + 按工具名定制的摘要文本（如 Bash 显示命令、Read 显示路径）
-     * 2. 构造主体：调用对应工具的渲染器（renderBashTool / renderReadTool / renderEditTool / ...）
-     * 3. 若已有结果（resultText），追加 Output 区
+     * 2. 主体延迟到首次展开时才创建；已展开卡片的结果补丁继续原位展示。
+     * 3. Todo状态独立同步，不以展开为前提。
      *
      * @param {HTMLElement} container 消息内容容器。
      * @param {any} segment tool 片段。
@@ -4048,11 +4038,17 @@
 
         root.appendChild(summary);
 
-        // 主体：按工具名分派渲染器
+        // Build the body only on explicit expansion; collapsed history never parses Markdown/output.
         var body = document.createElement('div');
         body.className = 'toolBody_ZUQaOA';
-        renderToolBody(body, name, input, resultText, isError, tool, segment);
-        if (name === 'TodoWrite' && input && Array.isArray(input.todos)) {
+        var bodyRendered = false;
+        /** Render this exact call once, including when an expanded card is replaced by a result patch. */
+        root.ensureToolBody = function () {
+            if (bodyRendered) return;
+            bodyRendered = true;
+            renderToolBody(body, name, input, resultText, isError, tool, segment);
+        };
+        if (!historyReplayMode && name === 'TodoWrite' && input && Array.isArray(input.todos)) {
             updateClaudeTodoStatus(input.todos);
         }
         root.appendChild(body);
@@ -4060,6 +4056,7 @@
         // 点击摘要行切换展开/折叠
         summary.addEventListener('click', function () {
             var collapsed = root.classList.toggle('is-collapsed');
+            if (!collapsed) root.ensureToolBody();
             summary.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
         });
 
@@ -5217,7 +5214,7 @@
     }
 
     /**
-     * Render the shared chat layout and settle thinking only for the actual message/stream state.
+     * Render the shared layout; history batches defer scrolling and header reconciliation until completion.
      *
      * @param {any} message ChatMessage 对象。
      */
@@ -5276,7 +5273,7 @@
             messagesEl.appendChild(item);
             // 若当前发送动作正在等待 pending assistant 占位，则不要在 user 消息阶段
             // 抢先滚动；最终滚动交给 pending 动画渲染后的 assistant 分支处理。
-            if (!scrollAfterNextPendingAssistant) {
+            if (!historyReplayMode && !scrollAfterNextPendingAssistant) {
                 // user 消息是用户刚刚发出的：无论之前在哪儿，都强制滚到底让用户
                 // 立即看到自己刚发的内容（重发场景也走这条路径，因此不需要额外
                 // 依赖 forceScrollToBottomOnce flag）。
@@ -5299,9 +5296,10 @@
         renderPendingIndicator(content, message);
         item.appendChild(content);
         ensureAssistantMessageContainer(item);
-        var _wasAtBottomAsst = isScrolledNearBottom();
+        var _wasAtBottomAsst = historyReplayMode ? false : isScrolledNearBottom();
         messagesEl.appendChild(item);
         if (thinkingUi) thinkingUi.settle(content, !!message.pending && !historyReplayMode);
+        if (historyReplayMode) return;
         reconcileRequestUsageHeaders();
         if (message.role === 'assistant' && message.pending && scrollAfterNextPendingAssistant) {
             scrollAfterNextPendingAssistant = false;
@@ -5372,8 +5370,9 @@
      * @param {string} id 消息 ID。
      * @param {any[]} segments 需要追加的 ChatSegment 数组。
      * @param {boolean | undefined} pending 最新 pending 状态。
+     * @param {boolean | undefined} historyOnly Historical-page patches must not reset the actual running state.
      */
-    function patchMessage(id, segments, pending) {
+    function patchMessage(id, segments, pending, historyOnly) {
         if (!messagesEl) return;
         var item = messagesEl.querySelector('.message_07S1Yg[data-id="' + CSS.escape(id) + '"]');
         if (!(item instanceof HTMLElement)) {
@@ -5390,7 +5389,7 @@
         var wasAtBottom = isScrolledNearBottom();
         // 更新 pending 状态
         if (item.dataset.role === 'assistant') {
-            setChatPendingFromMessage(!!pending);
+            if (!historyOnly) setChatPendingFromMessage(!!pending);
             item.dataset.pending = pending ? 'true' : 'false';
         }
         // 获取内容容器（如果是用户消息，不更新）
@@ -5431,6 +5430,7 @@
                     if (newNode) {
                         if (wasToolExpanded && newNode instanceof HTMLElement && newNode.classList.contains('root_ZUQaOA')) {
                             newNode.classList.remove('is-collapsed');
+                            if (newNode.ensureToolBody) newNode.ensureToolBody();
                             var sumBtn = newNode.querySelector(':scope > .toolSummary_ZUQaOA');
                             if (sumBtn) sumBtn.setAttribute('aria-expanded', 'true');
                         }
@@ -5567,6 +5567,28 @@
         sendComposerText();
     }
 
+    /** Render bounded-history navigation for independent chats without changing execution or draft state. */
+    function updateEditorHistory(state) {
+        var bar = document.querySelector('[data-role="editor-history"]');
+        if (!bar && messagesEl) {
+            bar = document.createElement('nav');
+            bar.dataset.role = 'editor-history';
+            bar.className = 'editor-history-nav';
+            [['historyEarlier', 'editorHistory/older'], ['historyLatest', 'editorHistory/latest']].forEach(function (entry) {
+                var button = document.createElement('button');
+                button.type = 'button'; button.dataset.i18n = entry[0]; button.dataset.action = entry[1];
+                button.textContent = t(entry[0]);
+                button.addEventListener('click', function () { post({ type: entry[1] }); });
+                bar.appendChild(button);
+            });
+            messagesEl.parentNode.insertBefore(bar, messagesEl);
+        }
+        if (!bar) return;
+        bar.hidden = !state.older && !state.latest;
+        bar.querySelector('[data-action="editorHistory/older"]').disabled = !state.older;
+        bar.querySelector('[data-action="editorHistory/latest"]').disabled = !state.latest;
+    }
+
     /**
      * 处理扩展宿主发来的消息。
      *
@@ -5639,7 +5661,7 @@
         if (state && state.state === 'waiting_recovery') recoveryViewTimer = setInterval(renderRequestRecoveryStatus, 1000);
     }
 
-    /** Apply host state, replacing transcripts only for explicit history reloads and preserving ordinary init deduplication. */
+    /** Apply host state, including public route-specific guide links, without rebuilding the transcript on link updates. */
     function handleExtensionMessage(event) {
         let message = event.data;
         if (!message || typeof message !== 'object') return;
@@ -5648,6 +5670,12 @@
             message = message.message;
         }
         if (typeof message.type !== 'string') return;
+        if (message.type === 'remoteOffice/guideLinks') {
+            remoteOfficeGuideLinks = message.links;
+            updateRemoteOfficeGuideLink();
+            return;
+        }
+        if (message.type.startsWith('remoteOffice/')) { remoteOfficeUi?.receive(message); return; }
         imageGenerationUi?.receive(message);
         if (message.type.startsWith('imageGeneration/')) return;
         // 调试日志：在浏览器开发者工具中追踪每一条到达 Webview 的扩展消息。
@@ -5658,6 +5686,9 @@
             console.log('[chat] handleExtensionMessage', message.type, message);
         } catch (_logErr) { /* noop */ }
         switch (message.type) {
+            case 'editorHistory/state':
+                updateEditorHistory(message);
+                break;
             case 'editorSession/mode':
                 if (thinkingConversationId && thinkingConversationId !== message.conversationId) thinkingUi.reset();
                 thinkingConversationId = message.conversationId;
@@ -5684,26 +5715,28 @@
                 renderBrowserAutoApproveHint();
                 break;
             case 'session/init':
-                updateRequestRecoveryStatus(null);
-                setChatRunning(false);
-                currentCliPath = message.cliPath || '';
-                currentCliStatus = '';
-                currentCliDetail = '';
-                updateCliStatusText();
+                if (!message.historyOnly) {
+                    updateRequestRecoveryStatus(null);
+                    setChatRunning(false);
+                    currentCliPath = message.cliPath || '';
+                    currentCliStatus = '';
+                    currentCliDetail = '';
+                    updateCliStatusText();
+                }
                 var initMessages = message.messages || [];
                 var initSignature = buildSessionInitSignature(initMessages);
-                renderedMessagesCache = cloneMessagesForCache(initMessages);
                 if (!message.replace && initSignature === lastSessionInitSignature && messagesEl && messagesEl.querySelector('.message_07S1Yg')) {
                     // 重复 init 不清空、不重绘。其它伴随状态（model/options、权限、默认附件）
                     // 会由独立 postMessage 更新，这里只跳过消息列表重建，避免滚动闪跳。
                     break;
                 }
+                renderedMessagesCache = cloneMessagesForCache(initMessages);
                 lastSessionInitSignature = initSignature;
                 var incrementalStart = message.replace ? -1 : findIncrementalInitStart(initMessages);
                 if (incrementalStart >= 0) {
                     // DOM 已是 incoming 的前缀：只追加缺失的尾部消息，避免清空重绘
                     // 导致滚动条先跳顶再回底。
-                    syncClaudeTodoFromMessages(initMessages);
+                    if (!message.historyOnly) syncClaudeTodoFromMessages(initMessages);
                     historyReplayMode = true;
                     try {
                         for (var _incIdx = incrementalStart; _incIdx < initMessages.length; _incIdx++) {
@@ -5717,7 +5750,7 @@
                 }
                 chatClipboard.reset();
                 renderEmptyState();
-                syncClaudeTodoFromMessages(initMessages);
+                if (!message.historyOnly) syncClaudeTodoFromMessages(initMessages);
                 // 批量渲染历史消息——进入历史回放模式；授权通道模式下
                 // 历史问询不再补弹，回放结束仅复位标志。
                 historyReplayMode = true;
@@ -5733,7 +5766,8 @@
                 // 不能依赖 appendMessage 内部的滚动逻辑：历史中最后一条 user 消息
                 // 会在渲染时先滚一次，但随后 assistant 消息可能因为 wasAtBottom
                 // 判定失败而不再跟随，导致打开时停在最后一条用户消息附近。
-                forceScrollToBottomSettled();
+                if (message.historyPosition === 'older') messagesEl.scrollTop = 0;
+                else forceScrollToBottomSettled();
                 break;
             case 'request/usage':
                 if (message.summary && message.summary.context) {
@@ -5749,7 +5783,7 @@
                 break;
             case 'message/patch':
                 cachePatchedMessage(message.id, message.segments || [], message.pending);
-                patchMessage(message.id, message.segments || [], message.pending);
+                patchMessage(message.id, message.segments || [], message.pending, message.historyOnly);
                 break;
             case 'messages/truncate':
                 // 局部截断：只移除从 fromIndex 起的消息节点，不重建容器。
@@ -5847,6 +5881,9 @@
             case 'permissionMode/current':
                 composerState.permissionMode = message.mode === 'bypassPermissions' ? 'bypassPermissions' : 'acceptEdits';
                 renderPermissionModeSelect();
+                break;
+            case 'askUser/closed':
+                closeAskUserRequest(message.requestId);
                 break;
             case 'askUser/request':
                 // AskUserQuestion 授权提问：入队后按序弹出选择弹窗，
@@ -6411,6 +6448,9 @@
             }, 1200);
         });
     });
+    /** Independent-history navigation shares the existing seven-language UI catalogue. */
+    const historyLabels = { en: ['Load earlier messages', 'Back to latest'], 'zh-cn': ['加载更早消息', '返回最新消息'], 'zh-tw': ['載入更早訊息', '返回最新訊息'], ja: ['以前のメッセージ', '最新に戻る'], ko: ['이전 메시지', '최신으로 돌아가기'], fr: ['Messages précédents', 'Revenir aux derniers'], de: ['Ältere Nachrichten', 'Zu den neuesten'] };
+    Object.entries(historyLabels).forEach(([language, labels]) => { Object.assign(chatTranslations[language], { historyEarlier: labels[0], historyLatest: labels[1] }); });
     const settingsLabels = { en: 'Settings', 'zh-cn': '扩展设置', 'zh-tw': '擴充設定', ja: '拡張設定', ko: '확장 설정', fr: 'Paramètres', de: 'Einstellungen' };
     Object.entries(settingsLabels).forEach(([language, label]) => { chatTranslations[language].extensionSettings = label; });
     document.querySelector('[data-role="extension-settings"]')?.addEventListener('click', () => post({ type: 'config/open' }));
@@ -6503,6 +6543,7 @@
     document.body.addEventListener('dragleave', onBodyDragLeave);
     document.body.addEventListener('drop', onBodyDrop);
 
+    window.addEventListener('pagehide', () => remoteOfficeUi?.close());
     window.addEventListener('message', handleExtensionMessage);
     renderAttachments();
     renderModelOptions();

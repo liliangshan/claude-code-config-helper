@@ -104,6 +104,28 @@ test('model picker adapts optional cards and exposes model and cache timing with
     }
 });
 
+/** Management keeps disabled models editable, orders on the actual ID and never rewrites the provider snapshot. */
+test('provider settings use natural model ID order, retain aliases and show disabled switches', () => {
+    const settings = readFileSync(resolve(root, 'media/configView.js'), 'utf8');
+    const renderers = ['renderModels', 'renderSwitch', 'text'].map(name => {
+        const start = settings.indexOf('    function ' + name + '(');
+        const end = settings.indexOf('\n    /**', start);
+        assert.ok(start >= 0 && end > start);
+        return settings.slice(start, end);
+    });
+    const render = runInNewContext(renderers.join('\n') + '\nrenderModels;', {
+        expandedProviderIds: new Set(['p']), currentLanguage: 'zh-cn', t: (key: string) => key
+    });
+    const models = Object.freeze([{ modelId: 'model-10', displayName: 'AAA' }, { modelId: 'model-2', displayName: 'ZZZ', enabled: false }, { modelId: 'Model-2', displayName: 'Model-2' }]);
+    const html: string = render({ id: 'p', models });
+    assert.deepEqual(Array.from(html.matchAll(/data-model-id="([^"]+)"/g), match => match[1]), ['Model-2', 'model-2', 'model-10']);
+    assert.match(html, /<td>model-2<small class="model-alias">ZZZ<\/small><\/td>/);
+    const switches = Array.from(html.matchAll(/class="js-model-enabled" type="checkbox"([^>]*)/g), match => match[1].includes('checked'));
+    assert.deepEqual(switches, [true, false, true]);
+    assert.equal(models[0].modelId, 'model-10');
+    assert.equal(render({ id: 'p', models: [] }).includes('noModels'), true);
+});
+
 /** Sorting uses provider grouping then natural model IDs, not aliases, and never mutates snapshots. */
 test('model picker sorts providers then model IDs consistently across supported languages', () => {
     const models = Object.freeze([

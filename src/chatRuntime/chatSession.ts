@@ -13,11 +13,13 @@ import type { ChatMessage, ChatRoute, ChatSegment } from '../chat/protocol';
 import { Logger } from '../logger';
 import type { TokenBudgetService } from '../relay/tokenBudget/service';
 import { requestUsageRegistry } from './requestUsage';
+import { notifyRemoteChange } from '../remoteWorkspace/registry';
 import type { RequestUsageSummary } from '../relay/requestUsage';
 import { getChatViewHost, getExtensionContext } from '../runtime';
 import { currentChatCliSessionIdSync, getChatCliConfigService, getChatCliSessionStore } from './cliLifecycle';
 import { chatRouteState } from './routeState';
 import { imageResultMessageFromPrompt } from '../imageTools/results';
+import { mainOutputCommandId } from '../remoteWorkspace/mainToken';
 
 /** chatSession 对尚未拆出的上层模块的依赖，由 activate 在装配期注入。 */
 export interface ChatSessionDeps {
@@ -49,6 +51,8 @@ export interface PersistedChatSession {
     messages: ChatMessage[];
     /** Message-cache identity; older versions may omit it and require validation against native history. */
     sessionId?: string;
+    /** Persisted remote context generation; changing history must invalidate the previous authorization. */
+    remoteTargetEpoch?: string;
     /** CLI working directory associated with the message cache. */
     cwd?: string;
 }
@@ -84,6 +88,8 @@ export const chatSessionState: {
     activeAssistantMessageId?: string;
     /** Identity of the messages shown in the main chat, independent of whether the CLI emitted init yet. */
     sessionId?: string;
+    /** Persisted context generation, rotated when the user resets or replaces main-chat history. */
+    remoteTargetEpoch?: string;
     /** CLI working directory that owns the displayed history. */
     cwd?: string;
 } = { messages: [] };
@@ -115,6 +121,7 @@ export function getTokenBudgetServiceRef(): TokenBudgetService | undefined {
 export function restorePersistedChatSession(): void {
     const persisted = getExtensionContext()?.workspaceState.get<PersistedChatSession>(CHAT_SESSION_STATE_KEY);
     chatSessionState.activeAssistantMessageId = undefined;
+    chatSessionState.remoteTargetEpoch = typeof persisted?.remoteTargetEpoch === 'string' ? persisted.remoteTargetEpoch : undefined;
     chatSessionState.sessionId = undefined; chatSessionState.cwd = undefined;
     chatHistoryRestore = undefined;
     if (!persisted || persisted.version !== 1 || !Array.isArray(persisted.messages)) {
@@ -418,6 +425,7 @@ export async function flushPersistedChatSession(): Promise<void> {
         version: 1,
         updatedAt: Date.now(),
         messages: chatSessionState.messages.slice(-MAX_PERSISTED_CHAT_MESSAGES),
+        remoteTargetEpoch: chatSessionState.remoteTargetEpoch,
         sessionId: chatSessionState.sessionId || currentChatCliSessionIdSync() || undefined,
         cwd: chatSessionState.cwd || getChatCliConfigService()?.getConfig().cwd
     };
@@ -494,6 +502,14 @@ export async function appendLocalChatMessage(role: ChatMessage['role'], text: st
     trimInMemoryChatMessages();
     schedulePersistChatSession();
     await getChatViewHost()?.postMessage({ type: 'message/append', message });
+}
+
+/** Append CLI maintenance output to the local transcript without creating or settling a model turn.
+ * @param text Human-readable progress or failure message.
+ * @param kind Render progress as Markdown and failures as errors.
+ */
+export function appendRestartNotice(text: string, kind: 'markdown' | 'error' = 'markdown'): Promise<void> {
+    return appendLocalChatMessage('system', text, [{ kind, text }]);
 }
 
 /**
@@ -610,6 +626,7 @@ export async function recordChatRequestUsage(summary: RequestUsageSummary): Prom
         }
     }
     schedulePersistChatSession();
+    notifyRemoteChange();
     await getChatViewHost()?.postMessage({ type: 'request/usage', summary });
 }
 
@@ -669,13 +686,16 @@ export function estimateAssistantOutputTokensForMeter(usageSegment: ChatSegment,
 }
 
 /**
- * 标记当前 assistant 流式消息完成。
+ * 标记活动 assistant 消息完成，不影响等待期间开始的新回复。
+ * @param expectedId 可选的原回复 ID；传入时只允许结束该回复。
  */
-export async function finishActiveAssistantMessage(): Promise<void> {
-    if (!chatSessionState.activeAssistantMessageId) return;
-    const message = chatSessionState.messages.find((item) => item.id === chatSessionState.activeAssistantMessageId);
+export async function finishActiveAssistantMessage(expectedId?: string): Promise<void> {
+    const id = chatSessionState.activeAssistantMessageId;
+    if (!id || (expectedId !== undefined && id !== expectedId)) return;
+    const message = chatSessionState.messages.find((item) => item.id === id);
     if (!message) return;
     message.pending = false;
+    chatSessionState.activeAssistantMessageId = undefined;
     schedulePersistChatSession();
     await getChatViewHost()?.postMessage({
         type: 'message/patch',
@@ -684,16 +704,18 @@ export async function finishActiveAssistantMessage(): Promise<void> {
         pending: false,
         append: true
     });
-    chatSessionState.activeAssistantMessageId = undefined;
 }
 
 /**
- * 创建新的流式 assistant 消息，并把其 ID 保存为当前 CLI 输出目标。
+ * 创建新的流式 assistant 消息，并在同次远程发送的分段消息之间保留输出身份。
  *
+ * @param route 当前输出的逻辑路由。
  * @returns 新创建的活动 assistant 消息。
  */
 export async function createActiveAssistantMessage(route: ChatRoute = chatRouteState.active): Promise<ChatMessage> {
     const message = buildAssistantMessage(route);
+    const commandId = mainOutputCommandId();
+    if (commandId) message.remoteCommandId = commandId;
     chatSessionState.messages.push(message);
     chatSessionState.activeAssistantMessageId = message.id;
     schedulePersistChatSession();

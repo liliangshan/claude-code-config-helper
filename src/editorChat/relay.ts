@@ -10,6 +10,7 @@ import { readRequestBody, parseModelField } from '../relay/router';
 import { isClaudeCompactCommandRequest } from '../relay/summCommand';
 import { CompactionFailureGuard, forwardDedicatedCompaction, writeCompactionFailure } from '../relay/compactionFailure';
 import { isLlsCcaiTaskTriggered } from '../llsTask/detector';
+import { relayDiagnosticSecrets } from '../relay/failureDiagnostics';
 import { RequestOutcomeReporter, type RelayRequestOutcome } from '../relay/requestOutcome';
 import { RequestUsageRegistry } from '../chatRuntime/requestUsage';
 import { createRequestUsageContext } from '../relay/requestUsage';
@@ -69,7 +70,7 @@ export class EditorRelay {
             message: `Local independent-chat relay rejected this request (${code}); this is not an account-login endpoint.` } }));
     }
     /**
-     * Freeze request ownership and preserve normal routing while rejecting missing, stale or stopped capabilities.
+     * Freeze request ownership, preserve routing and collect redacted failures without mixing independent conversations.
      * @param req Owned loopback request with a capability-prefixed route.
      * @param res Downstream response used by that same CLI generation.
      * @returns Completion after dispatch or a local, structured rejection.
@@ -88,11 +89,12 @@ export class EditorRelay {
         try {
             const imageRequest = pathname.endsWith('/tools/image');
             const httpRequest = pathname.endsWith('/tools/http');
-            const rawBody = await (imageRequest ? readImageRequest(req) : httpRequest ? readHttpToolRequest(req) : readRequestBody(req));
+            const rawBody = await (imageRequest ? readImageRequest(req) : (httpRequest) ? readHttpToolRequest(req) : readRequestBody(req));
             let body = JSON.parse(rawBody) as Record<string, unknown>;
             if (generationToken !== this.token || !this.active) { this.rejectRequest(res, 'EDITOR_RELAY_REVOKED'); return; }
             if (pathname.endsWith('/tools') || imageRequest || httpRequest) {
                 if (!this.toolHandler) throw new Error('Editor tools unavailable');
+                if (body.bridge === 'llsccaiWorkspace') throw new Error('SHARE_DENIED');
                 if ((body.bridge === 'llsccaiHttp') !== httpRequest) throw new Error('HTTP_RELAY_REJECTED');
                 if ((body.bridge === 'llsccaiImage') !== imageRequest) throw new Error('IMAGE_PERMISSION_DENIED');
                 if (body.bridge === 'llsccaiImage' && (Buffer.byteLength(rawBody) > 4 * 1024 * 1024 || typeof body.requestId !== 'string' || !/^[a-f0-9-]{36}$/.test(body.requestId))) throw new Error('IMAGE_PAYLOAD_TOO_LARGE');
@@ -158,7 +160,7 @@ export class EditorRelay {
             }
             this.continuation.notifyRequestStarted();
             const usageContext = createRequestUsageContext(body, 'normal', model.providerId, model.modelId, compact, provider.apiType);
-            const outcome = new RequestOutcomeReporter(usageContext, this.onOutcome); this.onRequest?.(usageContext.requestId);
+            const outcome = new RequestOutcomeReporter(usageContext, this.onOutcome, relayDiagnosticSecrets({ provider, req })); this.onRequest?.(usageContext.requestId);
             try {
                 body = await refreshImageToolsForRequest(body) as Record<string, unknown>;
                 const context = { req, res, provider, modelId: model.modelId, rawBody: JSON.stringify(body), parsedBody: body,
@@ -166,7 +168,7 @@ export class EditorRelay {
                     usageContext, usageRegistry: this.usageRegistry, usageGeneration, outcome };
                 if (dedicatedCompaction) await this.compactionFailures.forward(sessionId, res, outcome, () => forwardDedicatedCompaction(adapter, context));
                 else await adapter.handle(context);
-            } catch (error) { outcome.fail('upstream_connect', (error as NodeJS.ErrnoException).code); throw error; }
+            } catch (error) { outcome.fail('upstream_connect', (error as NodeJS.ErrnoException).code, false, error instanceof Error ? error.message : undefined); throw error; }
             finally { outcome.end(res.statusCode); }
         } finally { this.inFlight--; if (!this.inFlight) this.onIdle?.(); }
     }

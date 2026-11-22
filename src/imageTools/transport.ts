@@ -22,7 +22,8 @@ export async function forwardImageTool(endpoint: URL, name: string, args: Record
     return new Promise((resolve, reject) => {
         const request = http.request(endpoint, { method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } }, response => {
             const chunks: Buffer[] = []; let size = 0;
-            response.on('data', (chunk: Buffer) => { size += chunk.length; if (size > IMAGE_BODY_LIMIT) response.destroy(new ImageError('IMAGE_PAYLOAD_TOO_LARGE')); else chunks.push(chunk); });
+            const responseLimit = name === 'openapi_get_image_task' ? 29 * 1024 * 1024 : IMAGE_BODY_LIMIT;
+            response.on('data', (chunk: Buffer) => { size += chunk.length; if (size > responseLimit) response.destroy(new ImageError('IMAGE_PAYLOAD_TOO_LARGE')); else chunks.push(chunk); });
             response.on('error', () => reject(new ImageError('IMAGE_UPSTREAM_FAILED')));
             response.on('aborted', () => reject(new ImageError('IMAGE_UPSTREAM_FAILED')));
             response.on('end', () => {

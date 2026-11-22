@@ -4,8 +4,11 @@ import { EventEmitter } from 'node:events';
 import { ImageTaskStore } from './taskStore';
 import { generateImages, imageType, loadGeneratedImage } from './imageClient';
 import { IMAGE_TOTAL_LIMIT, ImageError, imageErrorCode, type ImageGenerationExecutionSnapshot, type ImageSubmission, type ImageTask } from './types';
+import { notifyRemoteChange } from '../remoteWorkspace/registry';
 import { parseImageResponsePreview } from './responsePreview';
 import { imageOutputOptions } from './formats';
+import { imageErrorDetail } from './errorDetail';
+import { publicImageUrl } from './outputSources';
 
 /** Transient queue item: secrets and edit sources never reach task JSON. */
 interface Work { task: ImageTask; snapshot: ImageGenerationExecutionSnapshot; input: ImageSubmission }
@@ -23,8 +26,8 @@ export class ImageTaskManager extends EventEmitter {
     private readonly unsaved = new Map<string, ImageTask>();
     private maxConcurrent = 100;
     private maxQueue = 100;
-    /** Bind one task-owning writer and optionally a simulated transport; no workspace lock is acquired. */
-    public constructor(public readonly store: ImageTaskStore, private readonly client: ImageTaskClient = { generate: generateImages, load: loadGeneratedImage }) { super(); }
+    /** Bind one task-owning writer and notify remote observers without consulting remote admission state. */
+    public constructor(public readonly store: ImageTaskStore, private readonly client: ImageTaskClient = { generate: generateImages, load: loadGeneratedImage }) { super(); this.on('change', notifyRemoteChange); }
     /** Update shared scheduling limits without changing already accepted request snapshots. */
     public configure(maxConcurrent: number, maxQueue: number): void { this.maxConcurrent = maxConcurrent; this.maxQueue = maxQueue; this.pump(); }
     /** Prepare this host's task writer without recovering, modifying or replaying other hosts' tasks. */
@@ -33,7 +36,7 @@ export class ImageTaskManager extends EventEmitter {
         this.initializing ??= this.store.acquire().catch(error => { this.initializing = undefined; throw error; });
         await this.initializing;
     }
-    /** Freeze the enabled output format and GIF settings before acknowledging; serialize capacity checks. */
+    /** Freeze output settings and serialize only this image queue's capacity and persistence checks. */
     public submit(scope: string, snapshot: ImageGenerationExecutionSnapshot, input: ImageSubmission, admit?: () => Promise<void>): Promise<ImageTask> {
         const operation = this.admission.then(async () => {
             if (this.stopped) throw new ImageError('IMAGE_INTERRUPTED');
@@ -62,6 +65,7 @@ export class ImageTaskManager extends EventEmitter {
     private storageFailure(task: ImageTask, error: unknown, stage: string): void {
         const code = imageErrorCode(error);
         task.error = code;
+        task.errorDetail = imageErrorDetail(error, stage);
         if (task.status !== 'interrupted') task.status = task.images.length ? 'partially_failed' : 'failed';
         task.finishedAt = Date.now();
         this.unsaved.set(task.taskId, JSON.parse(JSON.stringify(task)) as ImageTask);
@@ -85,12 +89,12 @@ export class ImageTaskManager extends EventEmitter {
             const work = this.pending.shift()!; const controller = new AbortController();
             const promise = this.execute(work, controller).catch(error => {
                 this.storageFailure(work.task, error, 'execute'); this.emit('change', work.task.scopeId);
-            }).finally(() => { this.running.delete(work.task.taskId); this.pump(); });
+            }).finally(() => { this.running.delete(work.task.taskId); this.pump(); notifyRemoteChange(); });
             this.running.set(work.task.taskId, { promise, controller, scope: work.task.scopeId });
         }
     }
     /**
-     * Execute once, preserving saved images, actual format mismatches and bounded failure diagnostics.
+     * Execute once, preserving original output URLs, saved images, format mismatches and bounded diagnostics.
      * Emit completion only after a terminal checkpoint succeeds, never during history reads.
      * @param work Frozen task, provider settings and transient input images.
      * @param controller Cancellation controller shared with timeout and explicit local stop.
@@ -98,26 +102,36 @@ export class ImageTaskManager extends EventEmitter {
      */
     private async execute(work: Work, controller: AbortController): Promise<void> {
         const { task, snapshot, input } = work; const timer = setTimeout(() => controller.abort(), snapshot.config.timeoutMs);
+        let stage = 'running';
         try {
             task.status = 'running'; task.startedAt = Date.now();
             try { await this.store.save(task); }
             catch (error) { this.storageFailure(task, error, 'running'); throw error; }
             this.emit('change', task.scopeId);
             controller.signal.throwIfAborted();
+            stage = 'generate';
             const items = await this.client.generate(snapshot, input, controller.signal);
+            const secrets = Object.values(snapshot.headers).flatMap(value => [value, value.replace(/^(?:Bearer|Basic)\s+/i, '')]);
             let total = 0; let failure = items.length > 16 ? 'IMAGE_RESPONSE_TOO_LARGE' : undefined;
             for (const item of items.slice(0, 16)) {
                 try {
                     controller.signal.throwIfAborted();
+                    stage = 'download';
                     const bytes = await this.client.load(item, Math.min(snapshot.config.maxFileBytes, IMAGE_TOTAL_LIMIT - total), controller.signal);
                     controller.signal.throwIfAborted(); total += bytes.length;
                     if (total > IMAGE_TOTAL_LIMIT) throw new ImageError('IMAGE_RESPONSE_TOO_LARGE');
                     const actual = imageType(bytes);
-                    task.images.push(await this.store.saveImage(task.scopeId, bytes));
+                    stage = 'save-image';
+                    const image = await this.store.saveImage(task.scopeId, bytes);
+                    const source = item as { url?: unknown; b64_json?: unknown };
+                    const url = actual.mimeType !== 'image/svg+xml' ? publicImageUrl(source?.url, secrets) : undefined;
+                    task.images.push({ ...image, ...(url ? { url } : {}) });
                     if (task.output_format && actual.extension !== task.output_format) failure = 'IMAGE_FORMAT_MISMATCH';
+                    stage = 'checkpoint';
                     await this.store.save(task);
                 } catch (error) {
                     failure = imageErrorCode(error);
+                    task.errorDetail = imageErrorDetail(error, stage);
                     task.responsePreview = error instanceof ImageError ? parseImageResponsePreview(error.responsePreview) : undefined;
                     if (controller.signal.aborted) break;
                 }
@@ -127,6 +141,7 @@ export class ImageTaskManager extends EventEmitter {
         } catch (error) {
             task.status = controller.signal.aborted ? 'interrupted' : task.images.length ? 'partially_failed' : 'failed';
             task.error = controller.signal.aborted ? 'IMAGE_INTERRUPTED' : imageErrorCode(error);
+            task.errorDetail = imageErrorDetail(error, stage);
             task.responsePreview = error instanceof ImageError ? parseImageResponsePreview(error.responsePreview) : undefined;
         } finally {
             clearTimeout(timer); task.finishedAt = Date.now();

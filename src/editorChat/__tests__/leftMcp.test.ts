@@ -47,6 +47,7 @@ test('left CLI keeps native project MCP discovery and private bridges while resp
     const nativeConfig = await fs.readFile(path.join(cwd, '.mcp.json'), 'utf8');
     try {
         await left.openFirst();
+        await (left as any).runtime.start();
         const first = launches[0]; assert.ok(first);
         assert.equal(first.config.cwd, cwd);
         assert.equal(first.args.includes('--strict-mcp-config'), false, 'Default discovery must not suppress workspace .mcp.json');
@@ -61,6 +62,7 @@ test('left CLI keeps native project MCP discovery and private bridges while resp
             assert.equal(bridge.env?.LLS_BROWSER_TOOL_RELAY_PORT, undefined, 'Built-in bridges remain session-private');
         }
         assert.equal(first.config.mcpServers?.llsccaiImage.env?.LLS_IMAGE_SUPPORTS_GIF, '0');
+        assert.equal(first.config.mcpServers?.llsccaiWorkspace, undefined);
         const imageEntry = await import('../../imageTools/entry');
         t.mock.method(imageEntry, 'imageToolEnvironment', async () => ({ LLS_IMAGE_SUPPORTS_GIF: '1', LLS_IMAGE_CONFIG_REVISION: '12' }));
         stub.values.claudeCodeConfigHelper['chat.strictMcpConfig'] = true;

@@ -12,10 +12,16 @@ node_modules/**
 !node_modules/domutils/**
 !node_modules/domelementtype/**
 !node_modules/dom-serializer/**
+!node_modules/ws/**
+!node_modules/jpeg-js/**
+!node_modules/pngjs/**
+!node_modules/image-size/**
+!node_modules/@cwasm/webp/**
+!node_modules/@canvas/image-data/**
+!node_modules/omggif/**
 tsconfig.json
 **/*.map
 **/*.ts
-!out/**/*.js
 .gitignore
 .DS_Store
 PLAN.md
@@ -25,7 +31,18 @@ yarn.lock
 .LLSOAI/**
 .claude/**
 tool.txt
-# Standalone design samples are not extension runtime assets.
+# Standalone design samples and development fixtures are not runtime assets.
 design/**
-# Promotional copy is not an extension runtime asset.
-docs/宣传文案/**
+fixtures/**
+scripts/**
+**/__tests__/**
+media/chat/style copy.css
+# Keep public release notes and the guides linked from the README.
+*.md
+!README.md
+!CHANGELOG.md
+!NATIVE_AUTO_COMPACTION_PLAN.md
+docs/**
+!docs/taskflow-usage-guide.md
+!docs/onboarding-cli-install-left-chat-plan.md
+!docs/editor-chat-multi-session-plan.md

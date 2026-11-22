@@ -13,6 +13,7 @@ import * as vscode from 'vscode';
 import { appendUserMessageAndSend, fillBuiltInChatComposer } from '../chatRuntime/chatMessaging';
 import { AutoContinueScheduler } from '../llsTask/autoContinue';
 import { getLlsCcaiTaskTexts } from '../llsTask/messages';
+import { openTaskFlowMenu } from '../llsTask/menu';
 import { pasteToClaudeCode } from '../llsTask/paster';
 import type { LlsTaskItem } from '../llsTask/types';
 import { Logger } from '../logger';
@@ -80,44 +81,17 @@ export async function openLlsCcaiTaskMenu(): Promise<void> {
     const manager = getConfigManager();
     const service = getLlsTaskService();
     if (!manager || !service) return;
-    const texts = getLlsCcaiTaskTexts(manager.getResolvedUiLanguage());
-    const snapshot = service.getSnapshot();
-
-    // 1) 无任务流：直接填入启动提示词。
-    if (!snapshot.workflow) {
-        await fillBuiltInChatComposer(texts.startPrompt, true);
-        return;
-    }
-
-    // 2) 已完成任务流：静默清空 + 填入启动提示词，不再弹确认。
-    if (service.isWorkflowCompleted()) {
-        autoContinueScheduler?.cancel('点击 CC 任务流：自动清空已完成任务流');
-        autoContinueScheduler?.resetMissingToolCounter('清空已完成任务流');
-        service.clear();
-        await fillBuiltInChatComposer(texts.startPrompt, true);
-        return;
-    }
-
-    // 3) 运行中任务流：仍需提示，避免误清正在进行的上下文。
-    const continueLabel = texts.continueAction;
-    const clearLabel = texts.clearAndNew;
-    const cancelLabel = texts.cancel;
-    const choice = await vscode.window.showInformationMessage(
-        texts.runningTooltip,
-        continueLabel,
-        clearLabel,
-        cancelLabel
-    );
-    if (choice === continueLabel) {
-        // 用户已主动继续任务流，恢复弹窗使命结束。
-        pendingRestorePrompt = false;
-        await fillBuiltInChatComposer(service.buildContinuePrompt(), true);
-    } else if (choice === clearLabel) {
-        autoContinueScheduler?.cancel('用户从任务流菜单清空运行中任务流');
-        autoContinueScheduler?.resetMissingToolCounter('用户清空运行中任务流');
-        service.clear();
-        await fillBuiltInChatComposer(texts.startPrompt, true);
-    }
+    await openTaskFlowMenu({
+        service,
+        texts: getLlsCcaiTaskTexts(manager.getResolvedUiLanguage()),
+        fill: text => fillBuiltInChatComposer(text, true),
+        choose: (message, ...choices) => vscode.window.showInformationMessage(message, ...choices),
+        reset: reason => {
+            autoContinueScheduler?.cancel(reason);
+            autoContinueScheduler?.resetMissingToolCounter(reason);
+        },
+        onContinue: () => { pendingRestorePrompt = false; }
+    });
 }
 
 /**

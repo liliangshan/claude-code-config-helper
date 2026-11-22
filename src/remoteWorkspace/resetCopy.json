@@ -1,0 +1,58 @@
+{
+  "zh-cn": {
+    "forgot": "忘记密码？",
+    "resetTitle": "重置密码",
+    "newPassword": "新密码",
+    "resetSent": "如果该邮箱已注册，我们会发送 6 位验证码，10 分钟内有效。",
+    "resetDone": "密码已重置，请使用新密码重新登录。",
+    "resetInvalid": "验证码错误或已失效，请检查验证码或重新申请。"
+  },
+  "zh-tw": {
+    "forgot": "忘記密碼？",
+    "resetTitle": "重設密碼",
+    "newPassword": "新密碼",
+    "resetSent": "若此信箱已註冊，我們會寄送六位驗證碼，十分鐘內有效。",
+    "resetDone": "密碼已重設，請使用新密碼重新登入。",
+    "resetInvalid": "驗證碼錯誤或已失效，請檢查或重新申請。"
+  },
+  "en": {
+    "forgot": "Forgot password?",
+    "resetTitle": "Reset password",
+    "newPassword": "New password",
+    "resetSent": "If this email is registered, we’ll send a six-digit code valid for 10 minutes.",
+    "resetDone": "Password reset. Sign in again with your new password.",
+    "resetInvalid": "Incorrect or expired code. Check the code or request a new one."
+  },
+  "ja": {
+    "forgot": "パスワードを忘れた場合",
+    "resetTitle": "パスワードを再設定",
+    "newPassword": "新しいパスワード",
+    "resetSent": "登録済みのメールアドレスに、10分間有効な6桁のコードを送信します。",
+    "resetDone": "再設定しました。新しいパスワードでログインしてください。",
+    "resetInvalid": "コードが正しくないか、有効期限が切れています。"
+  },
+  "ko": {
+    "forgot": "비밀번호를 잊으셨나요?",
+    "resetTitle": "비밀번호 재설정",
+    "newPassword": "새 비밀번호",
+    "resetSent": "등록된 이메일이면 10분간 유효한 6자리 코드를 보냅니다.",
+    "resetDone": "비밀번호가 변경되었습니다. 새 비밀번호로 로그인하세요.",
+    "resetInvalid": "코드가 올바르지 않거나 만료되었습니다."
+  },
+  "fr": {
+    "forgot": "Mot de passe oublié ?",
+    "resetTitle": "Réinitialiser le mot de passe",
+    "newPassword": "Nouveau mot de passe",
+    "resetSent": "Si cette adresse est enregistrée, un code à six chiffres valable dix minutes sera envoyé.",
+    "resetDone": "Mot de passe réinitialisé. Reconnectez-vous avec le nouveau mot de passe.",
+    "resetInvalid": "Code incorrect ou expiré. Vérifiez-le ou demandez-en un autre."
+  },
+  "de": {
+    "forgot": "Passwort vergessen?",
+    "resetTitle": "Passwort zurücksetzen",
+    "newPassword": "Neues Passwort",
+    "resetSent": "Ist diese Adresse registriert, senden wir einen sechsstelligen Code, der zehn Minuten gültig ist.",
+    "resetDone": "Passwort geändert. Bitte mit dem neuen Passwort anmelden.",
+    "resetInvalid": "Falscher oder abgelaufener Code. Bitte prüfen oder neu anfordern."
+  }
+}

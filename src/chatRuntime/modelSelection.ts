@@ -161,7 +161,7 @@ export function getModelLabelForRoute(route: ChatRoute): string {
  * @returns 模型可被用户选择则返回 true，否则返回 false。
  */
 export function isSelectableModel(provider: ProviderConfigWithoutSecrets, model: ModelConfig): boolean {
-    if (!provider.enabled) return false;
+    if (provider.enabled === false) return false;
     if (model.enabled === false) return false;
     if (model.isUserSelectable === false) return false;
     return true;

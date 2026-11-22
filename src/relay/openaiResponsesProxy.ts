@@ -31,6 +31,7 @@ import { joinUpstreamUrl } from './upstreamUrl';
 import { bindClientAbortToUpstream } from './upstreamAbort';
 import { UPSTREAM_FIRST_BYTE_TIMEOUT_MS, UPSTREAM_STREAM_IDLE_TIMEOUT_MS } from './upstreamTimeouts';
 import { requiresNativeWebSearch, NativeWebSearchError } from './converters/nativeWebSearch';
+import { relayDiagnosticSecrets, safeRelayDiagnostic } from './failureDiagnostics';
 import { getRequestUsageReporter, type UsageSink } from './usageReporter';
 
 /** OpenAI Responses API 路径。 */
@@ -99,13 +100,14 @@ export class OpenAIResponsesProxyAdapter implements UpstreamAdapter {
     }
 
     /**
-     * 处理一次 Claude Code `/v1/messages` 请求；保留原生搜索语义并隔离其任务流副作用。
+     * Handle one Messages request with correlated, credential-redacted diagnostics and native-search isolation.
      *
      * @param ctx 上游请求上下文。
      */
     public async handle(ctx: UpstreamRequestContext): Promise<void> {
         const startedAt = Date.now();
         const { req, res, provider, modelId, rawBody, parsedBody } = ctx;
+        getRequestUsageReporter(ctx, this.usageSink); // Register model identity and redaction before preflight can fail.
         if (this.recorder) {
             try {
                 await this.recorder.recordCliToolJsonErrors(parsedBody, { providerId: provider.id, modelId, sessionId: ctx.usageContext?.sessionId || this.extractSessionId(parsedBody) });
@@ -118,6 +120,8 @@ export class OpenAIResponsesProxyAdapter implements UpstreamAdapter {
             upstreamUrl = joinUpstreamUrl(provider.baseUrl, OPENAI_RESPONSES_PATH);
         } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
+            ctx.outcome?.fail('upstream_connect', 'invalid_upstream_url');
+            getRequestUsageReporter(ctx, this.usageSink).end('error');
             this.writeJsonError(res, 502, buildAnthropicErrorFromUpstream(502, message));
             await this.safeRecord(ctx, startedAt, provider.baseUrl, {}, rawBody, '', undefined, undefined, 502, {}, message);
             return;
@@ -159,7 +163,8 @@ export class OpenAIResponsesProxyAdapter implements UpstreamAdapter {
             });
         } catch (error) {
             if (!(error instanceof NativeWebSearchError)) throw error;
-            ctx.outcome?.fail('upstream_inline_error', error.code);
+            ctx.outcome?.fail('upstream_inline_error', error.code, false, error.message);
+            getRequestUsageReporter(ctx, this.usageSink).end('error');
             this.writeJsonError(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: error.message } });
             return;
         }
@@ -168,9 +173,9 @@ export class OpenAIResponsesProxyAdapter implements UpstreamAdapter {
         headers['content-length'] = String(Buffer.byteLength(upstreamBodyText, 'utf-8'));
 
         Logger.info(
-            `OpenAI Responses 转发：${upstreamUrl.toString()} model=${modelId} auth=${JSON.stringify(
+            `OpenAI Responses 转发：${safeRelayDiagnostic(upstreamUrl.toString(), relayDiagnosticSecrets(ctx))} model=${modelId} requestId=${ctx.usageContext?.requestId || 'unavailable'} auth=${JSON.stringify(
                 describeOpenAIAuthHeaders(provider, headers)
-            )} headers=${JSON.stringify(redactHeaders(headers))}`
+            )} headers=${safeRelayDiagnostic(JSON.stringify(redactHeaders(headers)), relayDiagnosticSecrets(ctx), 2000)}`
         );
         await this.forward({ ctx, startedAt, upstreamUrl, headers, anthropicBodyText: injectedBodyText, upstreamBodyText, reasoningMode });
     }
@@ -226,9 +231,9 @@ export class OpenAIResponsesProxyAdapter implements UpstreamAdapter {
                 if (gotHeaders) return;
                 const seconds = Math.round(UPSTREAM_FIRST_BYTE_TIMEOUT_MS / 1000);
                 errorMessage = `上游首字节超时（${seconds}s）`;
-                Logger.error(`OpenAI Responses 上游首字节 ${seconds}s 超时，主动断开：${upstreamUrl.toString()}`);
-                requestUsage.end('timeout');
+                Logger.error(`OpenAI Responses 上游首字节 ${seconds}s 超时，主动断开：${safeRelayDiagnostic(upstreamUrl.toString(), relayDiagnosticSecrets(ctx))}`);
                 ctx.outcome?.fail('upstream_first_byte', 'first_byte_timeout');
+                requestUsage.end('timeout');
                 ctx.onUpstreamTimeout?.('first_byte');
                 try {
                     upstreamReq.destroy(new Error(errorMessage));
@@ -247,7 +252,7 @@ export class OpenAIResponsesProxyAdapter implements UpstreamAdapter {
                 ctx.outcome?.headers(upstreamRes.statusCode, upstreamRes.headers['retry-after']);
                 const isStream = this.isEventStream(upstreamRes.headers['content-type']);
                 upstreamRes.once('aborted', () => { ctx.outcome?.fail('upstream_stream', 'ECONNRESET'); requestUsage.end('aborted'); finish(); });
-                upstreamRes.once('error', (err) => { ctx.outcome?.fail('upstream_stream', (err as NodeJS.ErrnoException).code); requestUsage.end('error'); finish(); });
+                upstreamRes.once('error', (err) => { ctx.outcome?.fail('upstream_stream', (err as NodeJS.ErrnoException).code, false, err.message); requestUsage.end('error'); finish(); });
                 const chunks: Buffer[] = [];
                 if ((upstreamRes.statusCode ?? 500) >= 400) {
                     upstreamRes.on('data', (chunk: Buffer | string) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk))));
@@ -274,7 +279,7 @@ export class OpenAIResponsesProxyAdapter implements UpstreamAdapter {
                     finish();
                 });
                 upstreamRes.on('error', (err) => {
-                    ctx.outcome?.fail('upstream_stream', (err as NodeJS.ErrnoException).code);
+                    ctx.outcome?.fail('upstream_stream', (err as NodeJS.ErrnoException).code, false, err.message);
                     errorMessage = err.message;
                     this.writeStreamOrJsonError(ctx.res, isStream, 'api_error', `上游响应流中断：${err.message}`);
                     finish();
@@ -282,7 +287,7 @@ export class OpenAIResponsesProxyAdapter implements UpstreamAdapter {
             });
             upstreamReq.on('error', (err) => {
                 if (settled) return;
-                ctx.outcome?.fail('upstream_connect', (err as NodeJS.ErrnoException).code);
+                ctx.outcome?.fail('upstream_connect', (err as NodeJS.ErrnoException).code, false, err.message);
                 errorMessage = err.message;
                 this.writeJsonError(ctx.res, 502, buildAnthropicErrorFromUpstream(502, err.message));
                 finish();
@@ -556,7 +561,7 @@ export class OpenAIResponsesProxyAdapter implements UpstreamAdapter {
             resolve();
         });
         upstreamRes.on('error', (err) => {
-                    ctx.outcome?.fail('upstream_stream', (err as NodeJS.ErrnoException).code);
+                    ctx.outcome?.fail('upstream_stream', (err as NodeJS.ErrnoException).code, false, err.message);
             const message = sanitizeErrorMessage(`上游响应流中断：${err.message}`);
             const out = usageReporter.forwardStream(finishConversion() + formatAnthropicSseError('api_error', message)) + usageReporter.finishStream();
             chunks.push(out);

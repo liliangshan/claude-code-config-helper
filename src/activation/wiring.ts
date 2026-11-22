@@ -14,7 +14,7 @@ import { VSCODE_BRIDGE } from '../vscodeTools/bridge';
 import { WAKEUP_BRIDGE } from '../wakeupTools/bridge';
 import { IMAGE_BRIDGE } from '../imageTools/bridge';
 import { HTTP_BRIDGE } from '../httpTools/bridge';
-import { appendAssistantSegments, configureChatSession, finishActiveAssistantMessage, getTokenBudgetServiceRef } from '../chatRuntime/chatSession';
+import { appendRestartNotice, chatSessionState, configureChatSession, finishActiveAssistantMessage, getTokenBudgetServiceRef } from '../chatRuntime/chatSession';
 import {
     appendUserMessageAndSend,
     configureChatMessaging,
@@ -126,7 +126,8 @@ export function configureRuntimeModules(): void {
     configureCliLifecycle({
         ensureRelayServerStarted,
         syncClaudeCliModelSettingsSafely,
-        appendAssistantSegments,
+        appendRestartNotice,
+        getActiveAssistantId: () => chatSessionState.activeAssistantMessageId,
         finishActiveAssistantMessage,
         showChatToast,
         clearHttpExpectation,
@@ -154,6 +155,7 @@ export function configureRuntimeModules(): void {
         }
     });
     AutoContinueScheduler.setSubmitter(async (text) => {
+        if (await (await import('../remoteWorkspace/mainRuntime')).continueMainRemote(text)) return;
         await appendUserMessageAndSend(text);
     });
 }

@@ -21,18 +21,19 @@ h2 { font-size: 19px; font-weight: 600; margin: 0 0 12px; }
 .field-label { font-size: 12px; color: var(--vscode-descriptionForeground); }
 select, button { font: inherit; }
 select { width: 100%; min-height: 36px; padding: 7px 11px; background: var(--vscode-dropdown-background); color: var(--vscode-dropdown-foreground); border: 1px solid var(--vscode-dropdown-border, var(--vscode-widget-border, transparent)); border-radius: 5px; }
-button { border: 1px solid transparent; border-radius: 5px; min-height: 34px; padding: 7px 15px; cursor: pointer; white-space: nowrap; }
+button { border: 1px solid var(--vscode-button-border, transparent); border-radius: 5px; min-height: 34px; max-width: 100%; padding: 7px 15px; cursor: pointer; white-space: normal; overflow-wrap: anywhere; }
 button.primary { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
-button.primary:hover { background: var(--vscode-button-hoverBackground); }
-button.secondary { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
-button.secondary:hover { background: var(--vscode-button-secondaryHoverBackground); }
+button.primary:not(:disabled):hover { background: var(--vscode-button-hoverBackground, var(--vscode-button-background)); }
+button.secondary { background: var(--vscode-button-secondaryBackground, var(--vscode-editor-background)); color: var(--vscode-button-secondaryForeground, var(--vscode-foreground)); border-color: var(--vscode-button-secondaryBorder, var(--vscode-button-border, transparent)); }
+button.secondary:where(:not(.embedded-providers *)):not(:disabled):hover { background: var(--vscode-button-secondaryHoverBackground, var(--vscode-button-secondaryBackground, var(--vscode-editor-background))); }
 button:disabled, select:disabled { opacity: .5; cursor: default; }
 button:focus-visible, select:focus-visible, summary:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 3px; }
 .setup-card { padding: 28px; border: 1px solid var(--vscode-widget-border, var(--vscode-panel-border)); border-radius: 10px; background: var(--vscode-sideBar-background, var(--vscode-editor-background)); }
 .description { color: var(--vscode-descriptionForeground); line-height: 1.7; margin: 0 0 22px; }
 .info-row { display: flex; flex-direction: column; align-items: flex-start; gap: 9px; margin: 20px 0; }
 .info-value, .summary-path { font-family: var(--vscode-editor-font-family); font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
-.status { border-radius: 4px; padding: 3px 8px; font-size: 11px; color: var(--vscode-descriptionForeground); background: var(--vscode-badge-background); }
+/* Pair badge colors; description text can disappear against the theme's dark badge surface. */
+.status { border-radius: 4px; padding: 3px 8px; font-size: 11px; color: var(--vscode-badge-foreground, var(--vscode-foreground)); background: var(--vscode-badge-background, transparent); }
 .status.verified { color: var(--vscode-testing-iconPassed, var(--vscode-foreground)); background: transparent; border: 1px solid var(--vscode-widget-border, var(--vscode-panel-border)); }
 .advanced { border-top: 1px solid var(--vscode-widget-border, var(--vscode-panel-border)); margin-top: 22px; padding-top: 17px; }
 summary { cursor: pointer; font-size: 12px; color: var(--vscode-descriptionForeground); width: fit-content; }

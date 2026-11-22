@@ -20,10 +20,17 @@
 .requestRecoveryStatus { flex: 0 0 auto; padding: 6px 10px; font-size: 12px; color: var(--vscode-descriptionForeground); overflow-wrap: anywhere; }
 .requestRecoveryStatus button { margin-inline-start: 8px; color: var(--vscode-textLink-foreground); background: transparent; border: 1px solid var(--vscode-button-border, transparent); cursor: pointer; }
 
+/* Independent history pages use native buttons and stay outside the scrolling transcript. */
+.editor-history-nav { display: flex; flex-wrap: wrap; gap: 8px; flex: 0 0 auto; padding: 4px 10px; }
+.editor-history-nav[hidden] { display: none; }
+.editor-history-nav button { color: var(--vscode-textLink-foreground); background: transparent; border: 1px solid var(--vscode-button-border, var(--vscode-panel-border)); border-radius: 4px; padding: 4px 8px; cursor: pointer; font: inherit; }
+.editor-history-nav button:disabled { opacity: .5; cursor: default; }
+.editor-history-nav button:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
+
 /* Selection copy menu stays in the Webview so native menu focus changes cannot lose text. */
 .chat-copy-menu { position: fixed; z-index: 10000; padding: 4px; min-width: 100px; background: var(--vscode-menu-background, #252526); color: var(--vscode-menu-foreground, #fff); border: 1px solid var(--vscode-menu-border, #555); border-radius: 4px; box-shadow: 0 2px 8px #0005; }
 .chat-copy-menu button { display: block; width: 100%; padding: 6px 12px; text-align: start; background: transparent; color: inherit; border: 0; cursor: pointer; }
-.chat-copy-menu button:hover, .chat-copy-menu button:focus-visible { background: var(--vscode-menu-selectionBackground, #094771); outline: 1px solid var(--vscode-focusBorder, #007acc); }
+.chat-copy-menu button:hover, .chat-copy-menu button:focus-visible { background: var(--vscode-menu-selectionBackground, var(--lls-accent, #094771)); color: var(--vscode-menu-selectionForeground, var(--lls-accent-fg, #fff)); outline: 1px solid var(--vscode-focusBorder, #007acc); }
 
 :root {
     /* 间距尺度 */
@@ -379,8 +386,8 @@ select:focus-visible {
     line-height: 1.6;
 }
 
-/* 空会话「任务流工作模式」推荐卡片 */
-.taskflowGuide_07S1Yg {
+/* 空会话「远程办公」介绍卡片 */
+.remoteOfficeGuide_07S1Yg {
     position: relative;
     margin-top: var(--lls-space-5);
     padding: var(--lls-space-4);
@@ -394,7 +401,7 @@ select:focus-visible {
     box-shadow: var(--lls-shadow-md);
 }
 
-.taskflowGuideHead_07S1Yg {
+.remoteOfficeGuideHead_07S1Yg {
     display: flex;
     align-items: center;
     gap: var(--lls-space-2);
@@ -402,7 +409,7 @@ select:focus-visible {
     margin-bottom: var(--lls-space-3);
 }
 
-.taskflowGuideBadge_07S1Yg {
+.remoteOfficeGuideBadge_07S1Yg {
     flex: 0 0 auto;
     display: inline-flex;
     align-items: center;
@@ -410,26 +417,27 @@ select:focus-visible {
     width: 22px;
     height: 22px;
     border-radius: var(--lls-radius-pill);
-    background: color-mix(in srgb, var(--lls-accent) 28%, transparent);
+    /* Solid button color pairs keep the guide badge readable on both light and dark surfaces. */
+    background: var(--lls-accent);
     color: var(--lls-accent-fg);
     font-size: var(--lls-font-sm);
     line-height: 1;
 }
 
-.taskflowGuideTitle_07S1Yg {
+.remoteOfficeGuideTitle_07S1Yg {
     color: var(--lls-fg);
     font-weight: 600;
     font-size: var(--lls-font-md);
     letter-spacing: 0.2px;
 }
 
-.taskflowGuideSteps_07S1Yg {
+.remoteOfficeGuideSteps_07S1Yg {
     margin: 0;
     padding: 0;
     list-style: none;
 }
 
-.taskflowGuideStep_07S1Yg {
+.remoteOfficeGuideStep_07S1Yg {
     position: relative;
     padding: var(--lls-space-1) 0 var(--lls-space-1) var(--lls-space-3);
     color: var(--lls-fg);
@@ -437,7 +445,7 @@ select:focus-visible {
     line-height: 1.65;
 }
 
-.taskflowGuideStep_07S1Yg::before {
+.remoteOfficeGuideStep_07S1Yg::before {
     content: '';
     position: absolute;
     left: 0;
@@ -448,7 +456,7 @@ select:focus-visible {
     background: color-mix(in srgb, var(--lls-accent) 70%, transparent);
 }
 
-.taskflowGuideLink_07S1Yg {
+.remoteOfficeGuideLink_07S1Yg {
     display: inline-flex;
     align-items: center;
     margin-top: var(--lls-space-3);
@@ -461,12 +469,16 @@ select:focus-visible {
     transition: background var(--lls-transition-fast), color var(--lls-transition-fast);
 }
 
-.taskflowGuideLink_07S1Yg:hover {
+.remoteOfficeGuideLink_07S1Yg[hidden] {
+    display: none;
+}
+
+.remoteOfficeGuideLink_07S1Yg:hover {
     background: var(--lls-accent);
     color: var(--lls-accent-fg);
 }
 
-.taskflowGuideDismiss_07S1Yg {
+.remoteOfficeGuideDismiss_07S1Yg {
     position: absolute;
     top: var(--lls-space-2);
     right: var(--lls-space-2);
@@ -486,7 +498,7 @@ select:focus-visible {
     transition: background var(--lls-transition-fast), color var(--lls-transition-fast);
 }
 
-.taskflowGuideDismiss_07S1Yg:hover {
+.remoteOfficeGuideDismiss_07S1Yg:hover {
     background: var(--lls-bg-hover);
     color: var(--lls-fg);
 }
@@ -2303,9 +2315,10 @@ select:focus-visible {
 }
 
 /* CC 任务流后的「免去浏览器确认」提示按钮：用警示色描边以区别普通快捷按钮。 */
+/* Icon warning colors can be too pale for small button text; use normal text and retain the warning border/icon. */
 .composer-shortcut-button--hint {
     border-color: var(--lls-warning, #d2a106);
-    color: var(--lls-warning, #d2a106);
+    color: var(--lls-fg);
 }
 
 .composer-shortcut-button--hint::before {
@@ -2314,9 +2327,9 @@ select:focus-visible {
 }
 
 .composer-shortcut-button--hint:hover {
-    background: var(--lls-warning, #d2a106);
+    background: var(--lls-bg-hover);
     border-color: var(--lls-warning, #d2a106);
-    color: var(--lls-bg, #1e1e1e);
+    color: var(--lls-fg);
 }
 
 /* 运行中禁用底部控件：模型选择、权限模式、专家模型、CC 任务流。
