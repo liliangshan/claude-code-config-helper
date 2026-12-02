@@ -334,7 +334,7 @@ export class ConfigManager implements vscode.Disposable {
         const previous = providers.find((item) => item.id === provider.id);
         const normalized = this.normalizeProvider({
             ...provider,
-            updatedAt: now,
+            updatedAt: Math.max(now, (previous?.updatedAt ?? 0) + 1),
             createdAt: provider.createdAt || now,
             hasApiKey: provider.hasApiKey || !!apiKey,
             maskedApiKey: previous?.maskedApiKey
@@ -649,7 +649,7 @@ export class ConfigManager implements vscode.Disposable {
             updatedAt: provider.updatedAt || now,
             hasApiKey: !!provider.hasApiKey,
             maskedApiKey: provider.hasApiKey && typeof provider.maskedApiKey === 'string' && /^\*[^\s<>"'&]{4}$/u.test(provider.maskedApiKey) ? provider.maskedApiKey : undefined,
-            authMode: provider.authMode || 'api_key',
+            authMode: provider.authMode || (provider.apiType === 'anthropic' ? 'api_key' : 'auth_token'),
             customHeaders: Array.isArray(provider.customHeaders) ? provider.customHeaders : []
         };
     }

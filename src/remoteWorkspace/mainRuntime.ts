@@ -150,11 +150,11 @@ export function mainHasRemoteActivity(): boolean {
   return hasConversationSend(mainRemoteToken) || isAnyRouteBusy() || background.size > 0 || AutoContinueScheduler.hasPendingWork() || requestRecoveryController.hasPendingRecovery();
 }
 
-/** Continue the current remote message in its original main-chat context without a workspace reservation. */
-export async function continueMainRemote(text: string): Promise<boolean> {
+/** Continue the originating remote turn only while both its grant and its scheduler intent remain current. */
+export async function continueMainRemote(text: string, isCurrent: () => boolean): Promise<boolean> {
   if (!state.commandId || state.outcome || state.target !== mainRemoteRuntime.remoteTarget()) return false;
   const commandId = state.commandId, target = state.target;
-  const current = () => state.commandId === commandId && state.target === target && mainRemoteRuntime.remoteTarget() === target && (state.stillAuthorized?.() ?? true);
+  const current = () => isCurrent() && state.commandId === commandId && state.target === target && mainRemoteRuntime.remoteTarget() === target && (state.stillAuthorized?.() ?? true);
   if (!current()) throw new Error('STALE_TARGET');
   state.finished = false;
   await sendUserMessageToCli(text, { remoteCommandId: commandId, isTargetCurrent: current, beforeSend: async () => {

@@ -33,7 +33,7 @@ async function fixture() {
             subagentsEnabled: false, autoCompactEnabled: false, codePreviewEnabled: false, cacheTtl: 'default' } };
     const store = new EditorConversationStore(cwd, data.conversationId); await store.acquire();
     const button = new ComposerControl();
-    const state = { chatRunning: false, backendRunning: false, compacting: false };
+    const state = { chatRunning: false, backendRunning: false, hasHostRunningState: false, compacting: false };
     const start = source.indexOf('    function setChatRunning(running) {');
     const end = source.indexOf('\n    /**', source.indexOf('    function setChatPendingFromMessage(', start));
     assert.ok(start > 0 && end > start);
@@ -45,7 +45,7 @@ async function fixture() {
     const posted: any[] = [];
     const runtime = new EditorChatRuntime(data, store, { webview: { postMessage: async (envelope: any) => {
         const message = envelope.message; posted.push(message);
-        if (message.type === 'chat/running') { state.backendRunning = message.running; ui.setChatRunning(message.running); }
+        if (message.type === 'chat/running') { state.hasHostRunningState = true; state.backendRunning = message.running; ui.setChatRunning(message.running); }
         if (message.type === 'message/patch') ui.setChatPendingFromMessage(message.pending);
         return true;
     } } }, { getResolvedUiLanguage: () => 'en' } as any, async () => {}, async () => {});
@@ -80,6 +80,21 @@ async function fixture() {
     begin();
     return { runtime, owned, data, store, state, button, posted, begin, feed, result, snapshot, update, close };
 }
+
+/** Both checkpoint failures must be reported without retaining the stopped runtime's exclusive lock. */
+for (const stage of ['persist', 'wakeup'] as const) test(`close releases history ownership after ${stage} fails`, async t => {
+    const f = await fixture();
+    try {
+        await f.owned.persist();
+        if (stage === 'persist') t.mock.method(f.owned, 'persist', async () => { throw Error(stage); });
+        else t.mock.method(f.owned.wakeupStore, 'saveAll', async () => { throw Error(stage); });
+        await assert.rejects(f.runtime.close(), new RegExp(stage));
+        assert.ok(f.runtime.ownershipReleased);
+        const next = new EditorConversationStore(f.data.cwd, f.data.conversationId);
+        await next.acquire();
+        try { assert.equal((await next.load()).conversationId, f.data.conversationId); } finally { await next.release(); }
+    } finally { await f.close().catch(() => {}); }
+});
 
 /** Remote question replies share the local pending request and await the original adapter's confirmed write. */
 test('parallel AskUserQuestion accepts remote selections once and closes the local dialog', async () => {
@@ -322,6 +337,47 @@ test('late nonempty patches preserve completed pending state and another convers
         assert.equal(f.posted.at(-1).pending, false); assert.equal(f.button.textContent, '↑');
         assert.equal(other.owned.busy, true); assert.equal(other.button.textContent, '■');
     } finally { await f.close(); await other.close(); }
+});
+
+/** A successful explicitly detached shell may outlive the chat. A CLI result, not text or the launch receipt, ends the foreground turn. */
+test('a detached sandbox server does not keep the composer on Stop after the CLI result', async () => {
+    const f = await fixture();
+    try {
+        await f.snapshot(['server', 'worker']);
+        await f.feed({type:'assistant',message:{content:[{type:'tool_use',name:'Bash',id:'launch',input:{run_in_background:true}}]}});
+        await f.feed({type:'user',session_id:f.data.cliSessionId,message:{content:[{type:'tool_result',tool_use_id:'launch',content:'Command running in background with ID: server. Output is being written to: /fixture/output'}]}});
+        await f.feed({type:'message_stop'});
+        assert.equal(f.button.textContent,'■');
+        await f.result(); assert.equal(f.button.textContent,'■', 'unrelated background work still blocks');
+        await f.feed({type:'system',subtype:'task_notification',task_id:'worker',status:'completed',session_id:randomUUID()});
+        assert.equal(f.button.textContent,'■');
+        await f.feed({type:'system',subtype:'task_notification',task_id:'worker',status:'completed',session_id:f.data.cliSessionId});
+        assert.equal(f.button.textContent,'↑'); assert.equal(f.runtime.remoteRunID(),'');
+        assert.equal(f.owned.background.has('server'),true,'unlocking input is not a task exit');
+        f.begin(); await f.snapshot(['server']); await f.result(); assert.equal(f.button.textContent,'↑');
+        f.begin(); f.owned.remoteCommand='remote-turn'; await f.result();
+        assert.equal(f.button.textContent,'■'); assert.equal(f.runtime.remoteOutcome,undefined);
+        await f.feed({type:'system',subtype:'task_notification',task_id:'server',status:'stopped',session_id:f.data.cliSessionId});
+        assert.equal(f.button.textContent,'↑'); assert.equal(f.owned.detachedShells.size,0);
+    } finally { await f.close(); }
+});
+
+/** Only a successful paired background Bash receipt can exempt that shell from local foreground completion. */
+test('background launch metadata cannot release a different call or an unsuccessful launch', async () => {
+    const f = await fixture();
+    try {
+        await f.snapshot(['server']);
+        for (const [tool, explicit, error, paired] of [['Bash',false,false,true],['Read',true,false,true],['Bash',true,true,true],['Bash',true,false,false]] as const) {
+            const id = randomUUID();
+            await f.feed({type:'tool_use',name:tool,id,input:{run_in_background:explicit}});
+            await f.feed({type:'user',tool_use_result:{backgroundTaskId:'server'},message:{content:[{type:'tool_result',is_error:error,tool_use_id:paired?id:'other',content:'ok'}]}});
+            assert.equal(f.owned.detachedShells.size,0);
+        }
+        await f.result(); assert.equal(f.button.textContent,'■');
+        await f.feed({type:'tool_use',name:'Bash',id:'owned',input:{run_in_background:true}});
+        await f.feed({type:'user',tool_use_result:{backgroundTaskId:'server'},message:{content:[{type:'tool_result',tool_use_id:'owned',content:'ok'}]}});
+        assert.equal(f.button.textContent,'↑');
+    } finally { await f.close(); }
 });
 
 /** Completion still waits for actual background work, explicit CLI result and owned relay drain. */

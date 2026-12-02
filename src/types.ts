@@ -242,6 +242,8 @@ export type WebviewMessage =
                     providerApiKeys?: Record<string, string>;
                 };
       }
+    /** Save the provider editor only; unlike bulk model edits this can trigger model discovery. */
+    | { type: 'saveProvider'; payload: { provider: ProviderConfigWithoutSecrets; apiKey?: string } }
     | { type: 'fetchProviderModels'; payload: { providerId: string } }
     | { type: 'showInfo'; payload: { message: string } }
     | { type: 'openUrl'; payload: { url: string } };
@@ -257,6 +259,7 @@ export interface AdItem {
 /** 扩展宿主发给 Webview 的消息。 */
 export type ExtensionMessage =
     | { type: 'state'; payload: ConfigViewState }
+    | { type: 'providerFetch'; payload: { id:string; revision:number; phase:'loading'|'failed'|'updated'; saved:boolean; detail?:string; count?:number; at?:number } }
     | { type: 'toast'; payload: { level: ToastLevel; message: string } }
     | { type: 'ad'; payload: AdItem | null }
     | { type: 'cli/update'; payload: import('./setup/controller').CliUpdateState };

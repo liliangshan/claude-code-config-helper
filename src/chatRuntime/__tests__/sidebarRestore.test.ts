@@ -15,6 +15,21 @@ const { ChatCliSessionStore } = require('../../chat/cli/sessionStore') as typeof
 const { ChatViewHost } = require('../../chat/chatViewHost') as typeof import('../../chat/chatViewHost');
 const { routes } = require('../routeState') as typeof import('../routeState');
 
+test('a refused sidebar send reports only its own draft receipt without appending or writing to a CLI', async () => {
+    const gate = require('../../setup/gate') as typeof import('../../setup/gate');
+    const posted: any[] = [];
+    runtime.setChatViewHost({ postMessage: async (message: unknown) => { posted.push(message); return true; } } as ChatViewHostInstance);
+    messages.configureWebviewMessages({ cancelPendingResend: () => {} } as any);
+    const before = sessions.chatSessionState.messages.length;
+    gate.setCliUpdateInProgress(true);
+    try {
+        await assert.rejects(messages.handleChatWebviewMessage({type:'user/send',text:'fixture',submissionId:'draft-1'}), /未发送/);
+        assert.deepEqual(posted, [{type:'composer/sendReceipt',submissionId:'draft-1',accepted:false}]);
+        assert.equal(sessions.chatSessionState.messages.length, before);
+    } finally { gate.setCliUpdateInProgress(false); runtime.setChatViewHost(undefined); }
+});
+type ChatViewHostInstance = InstanceType<typeof ChatViewHost>;
+
 test('empty cache reloads native history and manual resume persists identity before another reload', async t => {
     const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'sidebar-restore-'));
     const configDir = path.join(cwd, 'private-config'); const sid = randomUUID(); const second = randomUUID();
@@ -73,6 +88,19 @@ test('empty cache reloads native history and manual resume persists identity bef
         const stale = state.get('claudeRouter.chat.session.v1'); stale.sessionId = sid;
         sessions.restorePersistedChatSession(); await sessions.ensureSidebarHistoryRestored();
         assert.equal(sessions.chatSessionState.sessionId, second, 'Native resume identity wins over an unrelated message cache');
+        const preserved = state.get('claudeRouter.chat.session.v1');
+        routes.normal.sessionId = ''; routes.taskFlow.sessionId = '';
+        const missing = randomUUID(); await store.writeSessionId(cwd, missing);
+        for (const unavailable of ['missing', 'empty']) {
+            if (unavailable === 'empty') await fs.writeFile(path.join(directory, `${missing}.jsonl`), '{}\n');
+            await sessions.ensureSidebarHistoryRestored();
+            assert.equal(state.get('claudeRouter.chat.session.v1'), preserved);
+            assert.equal(sessions.chatSessionState.sessionId, second);
+            assert.equal(sessions.chatSessionState.messages.length, 2);
+        }
+        assert.throws(() => lifecycle.resolveMainResumeId(cwd, missing, preserved));
+        assert.equal(lifecycle.resolveMainResumeId(cwd, undefined, preserved), second);
+        assert.throws(() => lifecycle.resolveMainResumeId('/other-workspace', undefined, preserved));
     } finally {
         sessions.chatSessionState.messages = []; sessions.chatSessionState.sessionId = undefined; sessions.chatSessionState.cwd = undefined;
         routes.normal.sessionId = ''; routes.taskFlow.sessionId = '';

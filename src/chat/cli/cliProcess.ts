@@ -260,6 +260,13 @@ export class CliProcess implements vscode.Disposable {
         return !!this.child && !this.child.killed && this.status === 'running';
     }
 
+    /** Bind a fresh process to its own first init, so its second turn need not stop and re-spawn it. */
+    public bindInitialSession(cwd: string, sessionId: string): void {
+        if (sessionId && this.isRunning() && this.currentConfig?.cwd === cwd && !this.currentConfig.resumeSessionId) {
+            this.currentConfig = { ...this.currentConfig, resumeSessionId: sessionId };
+        }
+    }
+
     /**
      * 判断当前运行中的 CLI 是否已经使用同一份启动配置。
      *
@@ -299,6 +306,7 @@ export class CliProcess implements vscode.Disposable {
         return left.cliPath === right.cliPath &&
             left.cwd === right.cwd &&
             left.transport === right.transport &&
+            left.permissionMode === right.permissionMode &&
             (left.model ?? '') === (right.model ?? '') &&
             (left.resumeSessionId ?? '') === (right.resumeSessionId ?? '') &&
             (left.appendSystemPrompt ?? '') === (right.appendSystemPrompt ?? '') &&

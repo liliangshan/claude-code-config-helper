@@ -48,6 +48,35 @@ test('thousands of collapsed tools never construct output until each explicit ex
     assert.match(source, /node\.ensureToolBody\(\)/);
 });
 
+test('sidebar send waits for the matching CLI receipt and never clears intervening edits', () => {
+    class TextArea { value = 'fixture'; }
+    const input = new TextArea(), file = {path:'fixture.png',source:'manual'};
+    const state = {attachments:[file],chatRunning:false,backendRunning:false};
+    const frames: {submissionId:string}[] = [];
+    const vm = { composerEl:input, HTMLTextAreaElement:TextArea, composerState:state,
+        document:{body:{classList:{contains:()=>true}}}, crypto:{randomUUID:()=>String(frames.length+1)},
+        post:(message:{submissionId:string})=>frames.push(message),setChatRunning:(v:boolean)=>{state.chatRunning=v;},renderAttachments(){}, autoResizeComposer(){} };
+    const harness = runInNewContext('let pendingSidebarSend, composerRevision=0, scrollAfterNextPendingAssistant=false;'+extract('settleSidebarSend')+extract('sendComposerText')+
+        '\n({send:sendComposerText, receipt:settleSidebarSend, edit:()=>composerRevision++});',vm);
+    harness.send(); harness.send(); assert.equal(frames.length,1); assert.equal(input.value,'fixture');
+    harness.receipt({submissionId:'stale',accepted:true}); assert.equal(input.value,'fixture');
+    harness.receipt({submissionId:'1',accepted:false}); assert.equal(input.value,'fixture'); assert.equal(state.attachments[0],file); assert.equal(state.chatRunning,false);
+    harness.send(); harness.edit(); input.value='new draft'; harness.receipt({submissionId:'2',accepted:true}); assert.equal(input.value,'new draft');
+    state.chatRunning=false; harness.send(); harness.receipt({submissionId:'3',accepted:true}); assert.equal(input.value,''); assert.equal(state.attachments.length,0);
+});
+
+/** A batched patch may arrive on either side of the end of a turn; bubble state never overrules host state. */
+test('late pending and finished patches cannot flip a host-confirmed composer state', () => {
+    const state = {chatRunning:false,backendRunning:false,hasHostRunningState:false};
+    const hostCase = source.slice(source.indexOf("case 'chat/running':"), source.indexOf("case 'route/changed':", source.indexOf("case 'chat/running':")));
+    const controls = runInNewContext(extract('setChatPendingFromMessage')+
+        `\n({ patch:setChatPendingFromMessage, host:(running)=>{const message={running};switch('chat/running'){${hostCase}}} });`,
+        {composerState:state,setChatRunning:(running:boolean)=>{state.chatRunning=running;}});
+    controls.host(true); controls.patch(false); assert.equal(state.chatRunning,true);
+    controls.host(false); controls.patch(true); assert.equal(state.chatRunning,false);
+    controls.host(true); assert.equal(state.chatRunning,true);
+});
+
 test('duplicate initialization skips the deep copy and history navigation keeps running/recovery untouched', () => {
     const start = source.indexOf("            case 'session/init':"), end = source.indexOf("            case 'request/usage':", start);
     const block = source.slice(start + "            case 'session/init':".length, end);

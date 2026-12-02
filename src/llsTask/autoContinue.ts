@@ -14,9 +14,10 @@ import type { LlsTaskService } from './service';
  * 解决"非外部 Claude Code 扩展环境下命令不存在 / 焦点抢不到"的问题。
  *
  * @param text 续推提示词文本。
+ * @param isCurrent 投递前再次检查取消、任务完成和 CLI 是否已被另一回合占用。
  * @returns 提交完成 Promise。
  */
-export type AutoContinueSubmitter = (text: string) => Promise<void>;
+export type AutoContinueSubmitter = (text: string, isCurrent: () => boolean) => Promise<void>;
 
 /**
  * 自动续推提交前的异步回调。
@@ -156,12 +157,14 @@ export class AutoContinueScheduler {
     /** 空闲看门狗延时定时器句柄。 */
     private static idleWatchdogTimer: NodeJS.Timeout | undefined;
 
+    /** Version of a fired timer still waiting for the result, model preparation or input delivery. */
+    private static runningVersion?: number;
+
     /**
-     * 创建自动续推调度器。
-     *
      * @param service 任务流服务，用于读取快照与构造继续推进提示。
+     * @param currentTurn Outstanding main CLI result; reset or failed delivery resolves false.
      */
-    public constructor(private readonly service: LlsTaskService) {}
+    public constructor(private readonly service: LlsTaskService, private readonly currentTurn?: () => Promise<boolean> | undefined) {}
 
     /**
      * 判断调度器当前是否「手里有活」，即任务流正在被自动推进。
@@ -180,6 +183,7 @@ export class AutoContinueScheduler {
             AutoContinueScheduler.timer
             || AutoContinueScheduler.idleWatchdogTimer
             || AutoContinueScheduler.idleWatchdogPending
+            || AutoContinueScheduler.runningVersion === AutoContinueScheduler.version
         );
     }
 
@@ -277,7 +281,7 @@ export class AutoContinueScheduler {
                 Logger.info('[LlsTask][AutoContinue] 空闲看门狗到点:任务流已完成或不存在,跳过续推');
                 return;
             }
-            Logger.info('[LlsTask][AutoContinue] 空闲看门狗到点:30 秒内无新请求,CLI 已停,兜底续推');
+            Logger.info('[LlsTask][AutoContinue] 30 秒内无新请求，登记兜底续推；仍须等待 CLI 整轮 result');
             this.schedule();
         }, IDLE_WATCHDOG_DELAY_MS);
     }
@@ -338,6 +342,7 @@ export class AutoContinueScheduler {
      */
     public cancel(reason = '未指定原因'): void {
         AutoContinueScheduler.deferredByRecovery = false;
+        this.notifyRequestStarted(); // Invalidate the 30s watchdog too (including manual stop before it fires).
         AutoContinueScheduler.version += 1;
         if (AutoContinueScheduler.timer) {
             clearTimeout(AutoContinueScheduler.timer);
@@ -381,22 +386,27 @@ export class AutoContinueScheduler {
     private async runIfCurrent(expectedVersion: number): Promise<void> {
         if (expectedVersion !== AutoContinueScheduler.version) return;
         AutoContinueScheduler.timer = undefined;
-        if (this.deferForRecovery()) return;
-        let prompt = this.resolvePromptForCurrentKind();
-        if (!prompt) return;
-        const submitter = AutoContinueScheduler.submitter;
-        const beforeSubmit = AutoContinueScheduler.beforeSubmit;
+        const eligible = () => expectedVersion === AutoContinueScheduler.version && !this.deferForRecovery()
+            && this.service.hasActiveWorkflow() && !this.service.isWorkflowCompleted();
+        if (!eligible()) return;
+        AutoContinueScheduler.runningVersion = expectedVersion;
         try {
-            if (beforeSubmit) {
-                Logger.info('[LlsTask][AutoContinue] 执行续推提交前回调');
-                await beforeSubmit();
+            const turn = this.currentTurn?.();
+            if (turn) {
+                Logger.info('[LlsTask][AutoContinue] 仍在等待 CLI result，暂不投递续推');
+                if (!await turn) return; // Reset, cancellation or failed stdin is not a successful handoff.
             }
-            if (expectedVersion !== AutoContinueScheduler.version || this.deferForRecovery()) return;
-            prompt = this.resolvePromptForCurrentKind();
+            const canSend = () => eligible() && !this.currentTurn?.();
+            if (!canSend()) return;
+            const beforeSubmit = AutoContinueScheduler.beforeSubmit;
+            if (beforeSubmit) await beforeSubmit();
+            if (!canSend()) return;
+            const prompt = this.resolvePromptForCurrentKind();
             if (!prompt) return;
+            const submitter = AutoContinueScheduler.submitter;
             if (submitter) {
                 Logger.info(`[LlsTask][AutoContinue] 通过 submitter 提交续推消息，长度=${prompt.length}`);
-                await submitter(prompt);
+                await submitter(prompt, canSend);
             } else {
                 Logger.info(`[LlsTask][AutoContinue] 无 submitter，回退到剪贴板续推，长度=${prompt.length}`);
                 await pasteToClaudeCode(prompt, { autoSubmit: true });
@@ -404,6 +414,8 @@ export class AutoContinueScheduler {
         } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
             Logger.error('[LlsTask][AutoContinue] 自动续推失败：' + message);
+        } finally {
+            if (AutoContinueScheduler.runningVersion === expectedVersion) AutoContinueScheduler.runningVersion = undefined;
         }
     }
 

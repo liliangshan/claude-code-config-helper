@@ -22,6 +22,7 @@
     let modalState = null;
 
     /** @type {Set<string>} 默认隐藏模型列表，用户点击查看模型后记录展开的 provider id。 */
+    const providerFetch = new Map();
     const expandedProviderIds = new Set();
 
     /**
@@ -835,6 +836,58 @@
 
     Object.entries({en:'Remote workspace','zh-cn':'远程工作区','zh-tw':'遠端工作區',ja:'リモートワークスペース',ko:'원격 작업 공간',fr:'Espace distant',de:'Remote-Arbeitsbereich'}).forEach(([language,label]) => { translations[language].remoteWorkspace = label; });
 
+    Object.entries({
+    "zh-cn": {
+        "fetchSaved": "配置已保存",
+        "fetchBusy": "正在获取模型…",
+        "fetchFailed": "模型列表未更新，已保留原列表",
+        "fetchUpdated": "已更新 {count} 个模型",
+        "fetchRetry": "重试获取"
+    },
+    "zh-tw": {
+        "fetchSaved": "設定已儲存",
+        "fetchBusy": "正在取得模型…",
+        "fetchFailed": "模型清單未更新，已保留原清單",
+        "fetchUpdated": "已更新 {count} 個模型",
+        "fetchRetry": "重新取得"
+    },
+    "en": {
+        "fetchSaved": "Configuration saved",
+        "fetchBusy": "Fetching models…",
+        "fetchFailed": "Could not update models. Previous list retained.",
+        "fetchUpdated": "Updated {count} models",
+        "fetchRetry": "Retry fetch"
+    },
+    "ja": {
+        "fetchSaved": "設定を保存しました",
+        "fetchBusy": "モデルを取得中…",
+        "fetchFailed": "更新できません。以前の一覧を保持しました",
+        "fetchUpdated": "{count} 件のモデルを更新",
+        "fetchRetry": "再取得"
+    },
+    "ko": {
+        "fetchSaved": "설정 저장됨",
+        "fetchBusy": "모델 가져오는 중…",
+        "fetchFailed": "업데이트 실패. 이전 목록을 유지합니다.",
+        "fetchUpdated": "모델 {count}개 업데이트",
+        "fetchRetry": "다시 가져오기"
+    },
+    "fr": {
+        "fetchSaved": "Configuration enregistrée",
+        "fetchBusy": "Récupération des modèles…",
+        "fetchFailed": "Échec de la mise à jour. Liste précédente conservée.",
+        "fetchUpdated": "{count} modèles à jour",
+        "fetchRetry": "Réessayer"
+    },
+    "de": {
+        "fetchSaved": "Konfiguration gespeichert",
+        "fetchBusy": "Modelle werden geladen…",
+        "fetchFailed": "Aktualisierung fehlgeschlagen. Alte Liste beibehalten.",
+        "fetchUpdated": "{count} Modelle aktualisiert",
+        "fetchRetry": "Erneut abrufen"
+    }
+}).forEach(([lang,labels])=>Object.assign(translations[lang],labels));
+
     /** 读取翻译文案，缺失时回落英文，再回落 key 本身。 */
     function t(key) {
         return translations[currentLanguage]?.[key] || translations.en[key] || key;
@@ -1235,6 +1288,10 @@
 
     /** 渲染单个提供商卡片，密钥仅展示宿主提供的脱敏值。 */
     function renderProvider(provider) {
+        const last = providerFetch.get(provider.id);
+        const status = last?.revision === provider.updatedAt && provider.enabled && provider.autoFetchModels ? last : null;
+        const fetching = status?.phase === 'loading';
+        const note = !status ? '' : (status.saved ? t('fetchSaved') + ' · ' : '') + (fetching ? t('fetchBusy') : status.phase === 'failed' ? t('fetchFailed') + (status.detail ? ' · ' + status.detail : '') : tf('fetchUpdated',{count:String(status.count)}) + ' · ' + new Date(status.at).toLocaleTimeString(currentLanguage));
         return `
             <article class="provider-card" data-provider-id="${text(provider.id)}">
                 <div class="provider-head">
@@ -1244,11 +1301,12 @@
                             ${renderSwitch('js-provider-enabled', provider.enabled, t('enableProvider'))}
                         </div>
                         <div class="provider-meta">${text(provider.baseUrl || t('baseUrlNotConfigured'))} · ${text(provider.apiType)} · ${text(providerKeyLabel(provider))}</div>
+                        <div class="provider-meta" role="status">${text(note)}</div>
                     </div>
                     <div class="card-actions">
                         <button class="secondary js-edit-provider">${t('edit')}</button>
                         <button class="secondary js-toggle-models">${expandedProviderIds.has(provider.id) ? t('hideModels') : tf('viewModels', { count: String((provider.models || []).length) })}</button>
-                        <button class="secondary ${provider.autoFetchModels ? 'js-fetch-models' : 'js-add-model'}">${provider.autoFetchModels ? t('fetchModels') : t('addModel')}</button>
+                        <button class="secondary ${provider.autoFetchModels ? 'js-fetch-models' : 'js-add-model'}" ${fetching ? 'disabled' : ''}>${provider.autoFetchModels ? t(status?.phase === 'failed' ? 'fetchRetry' : 'fetchModels') : t('addModel')}</button>
                         <button class="danger js-delete-provider">${t('delete')}</button>
                     </div>
                 </div>
@@ -1316,7 +1374,7 @@
                         <div class="field full"><label>BaseURL</label><input id="provider-base-url" value="${text(provider.baseUrl)}" /></div>
                         <div class="field full"><label>${t('apiKeyKeepSaved')}</label><input id="provider-api-key" type="password" placeholder="${provider.hasApiKey ? t('apiKeySavedPlaceholder') : t('apiKeyPlaceholder')}" /></div>
                         <div class="field"><label>${t('apiType')}</label><select id="provider-api-type">
-                            ${['openai-compatible', 'anthropic', 'v1-response'].map((item) => `<option value="${item}" ${provider.apiType === item ? 'selected' : ''}>${item}</option>`).join('')}
+                            ${[['openai-compatible', 'Chat Completions'], ['anthropic', 'Messages'], ['v1-response', 'Responses']].map(([value, label]) => `<option value="${value}" ${provider.apiType === value ? 'selected' : ''}>${label} (${value})</option>`).join('')}
                         </select></div>
                         <div class="field"><label>${t('authMode')}</label><select id="provider-auth-mode">
                             ${['api_key', 'auth_token', 'none'].map((item) => `<option value="${item}" ${provider.authMode === item ? 'selected' : ''}>${item}</option>`).join('')}
@@ -1439,6 +1497,10 @@
         byId('btn-rename-claude-settings', (el) => el.addEventListener('click', requestRenameClaudeSettings));
         byId('btn-new-provider', (el) => el.addEventListener('click', () => openProviderModal()));
         byId('btn-cancel-modal', (el) => el.addEventListener('click', closeModal));
+        byId('provider-api-type', (el) => el.addEventListener('change', () => {
+            // Apply the protocol default only on an explicit protocol change. Opening the editor preserves saved overrides.
+            document.getElementById('provider-auth-mode').value = defaultAuthMode(el.value);
+        }));
         byId('btn-save-provider', (el) => el.addEventListener('click', saveProviderFromModal));
         byId('btn-save-model', (el) => el.addEventListener('click', saveModelFromModal));
         byId('model-explicit-cache', (el) => {
@@ -1563,10 +1625,9 @@
 
     /** 从模态框保存提供商。 */
     function saveProviderFromModal() {
-        const providers = clone(state.providers);
-        const id = modalState.provider?.id || createId('provider');
-        const existing = providers.find((item) => item.id === id);
-        const provider = existing || createDefaultProvider(id);
+        const existing = modalState.provider;
+        const id = existing?.id || createId('provider');
+        const provider = existing ? clone(existing) : createDefaultProvider(id);
         provider.name = document.getElementById('provider-name').value.trim() || id;
         provider.baseUrl = document.getElementById('provider-base-url').value.trim();
         provider.apiType = document.getElementById('provider-api-type').value;
@@ -1574,11 +1635,10 @@
         provider.enabled = document.getElementById('provider-enabled').checked;
         provider.autoFetchModels = document.getElementById('provider-autofetch').checked;
         provider.updatedAt = Date.now();
-        if (!existing) providers.push(provider);
-        const apiKey = document.getElementById('provider-api-key').value;
-        const providerApiKeys = apiKey && apiKey.trim() ? { [id]: apiKey.trim() } : undefined;
+        const apiKey = document.getElementById('provider-api-key').value.trim();
+        if (provider.enabled && provider.autoFetchModels) expandedProviderIds.add(id);
         modalState = null;
-        post('saveProviders', { providers, providerApiKeys });
+        post('saveProvider', { provider, ...(apiKey ? { apiKey } : {}) });
     }
 
     /** 从模态框保存模型。 */
@@ -1673,21 +1733,27 @@
         return findProvider(providerId)?.models?.find((item) => item.modelId === modelId);
     }
 
+    /** Choose the suggested credential header without changing an already saved explicit selection. */
+    function defaultAuthMode(apiType) {
+        return apiType === 'anthropic' ? 'api_key' : 'auth_token';
+    }
+
     /** 创建默认提供商配置。 */
     function createDefaultProvider(id) {
         const now = Date.now();
+        const apiType = 'openai-compatible';
         return {
             id: id || createId('provider'),
             name: '',
             baseUrl: '',
-            apiType: 'openai-compatible',
+            apiType,
             models: [],
             enabled: true,
             autoFetchModels: true,
             createdAt: now,
             updatedAt: now,
             hasApiKey: false,
-            authMode: 'api_key',
+            authMode: defaultAuthMode(apiType),
             customHeaders: []
         };
     }
@@ -1739,7 +1805,11 @@
             providersOnly = message.providersOnly === true;
             configuredLanguage = state.configuredLanguage || 'auto';
             currentLanguage = state.resolvedLanguage || 'en';
-            render();
+            // A background model refresh may finish while another form is open. Keep unsaved fields intact.
+            if (!modalState) render();
+        } else if (message.type === 'providerFetch') {
+            providerFetch.set(message.payload.id,message.payload);
+            if (state && !modalState) render();
         } else if (message.type === 'toast') {
             showToast(message.payload.level, message.payload.message);
         } else if (message.type === 'ad') {

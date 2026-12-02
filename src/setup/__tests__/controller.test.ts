@@ -198,6 +198,45 @@ test('step three saves reasoning and optional models to the workspace without st
     assert.equal(controller.snapshot().completed, false);
 });
 
+/** Finish is the only commit point for the optional CLI mode; a failed, stale or untrusted change cannot open a chat. */
+test('finish validates and commits an explicit permission choice before opening chat, without replacing inherited modes', async t => {
+    const { ChatCliConfigService } = await import('../../chat/cli/cliConfig');
+    const probe = require('../../chat/cli/nativeCompactionProbe');
+    t.mock.method(probe, 'probeCliVersion', async () => '2.1.311');
+    const writes: string[] = []; let mode: import('../../chat/cli/types').ChatCliPermissionMode = 'plan', failWrite = false;
+    t.mock.method(ChatCliConfigService.prototype, 'getConfig', () => ({permissionMode:mode} as any));
+    t.mock.method(vscode.workspace, 'getConfiguration', () => ({update: async (key: string, value: typeof mode, target: number) => {
+        assert.equal(key, 'chat.permissionMode'); assert.equal(target, vscode.ConfigurationTarget.Workspace);
+        if (failWrite) throw Error('workspace is read-only');
+        writes.push(`save:${value}`); mode = value;
+    }}));
+    const markers = new Map<string, unknown>();
+    const context = { subscriptions: [], workspaceState: {get: () => true}, globalState: {
+        get: (key: string) => markers.get(key), update: async (key: string, value: unknown) => { markers.set(key,value); }
+    }} as unknown as import('vscode').ExtensionContext;
+    const manager = { onDidChange: () => ({dispose(){}}), notifyChanged(){}, getCurrentModel:()=>({providerId:'p',modelId:'m'}),
+        getProvider:()=>({enabled:true}), getProviderModel:()=>({enabled:true}), isModelEnabled:()=>true, getChatCliPath:()=>'/fixture/cli'
+    } as unknown as import('../../configManager').ConfigManager;
+    Object.assign(vscode.commands,{executeCommand:async (command:string)=>{if(command==='claudeRouter.chat.open') writes.push(`open:${mode}`);}});
+    const controller = new SetupController(context,manager); const internal = controller as any;
+    const select = {type:'finish',permissionMode:'bypassPermissions',previousPermissionMode:'plan'};
+    try {
+        Object.assign(vscode.workspace,{isTrusted:true});
+        await assert.rejects(internal.receive(select), /preceding setup/);
+        internal.state.lastStep=3; internal.state.cli={path:'/fixture/cli',version:'2.1.311',source:'external',verifiedAt:1};
+        Object.assign(vscode.workspace,{isTrusted:false}); await assert.rejects(internal.receive(select),/Trust this workspace/);
+        Object.assign(vscode.workspace,{isTrusted:true});
+        await assert.rejects(internal.receive({...select,permissionMode:'unknown'}),/Invalid setup permission/);
+        await assert.rejects(internal.receive({...select,previousPermissionMode:'auto'}),/permission mode changed/);
+        failWrite=true; await assert.rejects(internal.receive(select),/workspace is read-only/); failWrite=false;
+        assert.equal(controller.completed(),false); assert.deepEqual(writes,[]);
+        await internal.receive({type:'finish'}); assert.deepEqual(writes,['open:plan']);
+        await internal.receive(select); assert.deepEqual(writes.slice(-2),['save:bypassPermissions','open:bypassPermissions']);
+        await internal.receive({type:'finish',permissionMode:'acceptEdits',previousPermissionMode:'bypassPermissions'});
+        assert.deepEqual(writes.slice(-2),['save:acceptEdits','open:acceptEdits']);
+    } finally { (await import('../gate')).setSetupChecker(async()=>true); for (const sub of context.subscriptions) sub.dispose(); }
+});
+
 test('embedded supplier manager reuses CRUD without replacing the wizard or accepting unrelated commands', async () => {
     const { ConfigWebviewController } = await import('../../views/configView');
     let listener!: (message: any) => void; const posted: any[] = []; const saved: unknown[] = [];

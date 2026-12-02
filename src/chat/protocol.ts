@@ -340,6 +340,7 @@ export type ExtensionToWebview =
     | { type: 'chat/running'; running: boolean; route?: ChatRoute }
     | { type: 'cli/status'; status: 'idle' | 'running' | 'exited' | 'error'; detail?: string }
     | { type: 'toast'; level: 'info' | 'success' | 'warn' | 'error'; text: string }
+    | { type: 'composer/sendReceipt'; submissionId: string; accepted: boolean }
     | { type: 'composer/fill'; text: string; focus?: boolean }
     | { type: 'composer/defaultAttachment'; attachment?: ChatComposerAttachment; path?: string; name?: string }
     | { type: 'composer/addAttachments'; attachments: ChatComposerAttachment[]; focus?: boolean }
@@ -347,7 +348,8 @@ export type ExtensionToWebview =
     | { type: 'composer/replaceAttachment'; clientId: string; attachment: ChatComposerAttachment; focus?: boolean }
     /** Close only the consumed/invalidated local question after another view answers or the CLI changes. */
     | { type: 'askUser/closed'; requestId: string }
-    | { type: 'permissionMode/current'; mode: ChatQuickPermissionMode }
+    | { type: 'permissionMode/current'; mode: import('./cli/types').ChatCliPermissionMode }
+    | { type: 'permissionMode/applied'; mode: ChatQuickPermissionMode }
     | { type: 'reasoningEffort/current'; effort: 'auto' | 'low' | 'medium' | 'high' | 'xhigh' }
     | { type: 'cacheTtl/current'; ttl: ChatCacheTtlOption }
     | { type: 'subagents/current'; enabled: boolean }
@@ -550,9 +552,10 @@ export interface LlsTaskSnapshotPayload {
 /** Webview 发送给扩展宿主的消息。 */
 export type WebviewToExtension =
     | import('../imageTools/types').ImageWebviewRequest
+    | { type: 'topAd/load' }
     | { type: 'webview/ready' }
     | { type: 'request/retry'; identity: import('../chatRuntime/requestRecovery').RecoveryIdentity }
-    | { type: 'user/send'; text: string; attachments?: ChatComposerAttachment[] }
+    | { type: 'user/send'; text: string; attachments?: ChatComposerAttachment[]; submissionId?: string }
     | { type: 'user/cancel' }
     | {
           /**
@@ -656,7 +659,7 @@ export type WebviewToExtension =
           /** 用户选择。 */
           choice: 'continue' | 'clear' | 'dismiss';
       }
-    | { type: 'file/open'; path: string; line?: number; endLine?: number }
+    | { type: 'file/open'; path: string; line?: number; endLine?: number; markdown?: boolean }
     | { type: 'cli/restart' }
     | { type: 'cli/restartOnly' }
     | { type: 'cli/selectPath' }

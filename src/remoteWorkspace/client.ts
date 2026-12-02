@@ -46,6 +46,11 @@ export function systemURL(value: string): string {
   u.pathname = "/workspace/";
   return u.href;
 }
+/** HTTP statuses for which a read or idempotent connection restore may be retried. */
+export function temporaryStatus(status?: number): boolean {
+  return status === 408 || status === 429 || (status !== undefined && status >= 500 && status < 600);
+}
+
 /** Execute a bounded JSON request without redirects, body logging or inherited third-party credentials. */
 export function remoteRequest<T>(
   base: string,
@@ -89,17 +94,11 @@ export function remoteRequest<T>(
           try {
             result = JSON.parse(Buffer.concat(chunks).toString("utf8"));
           } catch {
-            reject(new Error("INVALID_RESPONSE"));
-            return;
+            if ((res.statusCode ?? 500) < 300) { reject(new Error('INVALID_RESPONSE')); return; }
           }
           if ((res.statusCode ?? 500) >= 300) {
-            reject(
-              new Error(
-                typeof result.code === "string"
-                  ? result.code
-                  : "REMOTE_HTTP_" + res.statusCode,
-              ),
-            );
+            reject(Object.assign(new Error(typeof result?.code === 'string' ? result.code : 'REMOTE_HTTP_' + res.statusCode),
+              { statusCode: res.statusCode }));
             return;
           }
           resolve(result as T);

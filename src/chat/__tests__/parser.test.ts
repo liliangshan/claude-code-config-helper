@@ -23,6 +23,12 @@ test('scanFileRefs detects markdown links and plain paths', () => {
     assert.equal(segments[1].startColumn, 1);
 });
 
+test('file URL with Chinese and spaces yields one complete file tag, HTTPS yields none', () => {
+    for (const uri of ['file:///workspace/中文 演示.mp4', 'file:///workspace/%E4%B8%AD%E6%96%87%20demo.md']) {
+        assert.deepEqual(scanFileRefs(`[打开](${uri}) [网站](https://example.com/demo.mp4)`).map(ref => ref.filePath), [uri]);
+    }
+});
+
 test('scanFileRefs ignores unsafe uri links', () => {
     const segments = scanFileRefs('[bad](javascript:alert(1)) https://example.com/foo.ts src/safe.ts');
     assert.equal(segments.length, 1);

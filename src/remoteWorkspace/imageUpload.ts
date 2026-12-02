@@ -1,11 +1,11 @@
 /** @file Bounded generated-output upload to the existing authorized controller; never upload arbitrary files. */
 import * as http from 'node:http';
 import * as https from 'node:https';
-import { systemURL, type Account } from './client';
+import { systemURL, temporaryStatus, type Account } from './client';
 import { generatedDataUrl } from '../imageTools/outputSources';
 import type { RemoteImage } from './imageRecords';
 
-/** Upload verified inline output once, without redirects, provider calls, cookies or URL credentials. */
+/** Upload verified inline output without redirects or model calls. Only transport and transient HTTP failures are retryable. */
 export function uploadRemoteImage(account: Account, binding: { workspacePath: string; chatArea?: string; conversationId: string; target: string; targetVersion: number }, data: string, mimeType: string): Promise<RemoteImage> {
     if (!generatedDataUrl(data, mimeType)) return Promise.reject(new Error('IMAGE_OUTPUT_INVALID'));
     const url = new URL(`api/v1/computers/${encodeURIComponent(account.computer.id)}/images`, systemURL(account.base));
@@ -18,15 +18,18 @@ export function uploadRemoteImage(account: Account, binding: { workspacePath: st
         } }, response => {
             const chunks: Buffer[] = []; let size = 0;
             response.on('data', (chunk: Buffer) => { size += chunk.length; if (size > 16384) response.destroy(new Error('IMAGE_OUTPUT_INVALID')); else chunks.push(chunk); });
-            response.on('error', () => reject(new Error('IMAGE_OUTPUT_UNAVAILABLE')));
+            response.on('error', error => reject(new Error(error.message === 'IMAGE_OUTPUT_INVALID' ? 'IMAGE_OUTPUT_INVALID' : 'IMAGE_OUTPUT_UNAVAILABLE')));
             response.on('end', () => {
+                if (response.statusCode !== 200) {
+                    reject(new Error(temporaryStatus(response.statusCode) ? 'IMAGE_OUTPUT_UNAVAILABLE' : 'IMAGE_OUTPUT_INVALID'));
+                    return;
+                }
                 try {
-                    if (response.statusCode !== 200) throw new Error('upload');
                     const result = JSON.parse(Buffer.concat(chunks).toString('utf8'));
                     const source = new URL(result.src, account.base);
                     if (source.origin !== url.origin || !source.pathname.startsWith(`/workspace/api/v1/computers/${encodeURIComponent(account.computer.id)}/images/`) || result.mimeType !== mimeType) throw new Error('response');
                     resolve({ src: source.pathname + source.search, mimeType });
-                } catch { reject(new Error('IMAGE_OUTPUT_UNAVAILABLE')); }
+                } catch { reject(new Error('IMAGE_OUTPUT_INVALID')); }
             });
         });
         const deadline = setTimeout(() => request.destroy(new Error('IMAGE_OUTPUT_UNAVAILABLE')), 30000);

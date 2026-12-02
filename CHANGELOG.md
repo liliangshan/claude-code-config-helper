@@ -2,6 +2,78 @@
 
 All notable changes to this extension are documented in this file.
 
+## [3.2.113] - 2026-12-03
+
+### Changed
+
+- Chat and setup now share a seven-language access picker. Each of its two choices, Restricted access and Full access, has a title and a description of the permissions it grants. Opening the picker does not change existing settings.
+
+## [3.2.112] - 2026-12-03
+
+### Added
+
+- The last setup step lets you keep your current CLI permission mode or choose `acceptEdits` or `bypassPermissions` for this workspace before opening chat. The wizard explains how bypass mode affects local commands, file changes and tasks from a linked remote workspace; it does not enable remote access or grant administrator privileges. New installations still default to `acceptEdits`.
+
+## [3.2.111] - 2026-12-02
+
+### Added
+
+- Main, left and editor chats now show the same header ad as the website, loaded from its public `/ad.json` feed. A missing link leaves the image non-clickable; an unavailable image or feed leaves no empty space and does not delay chat startup.
+
+## [3.2.110] - 2026-12-02
+
+### Fixed
+
+- In a local independent chat, starting a shell service explicitly in the background no longer leaves the composer on Stop after the CLI returns its final result and the relay drains. The service keeps running. Other active tasks, remote commands and task workflows retain their completion checks.
+- A terminal CLI task notification now releases its matching background task. Late message updates no longer switch the send button back to Stop after the host confirms it is idle.
+
+## [3.2.109] - 2026-12-02
+
+### Fixed
+
+- Main chat keeps the displayed conversation when its saved CLI history is missing or unreadable. If the saved and active sessions disagree, sending stops with a prompt to select the intended conversation rather than continuing in the wrong one.
+- Sending a second message no longer restarts an otherwise unchanged CLI just because the first turn assigned a session ID.
+- The main chat composer now keeps text and attachments until the CLI confirms the write. A send rejected during a CLI update leaves the draft available for manual retry; a late receipt cannot clear newer edits.
+
+## [3.2.105] - 2026-11-26
+
+### Fixed
+
+- Remote Workspace now retries status registration after a network switch leaves an old connection temporarily holding the workspace. It resumes snapshots only after the controller reports this connection as the owner. No window reload or task resubmission is required.
+
+## [3.2.104] - 2026-11-24
+
+### Changed
+
+- A microphone icon next to Remote office previews upcoming voice-to-text input in the app and mini program. The icon is informational; it does not record audio or request microphone access in VS Code.
+
+## [3.2.103] - 2026-11-24
+
+### Documentation
+
+- Added Marketplace and VSIX installation steps, workspace trust troubleshooting, and a first-chat walkthrough in all seven README languages. Each section links to its matching illustrated installation guide.
+
+## [3.2.102] - 2026-11-24
+
+### Changed
+
+- The extension listing uses the new full-color icon. The Activity Bar and secondary chat sidebar use a matching monochrome icon that follows the VS Code theme.
+- The README now includes setup and usage instructions in seven languages.
+
+### Fixed
+
+- Task Flow waits for the CLI's final result before sending a continuation. A long-running tool no longer causes an extra send that can leave the chat stuck on the stop button after completion.
+- Legacy settings cleanup no longer copies workspace environment variables into global settings. A failed final save no longer leaves a stopped parallel chat holding its history lock.
+- Remote Office reconnects after temporary startup or handshake failures. Transient image upload failures retry the existing image without rerunning generation.
+- Chat file links now handle parentheses and encoded spaces consistently and preserve the owning remote workspace when opening a file.
+
+## [3.2.101] - 2026-11-23
+
+### Fixed
+
+- Local Markdown links in chat now open in the VS Code editor like file tags, including workspace-relative paths and `file://` URLs with Chinese characters or spaces. HTTPS links retain their usual behavior.
+- Local MP4 links and file tags now open in VS Code’s default media editor instead of the text editor.
+
 ## [3.2.100] - 2026-11-23
 
 ### Changed

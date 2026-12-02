@@ -119,10 +119,14 @@ test('command registration binds the shared help handler without requiring setup
     for (const disposable of context.subscriptions) disposable.dispose();
 });
 
-/** Public documentation stays English-only while retaining the website and optional MCP recommendations. */
-test('README is English-only and keeps the website and all five recommended MCP package links', () => {
+/** The public README provides working navigation in all seven languages and retains the optional MCP links. */
+test('README language links match their sections and retain the website and recommended MCP packages', () => {
     const readme = readFileSync(resolve(__dirname, '../../../README.md'), 'utf8');
-    assert.doesNotMatch(readme, /\p{Script=Han}/u);
+    const nav = readme.split('\n').find(line => line.startsWith('[English]'));
+    for (const language of ['English', '简体中文', '繁體中文', '日本語', '한국어', 'Français', 'Deutsch']) {
+        assert.ok(nav?.includes(`[${language}](#${language.toLowerCase()})`), language);
+        assert.ok(readme.split('\n').includes(`## ${language}`), language);
+    }
     assert.ok(readme.includes('**Website: [www.zhineng.dev](https://www.zhineng.dev/)**'));
     assert.ok(readme.includes('## Recommended MCP Tools'));
     for (const name of ['ssh', 'mysql', 'mssqlserver', 'redis', 'apidebug']) {

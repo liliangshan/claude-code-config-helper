@@ -10,6 +10,7 @@
  * 通过 {@link configureChatMessaging} 注入，避免反向 import 造成循环依赖。
  */
 import * as vscode from 'vscode';
+import { fileURLToPath } from 'node:url';
 import * as path from 'path';
 import * as os from 'os';
 
@@ -405,9 +406,15 @@ export function formatPathForPrompt(filePath: string): string {
  * @param filePath Webview 传回的相对或绝对文件路径。
  * @param line 可选 1-based 起始行号。
  * @param endLine 可选 1-based 结束行号。
+ * @param cwd 会话工作目录，未指定时按工作区根目录查找。
+ * @param markdown 仅 Markdown 链接按 URI 规则解码；普通文件名保留百分号。
  */
-export async function openWorkspaceFileReference(filePath: string, line?: number, endLine?: number): Promise<void> {
-    const uri = await resolveWorkspaceFileUri(filePath);
+export async function openWorkspaceFileReference(filePath: string, line?: number, endLine?: number, cwd?: string, markdown = false): Promise<void> {
+    const uri = await resolveWorkspaceFileUri(filePath, cwd, markdown);
+    if (path.extname(uri.fsPath).toLowerCase() === '.mp4') {
+        await vscode.commands.executeCommand('vscode.open', uri, { preview: true, viewColumn: vscode.ViewColumn.One });
+        return;
+    }
     const doc = await vscode.workspace.openTextDocument(uri);
     const selection = typeof line === 'number' && line > 0
         ? new vscode.Range(line - 1, 0, Math.max((endLine ?? line) - 1, line - 1), 0)
@@ -426,13 +433,14 @@ export async function openWorkspaceFileReference(filePath: string, line?: number
  * @returns 通过校验且存在的文件 URI。
  * @throws 路径危险、无 workspace、越界或文件不存在时抛出错误。
  */
-export async function resolveWorkspaceFileUri(filePath: string): Promise<vscode.Uri> {
+export async function resolveWorkspaceFileUri(filePath: string, cwd?: string, markdown = false): Promise<vscode.Uri> {
     if (!filePath || /^(?:javascript|command|data):/i.test(filePath)) {
         throw new Error('拒绝打开不安全的文件路径');
     }
-    const normalizedInput = filePath.replace(/\\/g, path.sep);
+    const localPath = /^file:\/\//i.test(filePath) ? fileURLToPath(filePath) : markdown ? decodeURIComponent(filePath) : filePath;
+    const normalizedInput = localPath.replace(/\\/g, path.sep);
     const folders = vscode.workspace.workspaceFolders;
-    const candidates = buildWorkspaceFileCandidates(normalizedInput, folders);
+    const candidates = buildWorkspaceFileCandidates(cwd ? path.resolve(cwd, normalizedInput) : normalizedInput, folders);
     if (!folders || folders.length === 0) {
         throw new Error('当前没有 workspace，无法校验文件引用');
     }
@@ -443,7 +451,7 @@ export async function resolveWorkspaceFileUri(filePath: string): Promise<vscode.
                 ? inputCandidate
                 : path.resolve(root, inputCandidate);
             if (!isPathInside(candidate, root)) continue;
-            const uri = vscode.Uri.file(candidate);
+            const uri = vscode.Uri.joinPath(folder.uri, ...path.relative(root, candidate).split(path.sep));
             try {
                 const stat = await vscode.workspace.fs.stat(uri);
                 if (stat.type === vscode.FileType.File) return uri;
@@ -525,16 +533,18 @@ const SEND_WAIT_COMPACTION_MAX_MS = 60 * 60_000;
  * @param text 即将发送的文本，用于识别压缩指令与重新登记看门狗。
  * @param hidden 是否为隐藏内部消息；隐藏消息不登记看门狗。
  */
-async function waitForCompactionBeforeSend(text: string, hidden: boolean): Promise<void> {
+async function waitForCompactionBeforeSend(text: string, hidden: boolean, signal?: AbortSignal): Promise<void> {
     if (text.trim() === CLAUDE_COMPACT_COMMAND) return;
     const service = getTokenBudgetServiceRef();
     if (!service) return;
     const sessionId = getSessionIdForRoute('normal');
     if (!sessionId || !service.isCompactionInFlight(sessionId)) return;
+    if (!hidden && signal) await requireDeps().showChatToast('info', '正在压缩上下文，本条消息尚未发给 CLI。可点击停止取消等待。');
     const startedAt = Date.now();
     Logger.info(`[compact] 压缩在途，暂缓发送新消息：session=${sessionId}`);
     let result: 'success' | 'failed' | 'timeout' | 'skipped' = 'timeout';
     while (Date.now() - startedAt < SEND_WAIT_COMPACTION_MAX_MS) {
+        signal?.throwIfAborted();
         result = await service.waitForCompactionSettled(sessionId, SEND_WAIT_COMPACTION_ROUND_MS);
         if (result !== 'timeout') break;
         if (!service.isCompactionInFlight(sessionId)) { result = 'skipped'; break; }
@@ -564,8 +574,9 @@ async function sendUserMessageToCliOwned(text: string, options: { composerInput?
     if ((await import('../setup/gate')).isCliUpdateInProgress()) throw new Error('CLI update in progress');
     // 压缩在途时先等它结束再发：任务流续推、自愈重发、超时 Continue 都走这里，
     // 若不拦截，新请求会与压缩摘要请求并发，压缩结果也可能被新一轮覆盖。
-    await waitForCompactionBeforeSend(text, options.hidden === true);
+    await waitForCompactionBeforeSend(text, options.hidden === true, options.signal);
     options.signal?.throwIfAborted();
+    if (options.isTargetCurrent && !options.isTargetCurrent()) throw new Error('Automatic notification target changed');
     if (options.recovery && getSessionIdForRoute('normal') !== options.recovery.sessionId) throw new Error('Recovery session changed');
     if (options.beforeSend) {
         await ensureChatCliStarted();
@@ -603,13 +614,13 @@ async function sendUserMessageToCliOwned(text: string, options: { composerInput?
         Logger.info(`发送消息到 ${route} Chat CLI：length=${outgoingText.length}, hidden=${hidden}, forceRoute=${options.forceRoute ?? ''}`);
         options.signal?.throwIfAborted();
         if (options.recovery && getSessionIdForRoute('normal') !== options.recovery.sessionId) throw new Error('Recovery session changed');
+        if (options.isTargetCurrent && !options.isTargetCurrent()) throw new Error('Automatic notification target changed');
         if (!options.recovery && text.trim() !== CLAUDE_COMPACT_COMMAND) {
             let cliInstanceId = recoveryAdapterIds.get(adapter);
             if (!cliInstanceId) { cliInstanceId = randomUUID(); recoveryAdapterIds.set(adapter, cliInstanceId); }
             const identity = beginRecoveryTurn({ sessionId: getSessionIdForRoute(cliRoute), cliInstanceId, route, originalPrompt: outgoingText, deliveryState: 'unknown' });
             bindRecoveryAdapter(adapter, identity);
         } else if (options.recovery) bindRecoveryAdapter(adapter, options.recovery);
-        if (options.isTargetCurrent && !options.isTargetCurrent()) throw new Error('Automatic notification target changed');
         noteCliTurn(1, options.composerInput);
         try {
             if (!options.recovery) {
@@ -618,7 +629,7 @@ async function sendUserMessageToCliOwned(text: string, options: { composerInput?
             }
             await adapter.sendUserMessage(outgoingText);
         } catch (error) {
-            noteCliTurn(-1);
+            noteCliTurn(-1, '', false);
             throw error;
         }
     } catch (err) {
@@ -647,11 +658,12 @@ export async function submitRecoveryMessage(context: Readonly<RecoveryContext>, 
  */
 export async function appendUserMessageAndSend(
     text: string,
-    options: { forceRoute?: ChatRoute } = {}
+    options: { forceRoute?: ChatRoute; isTargetCurrent?: () => boolean } = {}
 ): Promise<void> {
     await requireDeps().openBuiltInChat();
+    if (options.isTargetCurrent && !options.isTargetCurrent()) return;
     await appendLocalChatMessage('user', text);
-    await sendUserMessageToCli(text, { forceRoute: options.forceRoute });
+    await sendUserMessageToCli(text, options);
 }
 /**
  * 向 CLI 发送内部消息，不在内置 Chat 中追加用户气泡。

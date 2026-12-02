@@ -43,6 +43,8 @@ export interface CliLifecycleDeps {
     syncClaudeCliModelSettingsSafely: () => Promise<void>;
     /** Append a standalone maintenance notice; never stream it into the model's active reply. */
     appendRestartNotice: (text: string, kind?: 'markdown' | 'error') => Promise<void>;
+    /** Read the identity, not the contents, of the workspace-scoped transcript. */
+    getDisplayedHistory?: () => { cwd?: string; sessionId?: string };
     /** Identify the interrupted reply before waiting for the old CLI to exit. */
     getActiveAssistantId: () => string | undefined;
     /** Finish only the specified reply when provided, or the current one for ordinary completion. */
@@ -353,16 +355,26 @@ export async function startChatCliFromCurrentConfig(options: { forceRestart?: bo
     await startChatCliPair(options);
 }
 
-/**
- * 启动 normal Chat CLI 长连接并重建对应的 stream-json 适配器。
- *
- * 任务流模型复用 normal CLI（仅切换模型后重启），因此这里只维护 normal 一路。
- * 其 `--append-system-prompt` 来自 {@link ChatCliConfigService.getRoutedConfigsWithRelayEnv}
- * 的 dispatcher 默认文案或用户配置 `chat.dispatcher.appendSystemPrompt` 覆盖值。
- *
- * @param options.forceRestart 为 true 时即使配置未变也强制重启。
- * @throws Chat CLI 组件未初始化时抛出错误。
- */
+/** Choose an exact resume identity. Never quietly attach the displayed transcript to another CLI. */
+export function resolveMainResumeId(cwd: string, selected?: string, cache?: { cwd?: string; sessionId?: string }): string | undefined {
+    if (!cache?.sessionId) return selected;
+    if ((cache.cwd && cache.cwd !== cwd) || (selected && selected !== cache.sessionId)) {
+        throw new Error('当前 CLI 与显示的历史会话不一致，未发送。请从历史会话选择要继续的对话，或显式新建会话。');
+    }
+    if (selected) return selected;
+    if (cache.cwd !== cwd || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(cache.sessionId)) {
+        throw new Error('无法确认历史会话，未发送。请从历史列表恢复会话。');
+    }
+    return cache.sessionId;
+}
+
+/** Check the displayed session against the live route or project pointer before admitting input. */
+export async function mainResumeId(cwd: string): Promise<string | undefined> {
+    const stored = getSessionIdForRoute('normal') || await chatCliSessionStore?.readSessionId(cwd, 'normal');
+    return resolveMainResumeId(cwd, getSessionIdForRoute('normal') || stored, deps?.getDisplayedHistory?.());
+}
+
+/** Start or reuse the normal CLI on the serialized lifecycle queue. */
 export async function startChatCliPair(options: { forceRestart?: boolean } = {}): Promise<void> {
     if (!await (await import('../setup/gate')).requireSetup()) throw new Error('请先完成扩展安装引导 / Complete extension setup first');
     const run = cliStartQueue.then(() => {
@@ -468,6 +480,8 @@ async function performStartChatCliPair(options: { forceRestart?: boolean; onDefe
     const { normal } = await chatCliConfigService.getRoutedConfigsWithRelayEnv(relayPort);
     await requireDeps().syncClaudeCliModelSettingsSafely();
 
+    // Fail closed on a conflicting saved identity even if busy settings would defer a restart.
+    const normalPersistedSessionId = await mainResumeId(normal.cwd);
     // ── normal CLI ─────────────────────────────────────────────────────
     if (!options.forceRestart && routes.normal.process.isRunning() && !canApplyNativePolicy()) {
         options.onDeferred?.();
@@ -476,13 +490,11 @@ async function performStartChatCliPair(options: { forceRestart?: boolean; onDefe
         await postNativeCompactionState();
         return;
     }
-    const normalPersistedSessionId = getSessionIdForRoute('normal')
-        || await chatCliSessionStore?.readSessionId(normal.cwd, 'normal');
     const normalLaunchConfig = { ...normal, resumeSessionId: normalPersistedSessionId };
     if (options.stillCurrent && (!options.stillCurrent() || !canApplyNativePolicy())) throw new Error('STALE_TARGET');
     if (!options.forceRestart && routes.normal.process.isRunningWithConfig(normalLaunchConfig)) {
         Logger.info(`复用现有 normal Chat CLI 进程（model=${normalLaunchConfig.model}）`);
-        rebuildNormalAdapter();
+        if (!routes.normal.adapter) rebuildNormalAdapter();
     } else {
         Logger.info('启动 normal Chat CLI：' + JSON.stringify({
             cwd: normalLaunchConfig.cwd,
@@ -616,6 +628,7 @@ export function rebuildNormalAdapter(): void {
     routes.normal.adapterSubscription = adapter.onParsedEvent((event) => {
         // 旧 adapter 的异步/迟到事件不能复位新进程的压缩状态。
         if (routes.normal.adapter !== adapter) return;
+        if (event.type === 'session/init') routes.normal.process?.bindInitialSession(event.cwd, event.sessionId);
         let identity = getRecoveryAdapterIdentity(adapter);
         if (identity && event.type === 'session/init' && !identity.sessionId) {
             const bound = requestRecoveryController.bindSession(identity, event.sessionId);

@@ -1,0 +1,14 @@
+/* Local permission menu for the wizard and all chat views. Use the Webview's native theme tokens. */
+.lls-access-trigger { display: inline-flex; align-items: center; justify-content: space-between; gap: 6px; cursor: pointer; font-family: inherit; }
+.lls-access-trigger::after { content: ''; border: solid currentColor; border-width: 0 1.5px 1.5px 0; padding: 2.5px; transform: translateY(-1px) rotate(45deg); }
+.lls-access-trigger:disabled { opacity: .55; cursor: not-allowed; }
+.setup-shell .lls-access-trigger { width: 100%; min-height: 36px; padding: 7px 11px; text-align: start; background: var(--vscode-dropdown-background); color: var(--vscode-dropdown-foreground); border: 1px solid var(--vscode-dropdown-border,var(--vscode-panel-border)); }
+.lls-access-menu { position: fixed; inset: auto; margin: 0; box-sizing: border-box; width: min(350px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow-y: auto; padding: 4px; border: 1px solid var(--vscode-menu-border,var(--vscode-contrastBorder,var(--vscode-panel-border,#777))); border-radius: 8px; background: var(--vscode-menu-background,var(--vscode-editorWidget-background,Canvas)); color: var(--vscode-menu-foreground,var(--vscode-foreground,CanvasText)); box-shadow: 0 5px 16px var(--vscode-widget-shadow,#0004); }
+.lls-access-menu::backdrop { background: transparent; }
+.lls-access-menu .lls-access-option { position: relative; display: block; width: 100%; box-sizing: border-box; margin: 0; padding: 10px 12px 10px 30px; text-align: start; white-space: normal; overflow-wrap: anywhere; font-family: inherit; border: 0; border-radius: 5px; background: transparent; color: inherit; cursor: pointer; }
+.lls-access-option strong, .lls-access-option span { display: block; }
+.lls-access-option strong { font-size: 14px; font-weight: 650; line-height: 1.45; }
+.lls-access-option span { margin-top: 3px; font-size: 12px; line-height: 1.5; }
+.lls-access-menu .lls-access-option[aria-pressed=true]::before { content: '✓'; position: absolute; inset-inline-start: 9px; top: 10px; }
+.lls-access-menu .lls-access-option:hover, .lls-access-menu .lls-access-option:focus-visible { color: var(--vscode-menu-selectionForeground,HighlightText); background: var(--vscode-menu-selectionBackground,Highlight); }
+.lls-access-menu .lls-access-option:focus-visible { outline: 1px solid var(--vscode-focusBorder,currentColor); outline-offset: -2px; }

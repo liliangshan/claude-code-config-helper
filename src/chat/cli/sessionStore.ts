@@ -1,6 +1,7 @@
 /** @file 项目级 Chat CLI session_id 持久化。 */
 
 import * as fs from 'fs/promises';
+import { randomUUID } from 'node:crypto';
 import * as path from 'path';
 
 /** LLS OAI 项目状态目录名。 */
@@ -84,7 +85,12 @@ export class ChatCliSessionStore {
             cwd,
             updatedAt: Date.now()
         };
-        await fs.writeFile(this.resolveSessionFile(cwd), `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+        // Replace atomically so concurrent readers never observe truncated JSON and start a fresh CLI.
+        const target = this.resolveSessionFile(cwd), temp = `${target}.${randomUUID()}.tmp`;
+        try {
+            await fs.writeFile(temp, `${JSON.stringify(payload, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+            await fs.rename(temp, target);
+        } finally { await fs.rm(temp, { force: true }); }
     }
 
     /**

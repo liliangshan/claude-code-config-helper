@@ -22,7 +22,7 @@ export class RemoteSocketDiagnostics {
       this.log("error", { errorClass: code });
     });
     socket.on("unexpected-response", (_request: unknown, response: { statusCode?: number }) => {
-      this.log("handshake_rejected", { httpStatus: Number.isInteger(response.statusCode) ? response.statusCode : undefined, retryScheduled: false });
+      this.log("handshake_rejected", { httpStatus: Number.isInteger(response.statusCode) ? response.statusCode : undefined });
     });
     socket.on("close", (code: number) => {
       if (this.ended) return;
@@ -36,6 +36,9 @@ export class RemoteSocketDiagnostics {
     this.connectionId = typeof connectionId === "string" && /^[a-f0-9]{48}$/.test(connectionId) ? connectionId : undefined;
     this.log("hello");
   }
+
+  /** Emit only the recovery phase, never binding paths, chat identifiers or status payloads. */
+  binding(event: 'receiver_conflict' | 'status_probe' | 'ownership_restored'): void { this.log(event); }
 
   /** Record the exact existing reconnect delay, even after the close snapshot has been emitted. */
   retry(delay: number): void { this.log("retry", { retryMs: Math.round(delay) }); }

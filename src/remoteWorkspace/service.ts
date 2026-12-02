@@ -13,7 +13,7 @@ import { bindingScope, type RemoteChatArea } from "./identity";
 import {
   remoteRequest,
   remoteSocket,
-  systemURL,
+  systemURL, temporaryStatus,
   type Account,
   type Machine,
   type SocketLike,
@@ -56,6 +56,15 @@ interface Binding {
   target: string;
   conversationId: string;
   targetVersion: number;
+}
+interface ConflictMarker { firstProbeSeq?: number }
+interface StatusProbe {
+  binding: Binding;
+  marker: ConflictMarker;
+}
+interface PresenceRow {
+  computerId: string; workspacePath: string; chatArea?: RemoteChatArea; conversationId?: string;
+  target: string; targetVersion: number; online: boolean; statusEpoch: string; statusSeq: number;
 }
 interface Dispatch {
   chatArea?: RemoteChatArea;
@@ -161,6 +170,7 @@ export class RemoteWorkspaceService {
   private seq = 0;
   private disposed = false;
   private reconnect?: NodeJS.Timeout;
+  private reconnectAttempts = 0;
   private timer?: NodeJS.Timeout;
   private debounce?: NodeJS.Timeout;
   private unsubscribe?: () => void;
@@ -174,9 +184,12 @@ export class RemoteWorkspaceService {
   private sentSnapshots = new Map<string, string>();
   private uploadedImages = new Map<string, RemoteImage>();
   private imageJobs = new Map<string, Promise<void>>();
-  private imageFailures = new Set<string>();
+  private imageFailures = new Map<string, { attempts: number; retryAfter: number }>();
   private imageCompletions = new WeakMap<ChatMessage, { text: string | undefined; key: string; value: RemoteImageRecord | undefined }>();
-  private conflicts = new Set<string>();
+  // Each rejection gets a fresh marker so a late ownership read cannot clear a newer conflict.
+  private conflicts = new Map<string, ConflictMarker>();
+  private retryConflictsOnPublish = false;
+  private ownershipRead?: object;
   private lastError = "";
   private officeOperation?: Promise<void>;
   private subscriptionPanel?: vscode.WebviewPanel;
@@ -441,20 +454,27 @@ export class RemoteWorkspaceService {
       if (!binding) { await this.showUnboundAccount(account, scoped, ui, true); return; }
       const runtime = this.bindingRuntime(binding);
       const ready = runtime?.data.cwd === binding.cwd && runtime.remoteTarget() === binding.target && runtime.remoteReady() && vscode.workspace.isTrusted;
-      const connected = this.socket?.readyState === 1 && !!this.epoch && !this.conflicts.has(bindingScope(binding));
+      const phase = this.socket?.readyState !== 1 || !this.epoch ? 'disconnected' : this.conflicts.has(bindingScope(binding)) ? 'registering' : 'connected';
       const state = [
         `${labels.title}: ${labels.bound}`,
         binding.directoryBinding ? labels.directoryAccess : this.identityText(binding.chatArea, binding.conversationId, runtime?.remoteTarget() === binding.target ? runtime.data.cliSessionId : binding.sessionId),
         `${labels.computer}: ${account.computer.name}`,
         `${labels.directory}: ${root.cwd}`,
         `${labels.system}: ${account.base}`,
-        connected ? labels.connected : labels.disconnected,
+        labels[phase],
         ready ? labels.ready : labels.unavailable,
       ].join("\n");
       const route = remoteRouteForURL(account.base);
       const pairLabel = pairLabels(this.manager.getResolvedUiLanguage())[0];
       const subscription = subscriptionLabel(this.manager.getResolvedUiLanguage());
-      const action = await ui.showInformationMessage(state, { modal: true, boundRoute: route }, labels.manage, labels.website, ...(route ? [pairLabel] : []), subscription);
+      const action = await ui.showInformationMessage(state, { modal: true, boundRoute: route }, labels.manage, labels.website, ...(route ? [pairLabel] : []), subscription, labels.copyDiagnostics);
+      if (action === labels.copyDiagnostics) {
+        ui.assertActive();
+        // Construct from allowlisted metadata, never copy the status dialog (it contains a path and device name).
+        const version = this.context.extension?.packageJSON.version;
+        await vscode.env.clipboard.writeText(JSON.stringify({ version: typeof version === 'string' && /^\d+\.\d+\.\d+$/.test(version) ? version : 'unknown', phase, at: new Date().toISOString(), code: phase === 'registering' ? 'RECEIVER_CONFLICT' : phase === 'disconnected' ? 'OFFLINE' : 'OK' }));
+        return;
+      }
       if (action === subscription) {
         if (this.account === account) this.showSubscription(ui);
         return;
@@ -787,8 +807,8 @@ export class RemoteWorkspaceService {
   private async start(): Promise<void> {
     if (this.disposed || !this.account) return;
     this.disconnect();
-    this.disposed = false;
-    const a = this.account;
+    this.reconnectAttempts = 0;
+    const a = this.account, generation = this.generation, bindings = this.bindings;
     this.journal = new CommandJournal(
       path.join(
         this.context.globalStorageUri.fsPath,
@@ -802,9 +822,21 @@ export class RemoteWorkspaceService {
       ),
     );
     await this.journal.load();
-    const generation = this.generation, bindings = this.bindings;
-    for (const binding of bindings) await this.ensure(binding);
-    if (this.disposed || this.account !== a || this.generation !== generation || this.bindings !== bindings) return;
+    await this.resumeConnection(a, generation, bindings);
+  }
+  /** Retry only directory verification, never journal loading or command dispatch. */
+  private async resumeConnection(a: Account, generation: number, bindings: Binding[]): Promise<void> {
+    const current = () => !this.disposed && this.account === a && this.generation === generation && this.bindings === bindings;
+    try {
+      for (const binding of bindings) { if (!current()) return; await this.ensure(binding); }
+    } catch (error) {
+      if (!current()) return;
+      if (!(error instanceof Error) || !(error.message === 'REMOTE_TRANSPORT_ERROR' || temporaryStatus((error as {statusCode?: number}).statusCode))) throw error;
+      this.lastError = 'REMOTE_TRANSPORT_ERROR';
+      this.scheduleReconnect(() => { void this.resumeConnection(a, generation, bindings).catch(() => { if (current()) this.lastError = 'REMOTE_BINDING_UNAVAILABLE'; }); });
+      return;
+    }
+    if (!current()) return;
     // Restore and new setup both reach this point only after the controller confirms the saved directories.
     await this.provisionArtifactGrants().catch(() => { this.lastError = 'ARTIFACT_UNAVAILABLE'; });
     if (this.disposed || this.account !== a || this.generation !== generation || this.bindings !== bindings) return;
@@ -812,10 +844,24 @@ export class RemoteWorkspaceService {
       if (this.debounce) return;
       this.debounce = setTimeout(() => { this.debounce = undefined; void this.publish(); }, Math.max(250, this.bindings.length * 600));
     });
-    this.timer = setInterval(() => void this.publish(), 60000);
+    this.timer = setInterval(() => {
+      this.retryConflictsOnPublish = this.conflicts.size > 0;
+      void this.publish();
+    }, 60000);
     this.connect();
   }
-  /** Establish the authenticated socket with safe lifecycle diagnostics; generation fencing and retry policy stay unchanged. */
+  /** Schedule exactly one generation-fenced retry; authentication and revocation never enter this path. */
+  private scheduleReconnect(retry: () => void): void {
+    const generation = this.generation, account = this.account;
+    if (this.disposed || this.reconnect || !account || !this.bindings.length || account.expiresAt <= Date.now()) return;
+    const delay = Math.min(60000, 5000 * 2 ** Math.min(this.reconnectAttempts++, 4)) + Math.random() * 2000;
+    this.socketDiagnostics?.retry(delay);
+    this.reconnect = setTimeout(() => {
+      this.reconnect = undefined;
+      if (!this.disposed && this.generation === generation && this.account === account && account.expiresAt > Date.now() && this.bindings.length) retry();
+    }, delay);
+  }
+  /** Establish one authenticated socket; transient handshake failures share the close retry policy. */
   private connect(): void {
     if (this.disposed || !this.account || !this.bindings.length) return;
     const generation = ++this.generation;
@@ -832,6 +878,7 @@ export class RemoteWorkspaceService {
         return;
       }
       if (frame.type === "hello") {
+        this.reconnectAttempts = 0;
         this.artifactServer=frame.artifactPreview===true;
         diagnostics.hello(frame.connectionId);
         this.epoch = String(frame.epoch);
@@ -840,6 +887,8 @@ export class RemoteWorkspaceService {
         this.uploadedImages.clear();
         this.imageFailures.clear();
         this.conflicts.clear();
+        this.ownershipRead = undefined;
+        this.retryConflictsOnPublish = false;
         this.lastError = "";
         void this.publish();
       } else if (frame.type === 'run.saved') {
@@ -891,11 +940,14 @@ export class RemoteWorkspaceService {
       } else if (frame.type === "error") {
         const code = String(frame.code);
         this.lastError = code;
-        if (
-          code === "RECEIVER_CONFLICT" &&
-          typeof frame.workspacePath === "string"
-        )
-          this.conflicts.add(bindingScope(frame));
+        if (code === 'RECEIVER_CONFLICT' && typeof frame.workspacePath === 'string') {
+          const scope = bindingScope(frame);
+          if (this.bindings.some(binding => bindingScope(binding) === scope)) {
+            if (!this.conflicts.has(scope)) diagnostics.binding('receiver_conflict');
+            this.conflicts.set(scope, {});
+            this.sentSnapshots.delete(scope); // The controller may have rejected the initial snapshot too.
+          }
+        }
         if (["COMPUTER_AUTH_REQUIRED", "UNAUTHORIZED"].includes(code))
           this.disconnect();
       }
@@ -903,8 +955,11 @@ export class RemoteWorkspaceService {
     socket.on(
       "unexpected-response",
       (_request: unknown, response: { statusCode?: number }) => {
-        this.lastError = "REMOTE_HTTP_" + response.statusCode;
-        this.disconnect();
+        if (generation !== this.generation) return;
+        this.lastError = 'REMOTE_HTTP_' + response.statusCode;
+        if (!temporaryStatus(response.statusCode)) { this.disconnect(); return; }
+        // ws delegates rejected upgrades to this listener; closing aborts the handshake.
+        socket.close();
       },
     );
     socket.on("error", () => {});
@@ -912,9 +967,7 @@ export class RemoteWorkspaceService {
       if (generation !== this.generation) return;
       this.epoch = "";
       this.socket = undefined;
-      const delay = 5000 + Math.random() * 2000;
-      diagnostics.retry(delay);
-      this.reconnect = setTimeout(() => this.connect(), delay);
+      this.scheduleReconnect(() => this.connect());
     });
   }
   /** Bound queued output; pressure closes transport so reconnection can send only latest snapshots. */
@@ -946,7 +999,9 @@ export class RemoteWorkspaceService {
       const cached = this.uploadedImages.get(key);
       if (cached) { images.push(cached); continue; }
       unavailable = true;
-      if (this.imageJobs.has(key) || this.imageFailures.has(key) || this.imageJobs.size >= 2) continue;
+      const failure = this.imageFailures.get(key);
+      // The existing heartbeat revisits visible images; no per-image timers or stale-grant uploads.
+      if (this.imageJobs.has(key) || (failure && Date.now() < failure.retryAfter) || this.imageJobs.size >= 2) continue;
       /** Reject stale uploads without sending their references into a changed account or conversation. */
       const current = () => !this.disposed && generation === this.generation && this.account === account && this.bindings.includes(binding)
         && this.bindingRuntime(binding)?.remoteTarget() === binding.target;
@@ -955,10 +1010,17 @@ export class RemoteWorkspaceService {
         try {
           const uploaded = await uploadRemoteImage(account, binding, image.src, image.mimeType);
           if (current()) {
+            this.imageFailures.delete(key);
             this.uploadedImages.set(key, uploaded);
             if (this.uploadedImages.size > 320) this.uploadedImages.delete(this.uploadedImages.keys().next().value!);
           }
-        } catch { if (current()) this.imageFailures.add(key); }
+        } catch (error) {
+          if (current()) {
+            const attempts = (failure?.attempts ?? 0) + 1;
+            const temporary = error instanceof Error && error.message === 'IMAGE_OUTPUT_UNAVAILABLE';
+            this.imageFailures.set(key, { attempts, retryAfter: temporary && attempts < 3 ? Date.now() + 5000 * 2 ** (attempts - 1) : Infinity });
+          }
+        }
       }).finally(() => {
         this.imageJobs.delete(key);
         if (current()) notifyRemoteChange();
@@ -984,11 +1046,50 @@ export class RemoteWorkspaceService {
     });
     return this.publishing;
   }
+  /** Check only after a status probe. The controller has no status ACK; its authenticated
+   * workspace list exposes the accepted connection epoch and sequence. A ping or a quiet
+   * socket is not proof that we own a binding. Late reads cannot revive a revoked binding. */
+  private async confirmStatusProbes(probes: Map<string, StatusProbe>, account: Account, generation: number, epoch: string): Promise<void> {
+    if (this.ownershipRead || !probes.size) return;
+    const read = this.ownershipRead = {};
+    const current = () => this.ownershipRead === read && !this.disposed && this.generation === generation && this.epoch === epoch && this.account === account;
+    let after = '', restored = false;
+    try {
+      do {
+        const page = await remoteRequest<{items: PresenceRow[]; nextAfter: string}>(account.base,
+          'workspaces' + (after ? '?after=' + encodeURIComponent(after) : ''), undefined, account);
+        if (!current() || !Array.isArray(page?.items)) return;
+        for (const row of page.items) {
+          if (!row || row.computerId !== account.computer.id || row.online !== true || row.statusEpoch !== epoch) continue;
+          const scope = bindingScope(row), probe = probes.get(scope);
+          if (!probe || !this.bindings.includes(probe.binding) || this.conflicts.get(scope) !== probe.marker ||
+              row.target !== probe.binding.target || row.targetVersion !== probe.binding.targetVersion ||
+              !Number.isSafeInteger(row.statusSeq) || row.statusSeq < probe.marker.firstProbeSeq!) continue;
+          this.conflicts.delete(scope);
+          probes.delete(scope);
+          restored = true;
+          this.socketDiagnostics?.binding('ownership_restored');
+        }
+        if (typeof page.nextAfter !== 'string' || page.nextAfter <= after) break;
+        after = page.nextAfter;
+      } while (probes.size && current());
+    } catch { /* Keep the conflict; the next normal heartbeat can confirm the same epoch. */ }
+    finally {
+      if (current() && restored) {
+        if (!this.conflicts.size && this.lastError === 'RECEIVER_CONFLICT') this.lastError = '';
+        void this.publish();
+      }
+      if (this.ownershipRead === read) this.ownershipRead = undefined;
+    }
+  }
+
   /** Publish one current snapshot; durable result evidence remains in the journal until server acknowledgement. */
   private async publishLatest(): Promise<void> {
     const generation = this.generation;
     const account = this.account;
     const journal = this.journal;
+    const probeConflicts = this.retryConflictsOnPublish;
+    this.retryConflictsOnPublish = false;
     await Promise.resolve().then(async () => {
         if (
           generation !== this.generation ||
@@ -1018,8 +1119,10 @@ export class RemoteWorkspaceService {
           }
         }
         if (generation !== this.generation || this.account !== account) return;
+        const probes = new Map<string, StatusProbe>();
         for (const binding of this.bindings) {
-          if (this.conflicts.has(bindingScope(binding))) continue;
+          const scope = bindingScope(binding), conflict = this.conflicts.get(scope);
+          if (conflict && !probeConflicts) continue;
           const runtime = this.bindingRuntime(binding),
             same =
               runtime?.data.cwd === binding.cwd &&
@@ -1054,6 +1157,11 @@ export class RemoteWorkspaceService {
             ready,
             canRestartCli: !!same && vscode.workspace.isTrusted && !!runtime.restartRemote && !running && !runtime.remotePreparing?.() && !runtime.remoteWaitingApproval() && !this.restarting.has(runtime),
           });
+          if (conflict) {
+            conflict.firstProbeSeq ??= statusSeq;
+            probes.set(scope, { binding, marker: conflict });
+            continue; // Only the ordinary status frame may probe a held binding.
+          }
           if (same) {
             for (const event of runtime.runCompletions?.() || []) {
               if (event.target !== binding.target) continue;
@@ -1117,7 +1225,12 @@ export class RemoteWorkspaceService {
           if (generation !== this.generation || this.account !== account)
             return;
         }
+        if (probes.size && this.epoch && generation === this.generation && this.account === account) {
+          this.socketDiagnostics?.binding('status_probe');
+          void this.confirmStatusProbes(probes, account, generation, this.epoch);
+        }
         for (const entry of journal.pending()) {
+          if (this.conflicts.has(bindingScope({workspacePath: entry.path, chatArea: entry.chatArea, conversationId: entry.conversationId}))) continue;
           if (entry.kind === 'run') {
             if (Date.now()-(entry.occurredAt||0)>86400000) { await journal.put({...entry,acked:true});continue; }
             const reply = safeMailReply(entry.result || '', secrets);
@@ -1479,6 +1592,9 @@ export class RemoteWorkspaceService {
   private disconnect(): void {
     this.socketDiagnostics?.dispose();
     this.socketDiagnostics = undefined;
+    this.ownershipRead = undefined;
+    this.retryConflictsOnPublish = false;
+    this.conflicts.clear();
     this.artifactServer=false;
     this.generation++;
     this.epoch = "";
@@ -1486,6 +1602,7 @@ export class RemoteWorkspaceService {
     if (this.debounce) clearTimeout(this.debounce);
     this.debounce = undefined;
     if (this.reconnect) clearTimeout(this.reconnect);
+    this.reconnect = undefined;
     this.unsubscribe?.();
     this.unsubscribe = undefined;
     const socket = this.socket;

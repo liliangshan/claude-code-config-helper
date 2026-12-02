@@ -127,6 +127,7 @@ export function configureRuntimeModules(): void {
         ensureRelayServerStarted,
         syncClaudeCliModelSettingsSafely,
         appendRestartNotice,
+        getDisplayedHistory: () => ({ cwd: chatSessionState.cwd, sessionId: chatSessionState.sessionId }),
         getActiveAssistantId: () => chatSessionState.activeAssistantMessageId,
         finishActiveAssistantMessage,
         showChatToast,
@@ -154,9 +155,9 @@ export function configureRuntimeModules(): void {
             getAutoContinueScheduler()?.resetMissingToolCounter('任务流模型已切换');
         }
     });
-    AutoContinueScheduler.setSubmitter(async (text) => {
-        if (await (await import('../remoteWorkspace/mainRuntime')).continueMainRemote(text)) return;
-        await appendUserMessageAndSend(text);
+    AutoContinueScheduler.setSubmitter(async (text, isCurrent) => {
+        if (await (await import('../remoteWorkspace/mainRuntime')).continueMainRemote(text, isCurrent)) return;
+        if (isCurrent()) await appendUserMessageAndSend(text, { isTargetCurrent: isCurrent });
     });
 }
 

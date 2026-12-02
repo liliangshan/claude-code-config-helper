@@ -5,6 +5,7 @@
  * 拆分自 extension.ts。依赖方向：位于 routeState / runtime 之上，
  * 对上层（webview 消息分发）的调用通过 {@link configureChatSession} 注入。
  */
+import { randomUUID } from 'node:crypto';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -158,8 +159,12 @@ async function restoreSidebarHistory(): Promise<void> {
     const currentId = currentChatCliSessionIdSync() || await getChatCliSessionStore()?.readSessionId(config.cwd, 'normal');
     if (currentId !== sessionId || originalMessages !== chatSessionState.messages || originalLength !== chatSessionState.messages.length || chatSessionState.activeAssistantMessageId) return;
     const sameCache = (!chatSessionState.sessionId || chatSessionState.sessionId === sessionId) && (!chatSessionState.cwd || chatSessionState.cwd === config.cwd);
+    // An empty/non-readable native history is not evidence that the saved transcript is empty.
+    // In particular, never retag a populated cache as belonging to a different CLI.
+    if (!messages.length) return;
     if (sameCache) requestUsageRegistry.restoreSegmentUsage(sessionId, messages, originalMessages);
-    if (messages.length || !sameCache) chatSessionState.messages = messages;
+    else chatSessionState.remoteTargetEpoch = randomUUID();
+    chatSessionState.messages = messages;
     chatSessionState.sessionId = sessionId; chatSessionState.cwd = config.cwd;
     await flushPersistedChatSession();
     await pushSessionTitleToWebview(config.cwd, sessionId);

@@ -11,6 +11,11 @@
 
 /* Readable canvas, restrained header and real controls retained on narrow sidebars. */
 .chat-root { min-height: 0; }
+/* Outside the transcript scroll area: one optional, aspect-preserving public ad per page. */
+.top-ad { flex: none; width: 100%; line-height: 0; }
+.top-ad a, .top-ad img { display: block; width: 100%; }
+.top-ad img { height: auto; max-height: 60px; object-fit: contain; }
+.top-ad a:focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: -2px; }
 .chat-header { padding: 12px 16px; gap: 8px; border-color: var(--lls-polish-line); align-items: center; }
 .chat-header h1 { font-size: var(--lls-font-md); font-weight: 600; letter-spacing: .01em; opacity: 1; }
 .chat-header__main { padding-top: 0; }

@@ -58,6 +58,19 @@ function attachChild(instance: InstanceType<typeof CliProcess>, child: ChildProc
     internal.bindChildEvents(child);
 }
 
+/** Switching workspace permission mode must replace, not reuse, a child launched under the other policy. */
+test('CLI reuse respects permission changes in either direction', () => {
+    const cli = new CliProcess() as any;
+    const config = { cwd: '/fixture', cliPath: 'fixture', transport: 'streamJsonStdio', cliEnv: {}, cliArgs: [] };
+    for (const mode of ['acceptEdits', 'bypassPermissions']) {
+        cli.currentConfig = { ...config, permissionMode: mode }; cli.isRunning = () => true;
+        assert.equal(cli.isRunningWithConfig({ ...config, permissionMode: mode }), true);
+        assert.equal(cli.isRunningWithConfig({ ...config, permissionMode: mode === 'acceptEdits' ? 'bypassPermissions' : 'acceptEdits' }), false);
+        const args: string[] = cli.buildStreamJsonArgs([]);
+        assert.equal(args.includes('--dangerously-skip-permissions'), mode === 'bypassPermissions');
+    }
+});
+
 test('stop(): 忽略 SIGTERM 的子进程会在 1.6s 内被 SIGKILL 收掉', async () => {
     const proc = new CliProcess();
     const child = spawn(process.execPath, ['-e', IGNORE_SIGTERM_SCRIPT], { stdio: 'pipe' });

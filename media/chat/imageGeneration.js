@@ -38,6 +38,65 @@
         Object.assign(translations[language], { formats: values[0], supportsPng: values[1], supportsJpg: values[2], supportsGif: values[3], supportsSvg: values[4], formatsHint: values[5] });
     });
 
+    Object.entries({
+    "zh-cn": {
+        "toolsOn": "工具已启用",
+        "localCheck": "本地配置检查",
+        "unchecked": "尚未检查",
+        "lastImageTask": "本会话最近任务",
+        "notVerified": "尚未验证出图",
+        "readingTasks": "正在读取任务"
+    },
+    "zh-tw": {
+        "toolsOn": "工具已啟用",
+        "localCheck": "本機設定檢查",
+        "unchecked": "尚未檢查",
+        "lastImageTask": "本對話最近任務",
+        "notVerified": "尚未驗證出圖",
+        "readingTasks": "正在讀取任務"
+    },
+    "en": {
+        "toolsOn": "Tools enabled",
+        "localCheck": "Local configuration check",
+        "unchecked": "Not checked",
+        "lastImageTask": "Latest task in this chat",
+        "notVerified": "Image generation not yet verified",
+        "readingTasks": "Reading tasks"
+    },
+    "ja": {
+        "toolsOn": "ツール有効",
+        "localCheck": "ローカル設定確認",
+        "unchecked": "未確認",
+        "lastImageTask": "この会話の直近タスク",
+        "notVerified": "画像生成は未検証",
+        "readingTasks": "タスクを読み込み中"
+    },
+    "ko": {
+        "toolsOn": "도구 활성화됨",
+        "localCheck": "로컬 설정 검사",
+        "unchecked": "검사 전",
+        "lastImageTask": "이 대화의 최근 작업",
+        "notVerified": "이미지 생성 미검증",
+        "readingTasks": "작업 읽는 중"
+    },
+    "fr": {
+        "toolsOn": "Outils activés",
+        "localCheck": "Vérification locale",
+        "unchecked": "Non vérifiée",
+        "lastImageTask": "Dernière tâche de cette conversation",
+        "notVerified": "Génération non vérifiée",
+        "readingTasks": "Lecture des tâches"
+    },
+    "de": {
+        "toolsOn": "Werkzeuge aktiviert",
+        "localCheck": "Lokale Konfigurationsprüfung",
+        "unchecked": "Nicht geprüft",
+        "lastImageTask": "Letzter Auftrag in diesem Chat",
+        "notVerified": "Bilderzeugung noch nicht geprüft",
+        "readingTasks": "Aufträge werden geladen"
+    }
+}).forEach(([lang,labels])=>Object.assign(translations[lang],labels));
+
     /** Install isolated image UI using the existing acquired VS Code API, never acquiring another instance. */
     window.createImageGenerationUi = function (post) {
         let language = 'en', state, draftRevision = 0, openingId = '', operationId = '', tasksId = '', scopeId = '', tasks = [];
@@ -76,6 +135,18 @@
         const enableRow = document.createElement('div'); enableRow.className = 'image-picker__enable-row'; body.append(enableRow);
         field('enabled', 'enabled', 'checkbox', enableRow).setAttribute('role', 'switch');
         const reload = button('refresh', enableRow, load, 'image-picker__reload'); reload.textContent = '↻';
+        const summary = document.createElement('div'); summary.className = 'image-picker__summary'; enableRow.after(summary);
+        const lines = Array.from({length:3},()=>{const line=document.createElement('div');summary.append(line);return line;});
+        let localCheck = 'unchecked', checking = false, checkedDraft = 0, draftEdits = 0, taskReadFailed = false, imageOpenId = '';
+        /** Separate saved enablement, an explicit local check of this draft, and actual conversation history. */
+        function renderHealth() {
+            lines[0].textContent = t(!state ? 'notConfigured' : state.config.enabled ? 'toolsOn' : 'disabled');
+            lines[1].textContent = t('localCheck') + ': ' + t(localCheck);
+            lines[2].textContent = t('lastImageTask') + ': ' + t(taskReadFailed ? 'error' : tasksId ? 'readingTasks' : tasks[0]?.status || 'notVerified');
+        }
+        /** A check of an old draft says nothing about newly edited settings. */
+        function invalidateCheck(){ draftEdits++; localCheck='unchecked'; renderHealth(); }
+        form.addEventListener('input',invalidateCheck);
         const connection = document.createElement('section'); connection.className = 'image-picker__connection'; body.append(connection);
         label('h3', 'source', connection, 'image-picker__section-title');
         const sourceControl = document.createElement('div'); sourceControl.className = 'image-picker__source'; connection.append(sourceControl);
@@ -100,7 +171,7 @@
         const keyRow = document.createElement('div'); keyRow.className = 'image-picker__key-row'; customSection.append(keyRow);
         const keyStatus = document.createElement('p'); keyStatus.className = 'image-picker__hint'; keyStatus.id = 'image-key-status'; keyRow.append(keyStatus);
         fields.apiKey.setAttribute('aria-describedby', keyStatus.id);
-        const removeKey = button('deleteKey', keyRow, () => { deleteKey = !deleteKey; updateKey(); }, 'image-picker__text-button');
+        const removeKey = button('deleteKey', keyRow, () => { deleteKey = !deleteKey; updateKey(); invalidateCheck(); }, 'image-picker__text-button');
         let deleteKey = false;
         field('noAuth', 'noAuth', 'checkbox', customSection);
         const formats = document.createElement('fieldset'); formats.className = 'image-picker__formats'; body.append(formats);
@@ -148,7 +219,7 @@
         }
         /** Fill only an explicitly refreshed form so background broadcasts cannot replace unsaved inputs. */
         function fill() {
-            if (!state) return; draftRevision = state.config.revision;
+            if (!state) return; invalidateCheck(); draftRevision = state.config.revision;
             for (const [key, input] of Object.entries(fields)) if (Object.prototype.hasOwnProperty.call(state.config, key)) {
                 if (input.type === 'checkbox') input.checked = state.config[key]; else input.value = String(state.config[key] ?? '');
             }
@@ -171,7 +242,7 @@
             post({ type: 'imageGeneration/configGet', requestId: openingId });
         }
         /** Query task history separately from shared configuration and without generating images. */
-        function loadTasks() { tasksId = crypto.randomUUID(); post({ type: 'imageGeneration/tasksList', requestId: tasksId }); }
+        function loadTasks() { taskReadFailed=false; tasksId = crypto.randomUUID(); renderHealth(); post({ type: 'imageGeneration/tasksList', requestId: tasksId }); }
         /** Submit connection and four output capabilities only; GIF timing stays a per-request model choice. */
         function submit(checked) {
             if (!state || !form.reportValidity()) return;
@@ -181,6 +252,7 @@
                 modelId: source() === 'provider' ? fields.providerModel.value : fields.customModel.value.trim(),
                 baseUrl: fields.baseUrl.value.trim(), authMode: fields.noAuth.checked ? 'none' : 'bearer' };
             const keyAction = source() === 'provider' ? 'keep' : deleteKey ? 'delete' : fields.apiKey.value && !fields.noAuth.checked ? 'replace' : 'keep';
+            checking=checked; checkedDraft=draftEdits;
             operationId = crypto.randomUUID(); save.disabled = true; check.disabled = true; feedback.textContent = '';
             post({ type: checked ? 'imageGeneration/configCheck' : 'imageGeneration/configSave', requestId: operationId,
                 input: { expectedRevision: draftRevision, config, keyAction, ...(!checked && keyAction === 'replace' ? { apiKey: fields.apiKey.value } : {}) } });
@@ -206,7 +278,7 @@
                 }
                 for (const image of task.images || []) {
                     const open = document.createElement('button'); open.type = 'button'; open.className = 'image-picker__button'; open.textContent = t('open') + ' · ' + image.bytes + ' B';
-                    open.addEventListener('click', () => post({ type: 'imageGeneration/imageOpen', requestId: crypto.randomUUID(), taskId: task.taskId, imageId: image.id })); card.append(open);
+                    open.addEventListener('click', () => { imageOpenId = crypto.randomUUID(); post({ type: 'imageGeneration/imageOpen', requestId: imageOpenId, scopeId, taskId: task.taskId, imageId: image.id }); }); card.append(open);
                     const location = document.createElement('p'); location.className = 'image-picker__hint'; location.textContent = image.relativePath; card.append(location);
                 }
                 taskList.append(card);
@@ -223,31 +295,38 @@
         dialog.addEventListener('cancel', event => { event.preventDefault(); dialog.close(); });
         dialog.addEventListener('keydown', event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); dialog.close(); } });
         dialog.addEventListener('close', () => { fields.apiKey.value = ''; openingId = ''; operationId = ''; chip.focus(); });
-        updateChip(); mode(); renderTasks(); load();
+        updateChip(); mode(); renderTasks(); renderHealth(); load();
         return {
             /** Apply all seven locales, including tooltips for compact close/reload icons. */
             language(value) {
                 language = translations[value] ? value : 'en'; for (const item of labels) item.element.textContent = t(item.key);
                 close.textContent = '×'; close.title = t('close'); close.setAttribute('aria-label', t('close'));
                 reload.textContent = '↻'; reload.title = t('refresh'); reload.setAttribute('aria-label', t('refresh'));
-                sourceControl.setAttribute('aria-label', t('source')); updateKey(); updateChip(); renderTasks();
+                sourceControl.setAttribute('aria-label', t('source')); updateKey(); updateChip(); renderTasks(); renderHealth();
             },
             /** Consume global state without overwriting drafts and display only the active conversation's tasks. */
             receive(message) {
                 if (message.type === 'imageGeneration/state') {
                     if (state && !message.state.error && message.state.config.revision < state.config.revision) return;
-                    state = message.state; updateChip();
+                    if(state && state.config.revision !== message.state.config.revision)invalidateCheck();
+                    state = message.state; updateChip(); renderHealth();
                     if (message.requestId === openingId) { fill(); openingId = ''; }
                     else if (dialog.open && draftRevision !== state.config.revision) feedback.textContent = t('conflict');
                 } else if (message.type === 'imageGeneration/saveResult') {
-                    if (message.requestId !== operationId) { if (!message.ok && dialog.open) feedback.textContent = t('error') + ' · ' + message.error + (message.errorDetail ? ' · ' + [message.errorDetail.stage, message.errorDetail.reason, message.errorDetail.message].filter(Boolean).join(' · ').slice(0, 500) : ''); return; }
+                    if (tasksId && message.requestId === tasksId && !message.ok) { tasksId=''; taskReadFailed=true; renderHealth(); return; }
+                    if (imageOpenId && message.requestId === imageOpenId) { imageOpenId=''; if(!message.ok && dialog.open) feedback.textContent=t('error')+' · '+message.error; return; }
+                    if (!operationId || message.requestId !== operationId) return;
                     save.disabled = false; check.disabled = false; operationId = '';
+                    if(checking){
+                        localCheck=checkedDraft!==draftEdits?'unchecked':message.ok?'checked':'invalid'; renderHealth();
+                        feedback.textContent=message.ok?'':String(message.error || ''); return;
+                    }
                     if (message.ok && !message.checked) dialog.close();
                     else feedback.textContent = message.ok ? t('checked') : t(message.error === 'IMAGE_CONFIG_CONFLICT' ? 'conflict' : 'error') + ' · ' + message.error + (message.errorDetail ? ' · ' + [message.errorDetail.stage, message.errorDetail.reason, message.errorDetail.message].filter(Boolean).join(' · ').slice(0, 500) : '');
                 } else if (message.type === 'imageGeneration/taskUpdate') {
                     if (message.requestId === tasksId) { scopeId = message.scopeId; tasksId = ''; }
-                    else if (!scopeId || message.scopeId !== scopeId) return;
-                    tasks = message.tasks; renderTasks();
+                    else if (message.requestId || !scopeId || message.scopeId !== scopeId) return;
+                    tasks = message.tasks; taskReadFailed=false; renderTasks(); renderHealth();
                 } else if (message.type === 'session/init' || message.type === 'session/title') {
                     scopeId = ''; tasks = []; renderTasks(); loadTasks();
                 }

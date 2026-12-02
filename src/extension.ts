@@ -33,7 +33,7 @@ import { createCliLifecycleServices, registerChatCliStatusHandlers } from './cha
 import { restorePersistedChatSession } from './chatRuntime/chatSession';
 import { hasPendingTaskFlowModelRestore, restoreMainModelAfterTaskFlow } from './chatRuntime/modelSelection';
 import { postChatTaskFlowStatus } from './chatRuntime/webviewMessages';
-import { routes } from './chatRuntime/routeState';
+import { currentCliTurnResult, routes } from './chatRuntime/routeState';
 import { ConfigManager } from './configManager';
 import { CHAT_SECONDARY_VIEW_ID, PROVIDERS_VIEW_ID } from './constants';
 import { AutoContinueScheduler } from './llsTask/autoContinue';
@@ -154,7 +154,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     configureRemoteWorkspace(context, services.configManager);
     configureRuntimeModules();
 
-    const autoContinueScheduler = new AutoContinueScheduler(services.llsTaskService);
+    const autoContinueScheduler = new AutoContinueScheduler(services.llsTaskService, currentCliTurnResult);
     setAutoContinueScheduler(autoContinueScheduler);
     setupRelayPipeline(context, autoContinueScheduler);
 

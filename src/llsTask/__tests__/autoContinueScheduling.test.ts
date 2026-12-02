@@ -169,3 +169,38 @@ test('recheck after async beforeSubmit prevents stale sends', async () => {
         scheduler.disposeAll();
     }
 });
+
+/** Exercise the real scheduler and main turn ledger across a 30s tool gap, not just timer state. */
+for (const outcome of ['more-tasks', 'completed', 'stopped', 'reset', 'write-failed'] as const) {
+    test(`watchdog waits for the CLI result: ${outcome}`, async t => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const route = require('../../chatRuntime/routeState') as typeof import('../../chatRuntime/routeState');
+        const service = new FakeTaskService();
+        const scheduler = new AutoContinueScheduler(service as unknown as LlsTaskService, route.currentCliTurnResult);
+        let preparations = 0, sends = 0;
+        AutoContinueScheduler.setBeforeSubmit(async () => { preparations++; });
+        AutoContinueScheduler.setSubmitter(async (_, current) => {
+            assert.ok(current()); assert.equal(route.routes.normal.pendingTurns, 0);
+            sends++; route.noteCliTurn(1);
+        });
+        try {
+            route.noteCliTurn(1);
+            scheduler.armIdleWatchdog();
+            t.mock.timers.tick(30000); t.mock.timers.tick(4000);
+            await new Promise<void>(resolve => setImmediate(resolve));
+            assert.equal(preparations, 0); assert.equal(sends, 0);
+            assert.equal(route.routes.normal.pendingTurns, 1);
+            assert.equal(AutoContinueScheduler.hasPendingWork(), true);
+            if (outcome === 'completed') service.completed = true;
+            if (outcome === 'stopped') scheduler.cancel('user_cancel');
+            if (outcome === 'reset') route.resetAllRouteBusy();
+            else route.noteCliTurn(-1, '', outcome !== 'write-failed');
+            await new Promise<void>(resolve => setImmediate(resolve));
+            assert.equal(sends, outcome === 'more-tasks' ? 1 : 0);
+            assert.equal(preparations, sends);
+            if (sends) route.noteCliTurn(-1);
+            assert.equal(route.isAnyRouteBusy(), false);
+            assert.equal(AutoContinueScheduler.hasPendingWork(), false);
+        } finally { scheduler.disposeAll(); route.resetAllRouteBusy(); }
+    });
+}

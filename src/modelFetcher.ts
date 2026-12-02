@@ -204,6 +204,7 @@ export async function fetchModels(
     try {
         res = await fetch(url, {
             method: 'GET',
+            redirect: 'error', // A model-list redirect must not forward an API key or custom header to another host.
             headers,
             signal: controller.signal
         });

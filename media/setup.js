@@ -39,6 +39,31 @@
         fr: ['Modèle général', 'Modèle du flux de tâches', 'Modèle de compression', 'Niveau de raisonnement', 'Non configuré (modèle général)', 'Désactivé (défaut du CLI)', 'Auto', 'Faible', 'Moyen', 'Élevé', 'Très élevé', 'Enregistré dans cet espace de travail. Auto ne force aucun niveau ; la prise en charge dépend du modèle.'],
         de: ['Allgemeines Aufgabenmodell', 'Aufgabenflussmodell', 'Komprimierungsmodell', 'Denktiefe', 'Nicht konfiguriert (allgemeines Modell)', 'Aus (CLI-Standard)', 'Automatisch', 'Niedrig', 'Mittel', 'Hoch', 'Sehr hoch', 'Im aktuellen Arbeitsbereich gespeichert. Automatisch überschreibt keine Denktiefe; Unterstützung ist modellabhängig.']
     };
+    let permissionDraft; // View-local until Finish; never persisted by visiting the wizard.
+    /**
+     * Render the effective CLI permissions and explain the effect on bound remote tasks.
+     * Only user changes are staged; the original workspace setting is retained until Finish.
+     * @returns {HTMLLabelElement} Accessible, localized selector and its associated help text.
+     */
+    function permissionField() {
+        const words = window.llsAccessPicker.labels(state.language);
+        const current = state.permissionMode || 'acceptEdits';
+        if (permissionDraft?.initial !== current) permissionDraft = undefined;
+        const field = node('div', 'model-field'); field.append(node('span', 'field-label', words[0]));
+        const trigger = node('button', 'lls-access-trigger'); trigger.id = 'setup-permission-mode'; trigger.disabled = state.busy;
+        const help = node('span', 'notice permission-note'); help.id = 'setup-permission-hint';
+        trigger.setAttribute('aria-describedby', help.id);
+        /** Repaint only this field when the user stages a selection, without saving or completing setup. */
+        function update() {
+            const mode = permissionDraft?.mode ?? current;
+            help.textContent = mode === 'bypassPermissions' ? words[4] : mode === 'acceptEdits' ? words[2] : words[5] + ': ' + current;
+            window.llsAccessPicker.bind(trigger, state.language, mode, value => {
+                permissionDraft = value === current ? undefined : { initial:current, mode:value }; update();
+            });
+        }
+        update(); field.append(trigger, help);
+        return field;
+    }
     const extensionEnablementLabels = {
         en: ['Missing the extension in another workspace?', 'Open Extensions (Marketplace) in the left VS Code sidebar and find Claude Code Config Helper. Click “Enable (Workspace)” on the right to enable it for that workspace, or click the gear icon next to its name and choose “Enable” / “Enable Globally” to make it available in other workspaces too.'],
         'zh-cn': ['其他工作区左侧看不到扩展？', '请打开 VS Code 左侧的“扩展”（商店），找到 Claude Code Config Helper。点击右侧“启用（工作区）”即可在当前工作区使用；或点击扩展名称旁的齿轮图标，选择“启用”／“全局启用”，让其他工作区也可使用。'],
@@ -133,12 +158,14 @@
         document.getElementById('error').textContent = state.error || '';
         const page = document.getElementById('page');
         const expanded = page.querySelector('details')?.open || false;
+        window.llsAccessPicker.close(false);
         page.replaceChildren();
         if (state.canReturnToSettings) {
             const settingsLabels = { en: 'Back to settings', 'zh-cn': '返回设置', 'zh-tw': '返回設定', ja: '設定に戻る', ko: '설정으로 돌아가기', fr: 'Retour aux paramètres', de: 'Zurück zu Einstellungen' };
             page.append(action(settingsLabels[state.language] || settingsLabels.en, 'settings', 'link-button'));
         }
         const step = state.state.lastStep;
+        if (step !== 3) permissionDraft = undefined;
         const steps = node('ol', 'steps'); steps.setAttribute('aria-label', text('Claude Code 安装与配置', 'Claude Code setup'));
         [21, 22, 23].forEach((key, index) => {
             const item = node('li', index + 1 === step ? 'active' : index + 1 < step ? 'done' : '');
@@ -201,7 +228,12 @@
             effort.onchange = () => api.postMessage({ type: 'reasoningEffort', value: effort.value });
             effortField.append(effort); section.append(effortField, node('p', 'description', workspaceText(11)));
             footer.append(button('返回', 'Back', 'back'));
+            section.append(permissionField());
             const finish = button('完成并打开聊天', 'Finish and open chat', 'finish', 'primary');
+            finish.onclick = () => {
+                finish.disabled = true;
+                api.postMessage({ type: 'finish', ...(permissionDraft ? { permissionMode: permissionDraft.mode, previousPermissionMode: permissionDraft.initial } : {}) });
+            };
             finish.disabled ||= !state.models.some(item => state.current?.providerId === item.providerId && state.current?.modelId === item.modelId); footer.append(finish);
         }
         const progress = node('div', 'install-progress'); progress.id = 'install-progress'; progress.hidden = true; progress.setAttribute('role', 'status'); progress.setAttribute('aria-live', 'polite');

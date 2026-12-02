@@ -62,7 +62,7 @@ test('七种语言均有名称与提示，代码预览位于自动压缩后且�
         };
         runInNewContext(extract('ensureComposerShortcutBar') + '\nensureComposerShortcutBar();', sandbox);
         const bar = composer.children[0];
-        const roles = bar.children.map(label => label.children[0]?.dataset.role).filter(Boolean);
+        const roles = bar.children.flatMap(label => label.children.filter(item => item.dataset.role?.endsWith('-toggle')).map(item => item.dataset.role));
         assert.deepEqual(roles, ['subagents-toggle', 'auto-compact-toggle', 'code-preview-toggle']);
         const label = bar.children.find(item => item.children[0]?.dataset.role === 'code-preview-toggle')!;
         const input = label.children[0];
@@ -72,7 +72,11 @@ test('七种语言均有名称与提示，代码预览位于自动压缩后且�
         input.handlers.change();
         assert.equal(input.disabled, true);
         assert.equal(JSON.stringify(sent), JSON.stringify([{ type: 'codePreview/select', enabled: true }]));
-        const office = bar.children.at(-1)!;
+        const [office, voice] = bar.children.at(-1)!.children;
+        assert.ok(translations[language].remoteOfficeVoiceHint);
+        assert.equal(voice.dataset.i18nTitle, 'remoteOfficeVoiceHint');
+        assert.equal(voice.dataset.i18nAriaLabel, 'remoteOfficeVoiceHint');
+        assert.deepEqual(Object.keys(voice.handlers), []);
         assert.equal(office.dataset.role, 'remote-office-open');
         assert.equal(office.textContent, translations[language].remoteOfficeLabel);
         assert.equal(office.dataset.i18nTitle, 'remoteOfficeTitle');
@@ -85,8 +89,11 @@ test('七种语言均有名称与提示，代码预览位于自动压缩后且�
 test('远程办公按钮不会随运行态禁用，且共享资源适用于两侧聊天', () => {
     const task = new TestElement();
     const office = new TestElement();
+    const permission = new TestElement(); let pickerClosed = false;
     const sandbox = {
+        window: { llsAccessPicker: { close: () => { pickerClosed = true; } } },
         document: { querySelectorAll: (selector: string) => {
+            if (selector === '[data-role="permission-mode-select"]') return [permission];
             if (selector.includes('composer-shortcut-button')) return selector.includes(':not([data-role="remote-office-open"])') ? [task] : [task, office];
             return [];
         } },
@@ -94,6 +101,8 @@ test('远程办公按钮不会随运行态禁用，且共享资源适用于两�
     };
     runInNewContext(extract('applyRunningDisabledControls') + '\napplyRunningDisabledControls(true);', sandbox);
     assert.equal(task.disabled, true);
+    assert.equal(permission.disabled, true);
+    assert.equal(pickerClosed, true);
     assert.equal(office.disabled, false);
     const left = readFileSync(resolve(__dirname, '../../editorChat/leftView.ts').replace('/out/', '/src/'), 'utf8');
     assert.ok(left.includes("scriptUri: 'main.js'"));

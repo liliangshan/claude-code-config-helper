@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { ConfigManager } from '../configManager';
 import { EditorConversationStore } from './store';
+import { postChatAd } from '../chat/topAd';
 import { LeftChatSession } from './leftSession';
 import { leftSessionLabels } from './leftLabels';
 
@@ -134,7 +135,7 @@ export class LeftChatView {
         const nonce = randomUUID().replace(/-/g, '');
         let html = await fs.readFile(vscode.Uri.joinPath(root, 'index.html').fsPath, 'utf8');
         const replacements: Record<string, string> = { cspSource: view.webview.cspSource, nonce };
-        for (const [key, file] of Object.entries({ chatPolishStyleUri: 'chatPolish.css', thinkingScriptUri: 'thinking.js', remoteOfficeStyleUri: 'remoteOffice.css', remoteOfficeScriptUri: 'remoteOffice.js', imageStyleUri: 'imageGeneration.css', imageScriptUri: 'imageGeneration.js', styleUri: 'style.css', cacheSolutionScriptUri: 'cacheSolution.js', clipboardUri: 'clipboard.js', scriptUri: 'main.js' })) {
+        for (const [key, file] of Object.entries({ permissionStyleUri: 'permissionPicker.css', permissionScriptUri: 'permissionPicker.js', chatPolishStyleUri: 'chatPolish.css', thinkingScriptUri: 'thinking.js', remoteOfficeStyleUri: 'remoteOffice.css', remoteOfficeScriptUri: 'remoteOffice.js', imageStyleUri: 'imageGeneration.css', imageScriptUri: 'imageGeneration.js', styleUri: 'style.css', cacheSolutionScriptUri: 'cacheSolution.js', clipboardUri: 'clipboard.js', markdownLinksUri: 'markdownLinks.js', scriptUri: 'main.js' })) {
             replacements[key] = String(view.webview.asWebviewUri(vscode.Uri.joinPath(root, file)));
         }
         html = html.replace(/{{(\w+)}}/g, (match, key: string) => replacements[key] ?? match)
@@ -151,6 +152,7 @@ export class LeftChatView {
         if (!message || typeof message.type !== 'string') return;
         if (['leftSessions/show', 'leftSessions/list', 'editorSession/new', 'editorSession/list'].includes(message.type)) { await this.showConversation(); return; }
         if (this.mode === 'chat') {
+            if (message.type === 'topAd/load') { if (this.view) postChatAd(this.view.webview); return; }
             if (message.type === 'clipboard/write') {
                 let ok = false;
                 try { if (typeof message.text === 'string' && message.text.length <= 10 * 1024 * 1024) { await vscode.env.clipboard.writeText(message.text); ok = true; } } catch { /* Never log copied text. */ }

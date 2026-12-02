@@ -42,6 +42,7 @@ summary { cursor: pointer; font-size: 12px; color: var(--vscode-descriptionForeg
 .model-field { margin: 22px 0 16px; }
 .mirror-note, .notice { font-size: 12px; color: var(--vscode-descriptionForeground); line-height: 1.7; margin: -8px 0 20px; }
 .notice { border-left: 2px solid var(--vscode-focusBorder); padding: 10px 14px; margin: 22px 0; white-space: pre-line; }
+.permission-note { margin: 0; overflow-wrap: anywhere; }
 .extension-enablement-notice { white-space: normal; overflow-wrap: anywhere; }
 .extension-enablement-notice strong { display: block; color: var(--vscode-foreground); font-weight: 600; }
 .extension-enablement-notice p { margin: 6px 0 0; }

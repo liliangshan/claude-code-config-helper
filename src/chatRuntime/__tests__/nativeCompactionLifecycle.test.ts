@@ -8,6 +8,17 @@ const route = require('../routeState') as typeof import('../routeState');
 const runtime = require('../../runtime') as typeof import('../../runtime');
 const { buildNativeCompactionPolicy } = require('../../nativeCompactionPolicy') as typeof import('../../nativeCompactionPolicy');
 
+test('the first init makes an otherwise unchanged running child reusable only for that cwd and session', () => {
+    const { CliProcess } = require('../../chat/cli/cliProcess') as typeof import('../../chat/cli/cliProcess');
+    const p = new CliProcess(), config = {cwd:'/fixture',cliPath:'fixture',cliArgs:[],cliEnv:{},transport:'streamJsonStdio' as const,enabled:true};
+    Object.assign(p,{currentConfig:config,isRunning:()=>true});
+    const resumed = {...config,resumeSessionId:'session-A'};
+    p.bindInitialSession('/other','session-A'); assert.equal(p.isRunningWithConfig(resumed),false);
+    p.bindInitialSession(config.cwd,'session-A'); assert.equal(p.isRunningWithConfig(resumed),true);
+    p.bindInitialSession(config.cwd,'session-B'); assert.equal(p.isRunningWithConfig({...resumed,resumeSessionId:'session-B'}),false);
+    assert.equal(p.isRunningWithConfig({...resumed,model:'different'}),false);
+});
+
 test('工具调用 HTTP 空隙不能重启，整轮结束后保留会话应用关闭策略', async () => {
     const messages: Array<Record<string, unknown>> = [];
     let enabled = true;

@@ -118,18 +118,18 @@
     Object.assign(chatTranslations.fr, { codePreviewLabel: 'Aperçu du code', codePreviewTitle: 'Ouvrir automatiquement les fichiers utilisés par Read/Edit. Désactivé par défaut, enregistré par espace de travail. Markdown et onglets du navigateur inchangés, sans redémarrage.' });
     Object.assign(chatTranslations.de, { codePreviewLabel: 'Codevorschau', codePreviewTitle: 'Dateien von Read/Edit automatisch öffnen. Standardmäßig aus, pro Arbeitsbereich gespeichert. Markdown und Browser-Tabs bleiben unverändert; kein Neustart nötig.' });
 
-    /** 两边聊天共享远程办公入口的七语言名称与无障碍提示。 */
+    /** 远程办公按钮和语音预告的名称、悬停提示及无障碍标签，两侧聊天共用。 */
     const remoteOfficeTranslations = {
-        en: ['Remote office', 'View this directory’s remote binding status or sign in and bind'],
-        'zh-cn': ['远程办公', '查看当前目录的远程绑定状态，未绑定时登录并绑定'],
-        'zh-tw': ['遠端辦公', '檢視目前目錄的遠端綁定狀態，未綁定時登入並綁定'],
-        ja: ['リモートワーク', 'このディレクトリの登録状態を確認、未登録ならログインして登録'],
-        ko: ['원격 근무', '현재 디렉터리의 원격 연결 상태 확인 또는 로그인 후 연결'],
-        fr: ['Télétravail', 'Voir l’association distante de ce dossier ou se connecter pour l’associer'],
-        de: ['Remote-Arbeit', 'Remote-Bindung dieses Verzeichnisses prüfen oder anmelden und binden']
+        en: ['Remote office', 'View this directory’s remote binding status or sign in and bind', 'Coming to Remote office: dictate a request in the app or mini program and turn it into text.'],
+        'zh-cn': ['远程办公', '查看当前目录的远程绑定状态，未绑定时登录并绑定', '远程办公即将支持语音提需求：在 App 或小程序中说出需求，即可转成文字。'],
+        'zh-tw': ['遠端辦公', '檢視目前目錄的遠端綁定狀態，未綁定時登入並綁定', '遠端辦公即將支援語音輸入：在 App 或小程式中說出需求，即可轉成文字。'],
+        ja: ['リモートワーク', 'このディレクトリの登録状態を確認、未登録ならログインして登録', '近日対応予定：アプリやミニプログラムで依頼を話すと、テキストに変換されます。'],
+        ko: ['원격 근무', '현재 디렉터리의 원격 연결 상태 확인 또는 로그인 후 연결', '원격 근무에 추가될 기능입니다. 앱이나 미니 프로그램에서 요청을 말하면 텍스트로 변환됩니다.'],
+        fr: ['Télétravail', 'Voir l’association distante de ce dossier ou se connecter pour l’associer', 'Bientôt en télétravail : dictez votre demande dans l’application ou le mini-programme pour la convertir en texte.'],
+        de: ['Remote-Arbeit', 'Remote-Bindung dieses Verzeichnisses prüfen oder anmelden und binden', 'Demnächst für Remote-Arbeit: Anfragen in der App oder im Miniprogramm diktieren und in Text umwandeln.']
     };
     Object.entries(remoteOfficeTranslations).forEach(([language, labels]) => {
-        Object.assign(chatTranslations[language], { remoteOfficeLabel: labels[0], remoteOfficeTitle: labels[1] });
+        Object.assign(chatTranslations[language], { remoteOfficeLabel: labels[0], remoteOfficeTitle: labels[1], remoteOfficeVoiceHint: labels[2] });
     });
 
     /** 缓存低命中解决方案文案，动态弹窗打开时按当前语言读取。 */
@@ -655,6 +655,7 @@
         dragDepth: 0,
         chatRunning: false,
         backendRunning: false,
+        hasHostRunningState: false,
         compacting: false,
         renderedCompactions: new Set()
     };
@@ -1083,7 +1084,7 @@
     }
 
     /**
-     * 创建两边聊天共享的快捷操作栏，远程办公入口固定放在代码预览之后。
+     * 创建两边聊天共享的快捷操作栏；远程办公按钮与只读语音预告一起换行。
      *
      * 该区域通过运行时脚本动态注入，避免直接修改静态 index.html 结构。
      */
@@ -1166,7 +1167,16 @@
         remoteOfficeButton.dataset.i18nAriaLabel = 'remoteOfficeLabel';
         remoteOfficeButton.title = t('remoteOfficeTitle');
         remoteOfficeButton.setAttribute('aria-label', t('remoteOfficeLabel'));
-        shortcutBar.appendChild(remoteOfficeButton);
+        const voiceHint = document.createElement('span');
+        voiceHint.className = 'composer-remote-voice-hint';
+        voiceHint.setAttribute('role', 'img');
+        voiceHint.dataset.i18nTitle = 'remoteOfficeVoiceHint';
+        voiceHint.dataset.i18nAriaLabel = 'remoteOfficeVoiceHint';
+        voiceHint.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true" focusable="false"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-4 0h8"/></svg>';
+        const officeTools = document.createElement('span');
+        officeTools.className = 'composer-remote-office-tools';
+        officeTools.append(remoteOfficeButton, voiceHint);
+        shortcutBar.appendChild(officeTools);
 
         composerBox.insertAdjacentElement('afterend', shortcutBar);
         renderBrowserAutoApproveHint();
@@ -2053,10 +2063,10 @@
      * default/auto/plan 等高级模式放到聊天快捷入口里造成误选。
      */
     function renderPermissionModeSelect() {
-        if (!(permissionModeSelectEl instanceof HTMLSelectElement)) return;
-        const mode = composerState.permissionMode === 'bypassPermissions' ? 'bypassPermissions' : 'acceptEdits';
-        permissionModeSelectEl.value = mode;
-        permissionModeSelectEl.title = mode === 'bypassPermissions' ? t('permissionBypass') : t('permissionAcceptEdits');
+        if (!(permissionModeSelectEl instanceof HTMLButtonElement)) return;
+        window.llsAccessPicker.bind(permissionModeSelectEl, currentLanguage, composerState.permissionMode, mode => {
+            if (!composerState.chatRunning) post({ type: 'permissionMode/select', mode });
+        });
     }
 
     /**
@@ -2126,8 +2136,9 @@
         sendEl.dataset.mode = composerState.chatRunning ? 'stop' : 'send';
     }
 
+    /** Message cards own their pending decoration, not the host's confirmed send/stop state. */
     function setChatPendingFromMessage(pending) {
-        setChatRunning(composerState.backendRunning || !!pending);
+        if (!composerState.hasHostRunningState) setChatRunning(composerState.backendRunning || !!pending);
     }
 
     /**
@@ -2139,6 +2150,7 @@
      * @param {boolean} running 是否运行中。
      */
     function applyRunningDisabledControls(running) {
+        if (running) window.llsAccessPicker.close(false);
         const selectors = [
             '[data-role="model-select"]',
             '[data-role="permission-mode-select"]',
@@ -2712,6 +2724,19 @@
      * @param {string} markdownText 原始 Markdown 文本。
      * @returns {HTMLElement|undefined} 本次渲染产生的根节点。
      */
+    // Read the attribute, not anchor.href: relative paths belong to the workspace, not the Webview.
+    function openMarkdownFileLink(event) {
+        const link = event.target.closest('a[href]');
+        if (!link) return;
+        const href = link.getAttribute('href').trim();
+        if (!href || /^(?:[#?]|\/\/)/.test(href)) return;
+        if (/^[a-z][a-z\d+.-]*:/i.test(href) && !/^(?:file:\/\/|[a-z]:[\\/])/i.test(href)) return;
+        const lines = href.match(/#L(\d+)(?:-L?(\d+))?$/);
+        event.preventDefault();
+        post({ type: 'file/open', markdown: true, path: lines ? href.slice(0, lines.index) : href,
+            line: lines ? Number(lines[1]) : undefined, endLine: lines && lines[2] ? Number(lines[2]) : undefined });
+    }
+
     function renderMarkdown(container, markdownText) {
         if (!markdownText) return undefined;
         if (isLongOutput(markdownText)) {
@@ -2719,6 +2744,7 @@
         }
         const wrapper = document.createElement('div');
         wrapper.className = 'root_-a7MRw markdownRoot_07S1Yg';
+        wrapper.addEventListener('click', openMarkdownFileLink);
         // 按行分割，执行简易 Markdown 解析
         const lines = markdownText.split('\n');
         let i = 0;
@@ -2982,14 +3008,19 @@
             return stash('<code class="inlineCode_-a7MRw" data-copy="1" title="' + t('copy') + '">' + code
                 + '<span class="inlineCopyIcon_-a7MRw" aria-hidden="true">' + COPY_ICON_SVG + '</span></code>');
         });
-        // 图片 ![alt](url)
-        escaped = escaped.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, function (_, alt, url) {
-            return stash('<img src="' + url.replace(/"/g, '&quot;') + '" alt="' + alt.replace(/"/g, '&quot;') + '">');
-        });
-        // 链接 [text](url)
-        escaped = escaped.replace(/\[([^\]]+)\]\(([^)]+)\)/g, function (_, text, url) {
-            return stash('<a href="' + url.replace(/"/g, '&quot;') + '">' + text + '</a>');
-        });
+        // Use the same balanced destinations as host-side file tags, before parsing bare URLs.
+        const links = globalThis.llsScanMarkdownLinks(escaped);
+        if (links.length) {
+            let from = 0, rendered = '';
+            for (const link of links) {
+                const url = link.href.replace(/"/g, '&quot;');
+                rendered += escaped.slice(from, link.start) + stash(link.image
+                    ? '<img src="' + url + '" alt="' + link.label.replace(/"/g, '&quot;') + '">'
+                    : '<a href="' + url + '">' + link.label + '</a>');
+                from = link.end;
+            }
+            escaped = rendered + escaped.slice(from);
+        }
         // 纯文本 URL 自动识别（http/https 以及裸 www.）
         escaped = escaped.replace(/(\bhttps?:\/\/[^\s<]+|\bwww\.[^\s<]+)/gi, function (raw) {
             var url = raw;
@@ -3434,6 +3465,7 @@
             post({
                 type: 'file/open',
                 path: segment.filePath,
+                markdown: /^!?\[/.test(segment.sourceText || ''),
                 line: segment.startLine,
                 endLine: segment.endLine
             });
@@ -5537,8 +5569,22 @@
      * 默认显示的当前文件附件以虚线 pill 形式预览，不会真正进入 prompt，
      * 用户点击对应 pill 后才会被提升为 manual 并参与本次发送。
      */
+    let pendingSidebarSend;
+    let composerRevision = 0;
+    /** Clear only an unchanged draft after the matching main CLI write. Never replay an uncertain send. */
+    function settleSidebarSend(message) {
+        const sent = pendingSidebarSend;
+        if (!sent || message.submissionId !== sent.id) return;
+        pendingSidebarSend = undefined;
+        if (!message.accepted) { setChatRunning(!!composerState.backendRunning); return; }
+        if (composerRevision !== sent.revision || composerEl.value !== sent.value) return;
+        composerEl.value = '';
+        composerState.attachments = composerState.attachments.filter(item => !sent.attachments.includes(item));
+        renderAttachments(); autoResizeComposer();
+    }
+    /** Submit the current composer once; the sidebar keeps the original input until the host replies. */
     function sendComposerText() {
-        if (!(composerEl instanceof HTMLTextAreaElement)) return;
+        if (!(composerEl instanceof HTMLTextAreaElement) || pendingSidebarSend || composerState.chatRunning) return;
         const text = composerEl.value.trim();
         const activeItems = composerState.attachments.filter((item) => item.source !== 'default');
         if (activeItems.some(item => item.path.startsWith('__pending__/'))) {
@@ -5549,6 +5595,12 @@
         if (!text && attachments.length === 0) return;
         scrollAfterNextPendingAssistant = true;
         setChatRunning(true);
+        if (document.body.classList.contains('sidebar-chat')) {
+            const id = crypto.randomUUID();
+            pendingSidebarSend = { id, value: composerEl.value, revision: composerRevision, attachments: activeItems };
+            post({ type: 'user/send', text, attachments, submissionId: id });
+            return;
+        }
         post({ type: 'user/send', text, attachments });
         composerEl.value = '';
         composerState.attachments = [];
@@ -5661,6 +5713,29 @@
         if (state && state.state === 'waiting_recovery') recoveryViewTimer = setInterval(renderRequestRecoveryStatus, 1000);
     }
 
+    /** Paint the public header only after the image loads; an invalid or absent link is not interactive. */
+    function renderTopAd(ad) {
+        const slot = document.querySelector('[data-top-ad]');
+        if (!slot || !ad || typeof ad.image !== 'string') return;
+        let src;
+        try { src = new URL(ad.image); } catch { return; }
+        if (src.origin !== 'https://www.zhineng.dev' || src.username || src.password || !/\.(?:gif|png|jpe?g|webp)$/i.test(src.pathname)) return;
+        const img = document.createElement('img');
+        const labels = { en:'Advertisement', 'zh-cn':'广告', 'zh-tw':'廣告', ja:'広告', ko:'광고', de:'Anzeige', fr:'Publicité' };
+        img.alt = labels[currentLanguage] || labels.en;
+        img.decoding = 'async'; img.referrerPolicy = 'no-referrer';
+        let child = img;
+        if (typeof ad.link === 'string') {
+            try { const url = new URL(ad.link); if (/^https?:$/.test(url.protocol) && !url.username && !url.password) {
+                const anchor = document.createElement('a'); anchor.href = url.href; anchor.target = '_blank'; anchor.rel = 'sponsored noopener noreferrer';
+                anchor.appendChild(img); child = anchor;
+            } } catch { /* Invalid destination: show artwork only. */ }
+        }
+        img.onload = () => { slot.replaceChildren(child); slot.hidden = false; };
+        img.onerror = () => { slot.replaceChildren(); slot.hidden = true; };
+        img.src = src.href;
+    }
+
     /** Apply host state, including public route-specific guide links, without rebuilding the transcript on link updates. */
     function handleExtensionMessage(event) {
         let message = event.data;
@@ -5670,6 +5745,7 @@
             message = message.message;
         }
         if (typeof message.type !== 'string') return;
+        if (message.type === 'topAd/data') { renderTopAd(message.ad); return; }
         if (message.type === 'remoteOffice/guideLinks') {
             remoteOfficeGuideLinks = message.links;
             updateRemoteOfficeGuideLink();
@@ -5686,6 +5762,9 @@
             console.log('[chat] handleExtensionMessage', message.type, message);
         } catch (_logErr) { /* noop */ }
         switch (message.type) {
+            case 'composer/sendReceipt':
+                settleSidebarSend(message);
+                break;
             case 'editorHistory/state':
                 updateEditorHistory(message);
                 break;
@@ -5717,7 +5796,8 @@
             case 'session/init':
                 if (!message.historyOnly) {
                     updateRequestRecoveryStatus(null);
-                    setChatRunning(false);
+                    // A transcript refresh is not a turn-completion event.
+                    if (!composerState.hasHostRunningState) setChatRunning(false);
                     currentCliPath = message.cliPath || '';
                     currentCliStatus = '';
                     currentCliDetail = '';
@@ -5865,6 +5945,7 @@
                 renderModelPickerCompactionList();
                 break;
             case 'chat/running':
+                composerState.hasHostRunningState = true;
                 composerState.backendRunning = !!message.running;
                 setChatRunning(composerState.backendRunning);
                 break;
@@ -5878,8 +5959,13 @@
                     reasoningEffortSelectEl.disabled = false;
                 }
                 break;
+            case 'permissionMode/applied': {
+                const words = window.llsAccessPicker.labels(currentLanguage);
+                showToast('success', words[0] + ': ' + words[message.mode === 'bypassPermissions' ? 3 : 1]);
+                break;
+            }
             case 'permissionMode/current':
-                composerState.permissionMode = message.mode === 'bypassPermissions' ? 'bypassPermissions' : 'acceptEdits';
+                composerState.permissionMode = message.mode || 'acceptEdits';
                 renderPermissionModeSelect();
                 break;
             case 'askUser/closed':
@@ -6392,13 +6478,7 @@
         reasoningEffortSelectEl.disabled = true;
         post({ type: 'reasoningEffort/select', effort });
     });
-    permissionModeSelectEl?.addEventListener('change', () => {
-        if (!(permissionModeSelectEl instanceof HTMLSelectElement)) return;
-        const mode = permissionModeSelectEl.value === 'bypassPermissions' ? 'bypassPermissions' : 'acceptEdits';
-        composerState.permissionMode = mode;
-        renderPermissionModeSelect();
-        post({ type: 'permissionMode/select', mode });
-    });
+    renderPermissionModeSelect();
     modelPickerCacheTtlSelectEl?.addEventListener('change', () => {
         if (!(modelPickerCacheTtlSelectEl instanceof HTMLSelectElement)) return;
         const ttl = modelPickerCacheTtlSelectEl.value === '5m' || modelPickerCacheTtlSelectEl.value === '1h' ? modelPickerCacheTtlSelectEl.value : 'default';
@@ -6481,6 +6561,7 @@
     });
     composerEl?.addEventListener('input', autoResizeComposer);
     composerEl?.addEventListener('input', function () {
+        composerRevision++;
         if (editorConversationId) post({ type: 'editorSession/draft', text: composerEl.value, attachments: composerState.attachments });
     });
     document.addEventListener('paste', (event) => {
@@ -6551,5 +6632,6 @@
     autoResizeComposer();
     renderEmptyState();
     post({ type: 'webview/ready' });
+    post({ type: 'topAd/load' });
     post({ type: 'log', level: 'info', message: '[boot] chat webview script loaded, drop handlers attached (v2)' });
 }());

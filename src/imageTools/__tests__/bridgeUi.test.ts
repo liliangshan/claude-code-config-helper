@@ -140,7 +140,7 @@ test('GIF UI submits the capability with both sources but never stores request a
     const sent: any[] = [];
     const fields = { enabled: { checked: true }, supportsPng: { checked: true }, supportsJpg: { checked: false }, supportsGif: { checked: true }, supportsSvg: { checked: true }, providerId: { value: 'provider' }, providerModel: { value: 'image-provider' }, customModel: { value: 'image-custom' }, baseUrl: { value: 'https://example.com' }, noAuth: { checked: true }, apiKey: { value: '' } };
     let selected = 'provider';
-    const submit = runInNewContext(source.slice(start, end) + '\nsubmit;', { state: { config: { revision: 4 } }, draftRevision: 4, form: { reportValidity: () => true }, fields,
+    const submit = runInNewContext(source.slice(start, end) + '\nsubmit;', { state: { config: { revision: 4 } }, draftRevision: 4, draftEdits: 0, checking: false, checkedDraft: 0, form: { reportValidity: () => true }, fields,
         source: () => selected, deleteKey: false, crypto: { randomUUID: () => 'save' }, save: {}, check: {}, feedback: {}, post: (message: any) => sent.push(message) });
     submit(false); selected = 'custom'; submit(false);
     for (const message of sent) {

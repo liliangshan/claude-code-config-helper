@@ -2,8 +2,7 @@
 
 import type { ChatSegment } from '../protocol';
 
-/** Markdown 链接文件引用正则，匹配 [label](path#L10-L20)。 */
-const MARKDOWN_LINK_REF = /\[([^\]]+)\]\((?!https?:\/\/|mailto:|javascript:|command:|data:)([^)#\s]+)(?:#L(\d+)(?:-L?(\d+))?)?\)/g;
+import { scanMarkdownLinks } from '../../../media/chat/markdownLinks';
 
 /** 明确路径文件引用正则，匹配 src/foo.ts:42:3 这类带扩展名路径。 */
 const PLAIN_PATH_REF = /((?:[A-Za-z]:)?(?:\.{1,2}[\\/])?(?:[\w.-]+[\\/])*[\w.-]+\.[A-Za-z0-9]+)(?::(\d+)(?::(\d+))?)?/g;
@@ -24,34 +23,18 @@ const URL_RANGE = /\b[a-z][a-z0-9+.-]*:\/\/\S+/gi;
  * @returns 文件引用片段列表。
  */
 export function scanFileRefs(text: string): ChatSegment[] {
-    const markdownRefs = scanMarkdownLinks(text);
-    const excludedRanges = [...collectMarkdownLinkRanges(text), ...collectUrlRanges(text)];
-    return [...markdownRefs, ...scanPlainPaths(text, excludedRanges)];
-}
-
-/**
- * 扫描 Markdown 链接形式的文件引用。
- *
- * @param text 待扫描文本。
- * @returns 文件引用片段列表。
- */
-function scanMarkdownLinks(text: string): ChatSegment[] {
+    const links = scanMarkdownLinks(text);
+    const excludedRanges: Array<[number, number]> = links.map(link => [link.start, link.end]);
     const segments: ChatSegment[] = [];
-    for (const match of text.matchAll(MARKDOWN_LINK_REF)) {
-        const label = match[1] || match[2];
-        const filePath = match[2];
-        if (!filePath || isUnsafePath(filePath)) continue;
-        segments.push({
-            kind: 'fileRef',
-            text: label,
-            filePath,
-            startLine: toPositiveInt(match[3]),
-            endLine: toPositiveInt(match[4]),
-            sourceText: match[0],
-            confidence: 'high'
-        });
+    for (const link of links) {
+        const lines = link.href.match(/#L(\d+)(?:-L?(\d+))?$/);
+        const filePath = lines ? link.href.slice(0, lines.index) : link.href;
+        if (!filePath || filePath.includes('#') || isUnsafePath(filePath)) continue;
+        segments.push({ kind: 'fileRef', text: link.label || filePath, filePath,
+            startLine: toPositiveInt(lines?.[1]), endLine: toPositiveInt(lines?.[2]),
+            sourceText: text.slice(link.start, link.end), confidence: 'high' });
     }
-    return segments;
+    return [...segments, ...scanPlainPaths(text, excludedRanges.concat(collectUrlRanges(text)))];
 }
 
 /**
@@ -77,25 +60,6 @@ function scanPlainPaths(text: string, excludedRanges: Array<[number, number]> = 
         });
     }
     return segments;
-}
-
-/**
- * 收集 Markdown 链接在原文中的字符范围。
- *
- * 普通路径扫描会跳过这些范围，避免把 `[label](src/a.ts)` 内部的 `src/a.ts`
- * 再识别成第二个 fileRef。
- *
- * @param text 待扫描文本。
- * @returns Markdown 链接的半开区间列表。
- */
-function collectMarkdownLinkRanges(text: string): Array<[number, number]> {
-    const ranges: Array<[number, number]> = [];
-    for (const match of text.matchAll(MARKDOWN_LINK_REF)) {
-        const start = match.index ?? -1;
-        if (start < 0) continue;
-        ranges.push([start, start + match[0].length]);
-    }
-    return ranges;
 }
 
 /**
@@ -132,7 +96,7 @@ function isIndexInRanges(index: number, ranges: Array<[number, number]>): boolea
  * @returns 不应作为本地文件引用时返回 true。
  */
 function isUnsafePath(filePath: string): boolean {
-    return URL_LIKE.test(filePath) && !/^[A-Za-z]:/.test(filePath);
+    return filePath.startsWith('//') || filePath.startsWith('?') || (URL_LIKE.test(filePath) && !/^(?:file:\/\/|[A-Za-z]:[\\/])/i.test(filePath));
 }
 
 /**

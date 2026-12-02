@@ -26,6 +26,7 @@ import { AUTO_COMPACT_SETTING_KEY } from '../nativeCompactionPolicy';
 import { getCodePreviewEnabled, setCodePreviewEnabled } from '../editorAutoOpen';
 import { getChatViewHost, getConfigManager, getLlsTaskService } from '../runtime';
 import {
+    mainResumeId,
     currentChatCliSessionIdSync,
     getChatCliConfigService,
     getChatCliSessionStore,
@@ -142,16 +143,35 @@ export async function stopMainFromRemote(stillCurrent: () => boolean): Promise<v
     }, () => interruptMainRemote(true));
 }
 
-/**
- * 处理 Chat Webview 消息，并将会话/CLI 状态变更操作按到达顺序串行执行。
- *
- * `user/cancel` 与 `askUser/answers` 必须即时处理，不能排在长操作后面；日志也无需
- * 参与状态队列。帮助和远程办公入口同样即时处理，不等待任务或改变会话；其余消息进入同一队列，确保 `session/resume` 完成 CLI 重启之后，
- * 紧接着的 `user/send` 才会写入新会话对应的进程。
- *
- * @param message WebviewToExtension 协议消息。
- */
+const pendingLocalSends = new Set<AbortController>();
+
+/** Track each queued local send until CLI write or refusal; neither outcome replays the request. */
+async function dispatchLocalSend(message: Extract<WebviewToExtension, { type: 'user/send' }>, signal: AbortSignal): Promise<void> {
+    let accepted = false;
+    try {
+        signal.throwIfAborted();
+        if ((await import('../setup/gate')).isCliUpdateInProgress()) throw new Error('CLI 更新中，本条消息未发送。请在更新完成后手动发送。');
+        const config = getChatCliConfigService()?.getConfig();
+        if (config?.cwd) await mainResumeId(config.cwd);
+        const prompt = buildPromptWithAttachments(message.text, message.attachments);
+        const segments = await buildUserDisplaySegments(prompt, message.attachments);
+        signal.throwIfAborted();
+        await appendLocalChatMessage('user', prompt, segments);
+        requireDeps().armHttpExpectation(prompt);
+        (await import('../remoteWorkspace/mainRuntime')).beginMainNotificationRun();
+        await sendUserMessageToCli(prompt, { composerInput: message.text, signal });
+        accepted = true;
+    } finally {
+        if (message.submissionId) await getChatViewHost()?.postMessage({ type: 'composer/sendReceipt', submissionId: message.submissionId, accepted });
+    }
+}
+
+/** Serialize sends behind history switches; cancellation, tool replies and navigation remain immediate. */
 export async function handleChatWebviewMessage(message: WebviewToExtension): Promise<void> {
+    // A cancelled queued submission must never reach stdin after a long prepare/compaction wait.
+    if (message.type === 'user/cancel') {
+        for (const controller of pendingLocalSends) controller.abort();
+    }
     if (message.type === 'session/clear' || message.type === 'session/resume') {
         (await import('../remoteWorkspace/officeDialog')).cancelOfficeDialog('main');
     }
@@ -174,7 +194,11 @@ export async function handleChatWebviewMessage(message: WebviewToExtension): Pro
     if (message.type === 'user/cancel' || message.type === 'askUser/answers' || message.type === 'log' || message.type === 'codePreview/select' || message.type === 'help/open') {
         return dispatchChatWebviewMessage(message);
     }
-    const run = orderedMessageQueue.then(() => dispatchChatWebviewMessage(message));
+    const controller = message.type === 'user/send' ? new AbortController() : undefined;
+    if (controller) pendingLocalSends.add(controller);
+    const run = orderedMessageQueue.then(() => message.type === 'user/send' && controller
+        ? dispatchLocalSend(message, controller.signal) : dispatchChatWebviewMessage(message))
+        .finally(() => { if (controller) pendingLocalSends.delete(controller); });
     // 单条消息失败只交给对应调用方，队列继续服务后续消息。
     orderedMessageQueue = run.catch(() => undefined);
     return run;
@@ -186,7 +210,7 @@ export async function handleChatWebviewMessage(message: WebviewToExtension): Pro
  * @param message WebviewToExtension 协议消息。
  */
 async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<void> {
-    if ((await import('../setup/gate')).isCliUpdateInProgress() && ['user/send', 'user/resend', 'request/retry', 'cli/restart', 'cli/restartOnly', 'session/resume', 'session/clear'].includes(message.type)) {
+    if ((await import('../setup/gate')).isCliUpdateInProgress() && ['user/resend', 'request/retry', 'cli/restart', 'cli/restartOnly', 'session/resume', 'session/clear'].includes(message.type)) {
         await showChatToast('warn', 'CLI 更新中，请等待会话重启完成。'); return;
     }
     switch (message.type) {
@@ -201,6 +225,7 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
                 messages: chatSessionState.messages,
                 cliPath: getChatCliConfigService()!.getConfig().cliPath ?? ''
             });
+            await getChatViewHost()?.postMessage({ type: 'chat/running', running: !!mainComposerRunID() });
             const titleCwd = getChatCliConfigService()?.getConfig().cwd;
             const titleSessionId = routes.normal.sessionId || (titleCwd ? await getChatCliSessionStore()?.readSessionId(titleCwd, 'normal') : '');
             if (titleCwd && titleSessionId) await pushSessionTitleToWebview(titleCwd, titleSessionId);
@@ -219,15 +244,6 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
             await postActiveEditorAttachmentToChat();
             await requireDeps().maybePostTaskFlowRestorePrompt();
             await requireDeps().postBrowserAutoApproveState();
-            return;
-        case 'user/send':
-            {
-                const prompt = buildPromptWithAttachments(message.text, message.attachments);
-                await appendLocalChatMessage('user', prompt, await buildUserDisplaySegments(prompt, message.attachments));
-                requireDeps().armHttpExpectation(prompt);
-                (await import('../remoteWorkspace/mainRuntime')).beginMainNotificationRun();
-                await sendUserMessageToCli(prompt, { composerInput: message.text });
-            }
             return;
         case 'file/pick':
             await pickChatContextFiles();
@@ -431,7 +447,7 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
             return;
         }
         case 'file/open':
-            await openWorkspaceFileReference(message.path, message.line, message.endLine);
+            await openWorkspaceFileReference(message.path, message.line, message.endLine, undefined, message.markdown === true);
             return;
         case 'tokenBudget/compactNow': {
             const sessionId = currentChatCliSessionIdSync();
@@ -682,7 +698,7 @@ export async function handleRouteSelect(route: ChatRoute): Promise<void> {
  * 读取当前 Chat CLI 权限模式并推送到 Chat Webview。
  */
 export async function postChatPermissionMode(): Promise<void> {
-    const mode = normalizeQuickPermissionMode(getChatCliConfigService()?.getConfig().permissionMode);
+    const mode = getChatCliConfigService()?.getConfig().permissionMode ?? 'acceptEdits';
     await getChatViewHost()?.postMessage({ type: 'permissionMode/current', mode });
 }
 
@@ -836,31 +852,18 @@ export async function postChatUiLanguage(): Promise<void> {
 }
 
 /**
- * 将配置中的 Claude CLI 权限模式压缩为聊天输入框快捷选项。
- *
- * 快捷下拉框只展示 `acceptEdits` 与 `bypassPermissions`；如果用户在 settings.json
- * 中手写了 default/auto/dontAsk/plan 等其它值，这里统一按 acceptEdits 展示，避免
- * 快捷入口暴露过多高级策略。
- *
- * @param mode 当前配置中的权限模式。
- * @returns 可显示在 Chat 输入框里的快捷权限模式。
- */
-export function normalizeQuickPermissionMode(mode: string | undefined): ChatQuickPermissionMode {
-    return mode === 'bypassPermissions' ? 'bypassPermissions' : 'acceptEdits';
-}
-
-/**
  * 从 Chat 输入框切换 Claude CLI 权限模式，写入配置并自动重启长连接。
  *
  * @param mode 用户在快捷下拉框中选择的权限模式。
  */
 export async function selectChatPermissionMode(mode: ChatQuickPermissionMode): Promise<void> {
+    if (mode !== 'acceptEdits' && mode !== 'bypassPermissions') throw new Error('Invalid quick permission mode');
     if (!getChatCliConfigService()) throw new Error('Chat CLI 配置服务尚未初始化');
     await getChatCliConfigService()!.updatePermissionMode(mode);
     await postChatPermissionMode();
     Logger.info(`Chat 输入框切换权限模式：${mode}，将通过 --permission-mode 重启 CLI`);
     await restartChatCli({ silent: true });
-    await showChatToast('success', `权限模式已切换为：${mode}`);
+    await getChatViewHost()?.postMessage({type:'permissionMode/applied', mode});
 }
 
 /**

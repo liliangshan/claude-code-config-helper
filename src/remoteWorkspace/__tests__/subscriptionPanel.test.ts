@@ -42,7 +42,7 @@ for (const [language, route, initial] of [['zh-cn','global','CNY'], ['en','cn','
     runInNewContext(script, { acquireVsCodeApi: () => ({ postMessage: (msg: any) => sent.push(msg) }), document: { getElementById: () => root, createElement: element }, window: { addEventListener(_: string, fn: typeof load) { load = fn; } } });
     const prices = ['CNY','USD'].flatMap(currency => ['month','year'].map(period => ({ currency, period, amountMinor: 990 })));
     load({ data: { id: sent[0].id, result: { planCode: 'standard', source: 'purchase', plans: [{code:'standard', prices}] } } });
-    const findButton = (name: string) => descendants(root).find(n => n.tag === 'button' && n.textContent === name)!;
+    const findButton = (name: string) => descendants(root).find(n => n.tag === 'button' && (n.textContent === name || (language === 'zh-cn' && ['CNY','USD'].includes(name) && n.textContent.endsWith(' · '+name))))!;
     const renew = language === 'en' ? 'Renew' : '续费';
     assert.equal(findButton(initial).attrs['aria-pressed'], 'true');
     findButton('CNY').click(); findButton(language === 'en' ? 'Yearly' : '年付').click();
@@ -56,11 +56,14 @@ for (const [language, route, initial] of [['zh-cn','global','CNY'], ['en','cn','
     const ticket='d'.repeat(48);
     t.mock.method(require('../client'),'remoteRequest',async (target:string,path:string,body:unknown,auth:unknown)=>{assert.equal(target,base);assert.equal(path,'subscriptions/checkout/handoff');assert.deepEqual(body,{});assert.deepEqual(auth,{token:'fixture-private'});return {ticket};});
     await receive(choice); assert.deepEqual(opened, [base + `checkout?currency=USD&plan=standard&period=year&lang=${language==='en'?'en':'zh-CN'}&via=handoff#ticket=`+ticket]);
+    findButton(language==='en'?'Buy with Dodo':'通过 Dodo 购买').click();
+    const voice=sent.at(-1);assert.equal(voice.plan,'voice');await receive(voice);
+    assert.equal(opened[1],base+`checkout?currency=USD&item=voice&lang=${language==='en'?'en':'zh-CN'}&via=handoff#ticket=`+ticket);
     await receive({ ...choice, plan: 'free' }); await receive({ ...choice, period: 'unexpected' });
     // Hosted USD checkout, not the extension, decides eligibility even for a lifetime gift or missing quotes.
     load({data:{id:sent[0].id,result:{planCode:'unlimited',source:'gift',expiresAt:'2999-12-31T16:00:00Z',plans:[{code:'unlimited',prices:[]}]}}});
     findButton(renew).click(); assert.equal(sent.at(-1).kind,'usdCheckout');
     findButton('CNY').click(); assert.ok(findButton(renew).disabled);
-    current = false; await receive(choice); assert.equal(opened.length, 1);
+    current = false; await receive(choice); assert.equal(opened.length, 2);
   });
 }

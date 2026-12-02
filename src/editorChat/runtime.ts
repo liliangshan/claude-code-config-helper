@@ -84,6 +84,8 @@ export class EditorChatRuntime {
     private continuationTimer?: NodeJS.Timeout;
     private readonly permissions = new Map<string, unknown>();
     private readonly background = new Set<string>();
+    /** Shells explicitly launched in the background, identified by their paired CLI launch receipts. */
+    private readonly detachedShells = new Set<string>();
     private turnFinished = false;
     private turnFailed = false;
     private flowPaused = true;
@@ -369,6 +371,7 @@ export class EditorChatRuntime {
         const cli = this.cli;
         await cli?.stop();
         if (this.cli === cli) this.cli = undefined;
+        this.background.clear(); this.detachedShells.clear(); // Never carry job ownership into a replacement CLI.
         cli?.dispose(); this.applied = '';
     }
     /** Bind only once; saved request IDs are never replaced and legacy history cannot adopt new raw response IDs. */
@@ -446,7 +449,7 @@ export class EditorChatRuntime {
     private async pushSettings(): Promise<void> {
         this.pushModelChoices();
         const s = this.data.settings;
-        this.post({ type: 'permissionMode/current', mode: s.permissionMode === 'bypassPermissions' ? 'bypassPermissions' : 'acceptEdits' });
+        this.post({ type: 'permissionMode/current', mode: s.permissionMode });
         this.post({ type: 'reasoningEffort/current', effort: s.reasoningEffort }); this.post({ type: 'cacheTtl/current', ttl: s.cacheTtl });
         this.post({ type: 'subagents/current', enabled: s.subagentsEnabled });
         this.post({ type: 'autoCompact/current', enabled: s.autoCompactEnabled, pending: this.busy && this.applied !== JSON.stringify(this.currentSettings()) });
@@ -620,9 +623,13 @@ export class EditorChatRuntime {
             const previousSessionId = this.data.cliSessionId;
             if (getImageService()) await imageScope(this.data.cwd, this.data.conversationId, event.sessionId, this.data.title).catch(() => {});
             if (!this.data.cliSessionId) this.relay.usageRegistry.bindInitialSession(this.data.conversationId, event.sessionId);
+            if (previousSessionId && previousSessionId !== event.sessionId) { this.background.clear(); this.detachedShells.clear(); }
             this.data.cliSessionId = event.sessionId; this.relay.sessionId = event.sessionId;
             if (this.recoveryIdentity) this.recoveryIdentity = this.recovery.bindSession(this.recoveryIdentity, event.sessionId) ?? this.recoveryIdentity;
             if (previousSessionId !== event.sessionId) await this.persist();
+        }
+        if (event.type === 'segments' && event.detachedShellIds && (!event.sessionId || !this.data.cliSessionId || event.sessionId === this.data.cliSessionId)) {
+            for (const id of event.detachedShellIds) this.detachedShells.add(id);
         }
         if (event.type === 'segments' && event.segments.length > 0 && this.assistant) {
             const currentSegments: ChatSegment[] = [];
@@ -687,25 +694,33 @@ export class EditorChatRuntime {
     private updateBackgroundTasks(event: Extract<ParsedCliEvent, { type: 'backgroundTasks/snapshot' | 'backgroundTasks/update' }>): void {
         if (event.sessionId && this.data.cliSessionId && event.sessionId !== this.data.cliSessionId) return;
         if (event.type === 'backgroundTasks/snapshot') {
+            const next = new Set(event.tasks.map(task => task.taskId));
+            for (const id of this.detachedShells) if (!next.has(id)) this.detachedShells.delete(id);
             this.background.clear();
-            for (const task of event.tasks) this.background.add(task.taskId);
+            for (const id of next) this.background.add(id);
             return;
         }
         const { status, end_time: endTime } = event.patch;
         if (['completed', 'failed', 'cancelled', 'canceled', 'killed'].includes(status ?? '')
             || (typeof endTime === 'number' && Number.isFinite(endTime))) {
             this.background.delete(event.taskId);
+            this.detachedShells.delete(event.taskId);
         } else if (['running', 'pending', 'queued'].includes(status ?? '')) {
             this.background.add(event.taskId);
         }
     }
     /**
      * Complete the visible turn without revoking the still-running CLI's private relay capability.
+     * Local chat may continue after a confirmed detached shell launch; that job remains tracked for lifecycle guards.
      * Late CLI side requests remain authorized until cancellation, restart, process exit or host shutdown.
      * @returns Completion after owned work settles and the finished state is persisted.
      */
     private async finishTurn(): Promise<void> {
-        if (!this.busy || !this.turnFinished || this.background.size || this.relay.inFlight) return;
+        if (!this.busy || !this.turnFinished || this.relay.inFlight) return;
+        // A launch receipt confirms that Bash handed back control, not that its process exited.
+        // Keep the process tracked for shutdown/restart guards, but do not wait for its lifetime to accept another prompt.
+        if (this.background.size && ((this.remoteCommand && !this.remoteOutcome) || this.service.hasActiveWorkflow())) return;
+        for (const id of this.background) if (!this.detachedShells.has(id)) return;
         this.busy = false; this.data.lastRunState = this.turnFailed ? 'interrupted' : 'idle';
         if (this.assistant) { this.assistant.pending = false; this.post({ type: 'message/patch', id: this.assistant.id, segments: [], pending: false }); }
         this.post({ type: 'chat/running', running: false }); await this.persist();
@@ -986,7 +1001,7 @@ export class EditorChatRuntime {
             case 'tokenBudget/compactNow': await this.send('/compact', undefined, true); return;
             case 'config/open': await vscode.commands.executeCommand('claudeRouter.openConfigPanel'); return;
             case 'cli/selectPath': await vscode.commands.executeCommand('claudeRouter.chat.selectCli'); return;
-            case 'file/open': await openWorkspaceFileReference(path.isAbsolute(String(m.path)) ? String(m.path) : path.join(this.data.cwd, String(m.path)), m.line, m.endLine); return;
+            case 'file/open': await openWorkspaceFileReference(m.path, m.line, m.endLine, this.data.cwd, m.markdown === true); return;
             case 'file/pick': {
                 const uris = await vscode.window.showOpenDialog({ canSelectFiles: true, canSelectMany: true });
                 if (uris) this.post({ type: 'composer/addAttachments', attachments: uris.map(uri => ({ path: uri.fsPath, name: path.basename(uri.fsPath) })), focus: true }); return;
@@ -1042,6 +1057,8 @@ export class EditorChatRuntime {
         this.releaseOfficeGuide = undefined;
     }
 
+    /** True only after the owned CLI stopped and final lock release succeeded, even if the checkpoint failed. */
+    public ownershipReleased = false;
     /** Close stops owned HTTP/tool admission and guide updates; await process shutdown before unlocking history. */
     public close(): Promise<void> {
         if (this.closePromise) return this.closePromise;
@@ -1051,14 +1068,19 @@ export class EditorChatRuntime {
         if (this.continuationTimer) clearTimeout(this.continuationTimer);
         this.relay.abort();
         this.closePromise = (async () => {
-            if (getImageService()) await getImageService()?.closing(await this.imageTaskScope()).catch(() => {});
+            if (getImageService()) await this.imageTaskScope().then(scope => getImageService()?.closing(scope)).catch(() => {});
             await this.cancelling?.catch(() => {});
             await this.initialization?.catch(() => {});
             await this.starting?.catch(() => {}); await this.stopProcess(); await this.settingsQueue; await this.events;
             this.data.lastRunState = this.busy || this.background.size ? 'interrupted' : 'closed';
             if (this.assistant) this.assistant.pending = false;
-            await this.service.flush(); this.service.dispose();
-            await this.persist(); await this.wakeupStore.saveAll([]); this.relay.dispose(); await this.store.release();
+            // The CLI is confirmed stopped. A failed checkpoint must not leave its relay or history lock alive.
+            const errors: unknown[] = [];
+            for (const step of [() => this.service.flush(), () => this.service.dispose(), () => this.persist(),
+                () => this.wakeupStore.saveAll([]), () => this.relay.dispose(), async () => { await this.store.release(); this.ownershipReleased = true; }]) {
+                try { await step(); } catch (error) { errors.push(error); }
+            }
+            if (errors.length) throw errors[0];
         })(); return this.closePromise;
     }
 }

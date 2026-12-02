@@ -120,7 +120,7 @@ test('explicit history initialization redraws matching message IDs and ordinary 
     assert.ok(start > 0 && end > start);
     const block = source.slice(start + "            case 'session/init':".length, end);
     let clears = 0; let appended = 0;
-    const context = { lastSessionInitSignature: 'same', currentCliPath: '', currentCliStatus: '', currentCliDetail: '',
+    const context = { composerState: { hasHostRunningState: true }, lastSessionInitSignature: 'same', currentCliPath: '', currentCliStatus: '', currentCliDetail: '',
         renderedMessagesCache: [], historyReplayMode: false,
         message: { messages: [{ id: 'same', role: 'assistant', segments: [{ kind: 'markdown', text: 'Updated history' }] }], cliPath: '/cli', replace: true },
         updateRequestRecoveryStatus: () => {}, setChatRunning: () => {}, updateCliStatusText: () => {},

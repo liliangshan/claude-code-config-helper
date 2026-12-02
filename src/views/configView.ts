@@ -83,6 +83,8 @@ interface ConfigPageOptions { providersOnly?: boolean; embedded?: boolean }
  */
 export class ConfigWebviewController implements vscode.Disposable {
     /** 待释放资源集合。 */
+    /** Per-card request identity prevents overlapping responses from painting newer attempts. */
+    private readonly discoveries = new Map<string, object>();
     private readonly disposables: vscode.Disposable[] = [];
 
     /**
@@ -167,6 +169,7 @@ export class ConfigWebviewController implements vscode.Disposable {
 
     /** 释放 Webview 相关资源。 */
     public dispose(): void {
+        this.discoveries.clear();
         while (this.disposables.length > 0) {
             this.disposables.pop()?.dispose();
         }
@@ -189,7 +192,7 @@ export class ConfigWebviewController implements vscode.Disposable {
     private receiveMessage(message: WebviewMessage | { type: string; message?: WebviewMessage }): void {
         if (this.pageOptions.embedded) {
             if (message.type !== 'setup/providers' || !('message' in message) || !message.message) return;
-            const allowed = ['ready', 'saveProviders', 'fetchProviderModels', 'showInfo'];
+            const allowed = ['ready', 'saveProvider', 'saveProviders', 'fetchProviderModels', 'showInfo'];
             if (allowed.includes(message.message.type)) void this.handleMessage(message.message);
             return;
         }
@@ -242,6 +245,18 @@ export class ConfigWebviewController implements vscode.Disposable {
                     this.postToast('success', message.payload ? '已切换当前模型并同步配置' : '已清空当前模型');
                     if (setupSnapshot()?.completed && !isSameCurrentModelSelection(previousModel, message.payload)) {
                         await vscode.commands.executeCommand(COMMANDS.reloadWindow);
+                    }
+                    return;
+                }
+                case 'saveProvider': {
+                    const { provider, apiKey } = message.payload;
+                    const existing = this.manager.getProvider(provider.id);
+                    // Editing connection settings must not restore a stale copy of the model list or key hint.
+                    await this.manager.saveProvider({ ...provider, models: existing?.models ?? [], hasApiKey: existing?.hasApiKey ?? false }, apiKey);
+                    if (provider.enabled !== false && provider.autoFetchModels !== false) {
+                        await this.fetchProviderModels(provider.id, true);
+                    } else {
+                        this.postToast('success', '已保存提供商配置');
                     }
                     return;
                 }
@@ -341,28 +356,51 @@ export class ConfigWebviewController implements vscode.Disposable {
      *
      * 落库以上游列表为准，但已有模型的手工参数不会被上游默认值覆盖，
      * 因此提示里同时给出新增、保留与移除数量，便于用户确认本次变化。
+     * @param providerId 要更新的提供商。
+     * @param afterSave 保存后自动发现时，失败不回滚配置，并且只提示一次。
      */
-    private async fetchProviderModels(providerId: string): Promise<void> {
+    private async fetchProviderModels(providerId: string, afterSave = false): Promise<void> {
+        const attempt = {};
+        this.discoveries.set(providerId, attempt);
         const provider = await this.manager.getProviderWithSecret(providerId);
-        if (!provider) throw new Error('提供商不存在');
+        if (!provider || (afterSave && (!provider.enabled || !provider.autoFetchModels))) return;
         if (provider.enabled === false) {
             this.postToast('warn', `提供商 ${provider.name} 已禁用，跳过模型拉取`);
             return;
         }
-        const result = await fetchModels({
-            baseUrl: provider.baseUrl,
-            apiType: provider.apiType,
-            authMode: provider.authMode,
-            token: provider.authMode === 'auth_token' ? provider.apiKey : undefined,
-            apiKey: provider.authMode === 'api_key' ? provider.apiKey : undefined,
-            customHeaders: provider.customHeaders
-        });
+        // A slow response from a previous URL, protocol or key must not replace the new catalog.
+        const stillCurrent = () => {
+            const current = this.manager.getProvider(providerId);
+            return this.discoveries.get(providerId) === attempt && current?.enabled && current.updatedAt === provider.updatedAt && current.baseUrl === provider.baseUrl
+                && current.authMode === provider.authMode && current.apiType === provider.apiType && (!afterSave || current.autoFetchModels);
+        };
+        if (!stillCurrent()) return;
+        const notify = (phase:'loading'|'failed'|'updated', extra: {detail?:string; count?:number; at?:number} = {}) => {
+            const revision = this.manager.getProvider(providerId)?.updatedAt;
+            if (revision !== undefined && this.discoveries.get(providerId) === attempt) this.postMessage({ type:'providerFetch', payload:{id:providerId,revision,phase,saved:afterSave,...extra} });
+        };
+        notify('loading');
+        let result: Awaited<ReturnType<typeof fetchModels>>;
+        try {
+            result = await fetchModels({
+                baseUrl: provider.baseUrl,
+                apiType: provider.apiType,
+                authMode: provider.authMode,
+                token: provider.authMode === 'auth_token' ? provider.apiKey : undefined,
+                apiKey: provider.authMode === 'api_key' ? provider.apiKey : undefined,
+                customHeaders: provider.customHeaders
+            });
+        } catch (error) {
+            if (!stillCurrent()) return;
+            // Upstreams may echo headers or arbitrary text in error bodies. Surface only the status or a local hint.
+            const detail = error instanceof Error ? error.message : '';
+            const reason = /^HTTP \d{3}\b/.exec(detail)?.[0];
+            notify('failed', {detail:reason});
+            return;
+        }
+        if (!stillCurrent()) return;
         const stats = await this.manager.replaceProviderModels(providerId, result.models);
-        this.postToast(
-            'success',
-            `已拉取 ${result.models.length} 个模型：新增 ${stats.added}，`
-                + `保留原有配置 ${stats.kept}，移除 ${stats.removed}`
-        );
+        notify('updated', {count:stats.total, at:Date.now()});
     }
 
     /** 导出配置到用户选择的 JSON 文件。 */

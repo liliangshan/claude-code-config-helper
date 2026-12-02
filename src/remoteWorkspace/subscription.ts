@@ -64,7 +64,7 @@ export function openSubscriptionPanel(account: Account, language: string, isCurr
     if (!live() || !message || !Number.isSafeInteger(message.id)) return;
     const { kind, cursor, id } = message;
     if (kind === 'usdCheckout') {
-      if (!route || !['standard','unlimited'].includes(message.plan) || !['month','year'].includes(message.period)) return;
+      if (!route || !(message.plan==='voice' && message.period==='hour' || ['standard','unlimited'].includes(message.plan) && ['month','year'].includes(message.period))) return;
       // Mint under the captured account; never substitute the browser's existing login on failure.
       try {
         const {ticket}=await remoteRequest<{ticket:string}>(account.base,'subscriptions/checkout/handoff',{}, {token:account.token});
@@ -72,7 +72,7 @@ export function openSubscriptionPanel(account: Account, language: string, isCurr
         if(!/^[a-f0-9]{48}$/.test(ticket)) throw new Error('INVALID_RESPONSE');
         const url = new URL('checkout', remoteRouteURL(route));
         const lang = ['zh-CN','zh-TW','en','ja','ko','fr','de'].find(tag => tag.toLowerCase() === language.toLowerCase()) || 'en';
-        url.search = new URLSearchParams({currency:'USD', plan:message.plan, period:message.period,lang,via:'handoff'}).toString();
+        url.search = message.plan==='voice' ? new URLSearchParams({currency:'USD',item:'voice',lang,via:'handoff'}).toString() : new URLSearchParams({currency:'USD', plan:message.plan, period:message.period,lang,via:'handoff'}).toString();
         url.hash = 'ticket='+ticket;
         if (!await vscode.env.openExternal(vscode.Uri.parse(url.href))) throw new Error('OPEN_FAILED');
       } catch { if(live()) void vscode.window.showErrorMessage(labels[21]); }
@@ -185,7 +185,12 @@ function renderSubscription(l: string[], locale: string, descriptions: Record<'f
       const filters = add(comparison, 'div', '', 'filters');
       const currencies = add(filters, 'div', '', 'segment');
       currencies.setAttribute('role', 'group'); currencies.setAttribute('aria-label', 'CNY / USD');
-      for (const value of ['CNY','USD'] as const) button(currencies, value, () => { currency = value; draw(); }, value === currency);
+      const chinese = locale.toLowerCase().startsWith('zh');
+      const tw = locale.toLowerCase()==='zh-tw';
+      for (const value of ['CNY','USD'] as const) {
+        const region=value==='CNY'?(tw?'中國大陸 · 微信小程序':'中国大陆 · 微信小程序'):(tw?'非中國大陸 · Dodo':'非中国大陆 · Dodo');
+        button(currencies,chinese?`${region} · ${value}`:value,()=>{currency=value;draw();},value===currency);
+      }
       const periods = add(filters, 'div', '', 'segment');
       for (const [value, label] of [['month',l[9]],['year',l[10]]]) button(periods, label, () => { period = value; draw(); }, value === period);
       if (period === 'year') add(root, 'p', layout[4], 'annual');
@@ -218,6 +223,14 @@ function renderSubscription(l: string[], locale: string, descriptions: Record<'f
           button(action, label);
           add(action, 'small', l[14]);
         }
+      }
+      if (scan) {
+        const heading=chinese?(tw?'語音轉寫加時包':'语音转写加时包'):'Voice transcription top-up';
+        const pack=add(root,'article','','plan');add(pack,'h3',heading);
+        add(pack,'p',currency==='CNY'?'CNY 3.99 / 1 h':'USD 1.99 / 1 h','price');
+        button(pack,currency==='CNY'?scan.label:(chinese?(tw?'透過 Dodo 購買':'通过 Dodo 购买'):'Buy with Dodo'),()=>{
+          if(currency==='CNY')showScan(heading);else api.postMessage({kind:'usdCheckout',id:serial,plan:'voice',period:'hour'});
+        });
       }
     } else if (tab === 'orders') {
       if (!orders.length && !busy && !failed) add(root, 'p', l[15], 'empty');

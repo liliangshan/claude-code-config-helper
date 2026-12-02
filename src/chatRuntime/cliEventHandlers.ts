@@ -8,6 +8,7 @@
  * 上层协作函数通过 {@link configureCliEventHandlers} 注入，
  * 避免反向 import 造成循环依赖。
  */
+import { randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
 import { isBuiltinBrowserPermissionTool } from '../browserTools/tools';
 import { getImageService, imageScope } from '../imageTools/entry';
@@ -171,16 +172,18 @@ export async function handleParsedCliEvent(event: ParsedCliEvent, source: ChatRo
             await requireDeps().showChatToast('error', event.detail ? `${event.message}：${event.detail}` : event.message);
             return;
         case 'session/init':
-            if (getImageService()) await imageScope(event.cwd, 'main', event.sessionId, 'Chat').catch(() => {});
-            await getChatCliSessionStore()?.writeSessionId(event.cwd, event.sessionId, source);
             chatSessionRouteById.set(event.sessionId, source);
             // taskFlow 复用 normal CLI 进程，session_id 同时记到两条路由，
             // 保证 usageSink 在活动路由为 taskFlow 时也能拿到正确会话。
-            if (chatSessionState.sessionId && chatSessionState.sessionId !== event.sessionId) chatSessionState.remoteTargetEpoch = (await import('node:crypto')).randomUUID();
+            if (chatSessionState.sessionId && chatSessionState.sessionId !== event.sessionId) chatSessionState.remoteTargetEpoch = randomUUID();
             routes.normal.sessionId = event.sessionId;
             routes.taskFlow.sessionId = event.sessionId;
             chatSessionState.sessionId = event.sessionId; chatSessionState.cwd = event.cwd;
             schedulePersistChatSession();
+            // In-memory identity must survive a failed project write; never resume a different session silently.
+            try { await getChatCliSessionStore()?.writeSessionId(event.cwd, event.sessionId, source); }
+            catch { Logger.warn('无法保存项目会话标识；本次仍使用当前 CLI 会话。'); }
+            if (getImageService()) await imageScope(event.cwd, 'main', event.sessionId, 'Chat').catch(() => {});
             void pushSessionTitleToWebview(event.cwd, event.sessionId);
             return;
         case 'compact/status':

@@ -124,6 +124,17 @@ export class SettingsWriter {
         await applyCurrentModelToClaudeCli(currentModel);
     }
 
+    /** Remove only the legacy marker block from the global layer; never promote workspace overrides. */
+    private async cleanGlobalEnv(cfg: vscode.WorkspaceConfiguration): Promise<void> {
+        const stored = cfg.inspect<EnvVar[]>(CLAUDE_CODE_ENV_VARS_KEY)?.globalValue;
+        if (!Array.isArray(stored) || !stored.some(entry => entry?.name === MANAGED_MARKER)) return;
+        const kept = stripManagedVars(stored);
+        if (cfg.inspect<boolean>(CLAUDE_CODE_DISABLE_LOGIN_PROMPT_KEY)?.globalValue === true) {
+            await cfg.update(CLAUDE_CODE_DISABLE_LOGIN_PROMPT_KEY, false, vscode.ConfigurationTarget.Global);
+        }
+        await cfg.update(CLAUDE_CODE_ENV_VARS_KEY, kept.length ? kept : undefined, vscode.ConfigurationTarget.Global);
+    }
+
     /**
      * 清理历史 HTTP Relay 写入的 Claude Code 配置。
      *
@@ -135,51 +146,22 @@ export class SettingsWriter {
      */
     public async cleanupLegacyRelaySettings(currentModel: CurrentModelSelection | null): Promise<void> {
         const cfg = vscode.workspace.getConfiguration(CLAUDE_CODE_NAMESPACE);
-        const existing = (cfg.get<EnvVar[]>(CLAUDE_CODE_ENV_VARS_KEY) ?? []).filter(
-            (v): v is EnvVar => !!v && typeof v.name === 'string'
-        );
-        const userOwned = stripManagedVars(existing);
-        const shouldClearEnv = userOwned.length === 0;
-
-        await cfg.update(
-            CLAUDE_CODE_ENV_VARS_KEY,
-            shouldClearEnv ? undefined : userOwned,
-            vscode.ConfigurationTarget.Global
-        );
-        await cfg.update(
-            CLAUDE_CODE_DISABLE_LOGIN_PROMPT_KEY,
-            false,
-            vscode.ConfigurationTarget.Global
-        );
+        await this.cleanGlobalEnv(cfg);
         await this.applyTaskFlowPermissionMode();
         await this.applyClaudeCliModel(currentModel);
 
-        Logger.info(`已清理历史 Relay settings，userOwned=${userOwned.length}`);
+        Logger.info('已检查历史 Relay settings');
     }
 
     /**
      * 清除本扩展管理的所有环境变量，恢复用户手加的部分。
      *
-     * 同时把 `claudeCode.disableLoginPrompt` 恢复为 `false`（最常见的默认值）。
+     * 仅存在旧托管块时恢复其全局登录提示；不提升项目覆盖值。
      * 不动用户手加的其他设置项。
      */
     public async deactivate(): Promise<void> {
         const cfg = vscode.workspace.getConfiguration(CLAUDE_CODE_NAMESPACE);
-        const existing = (cfg.get<EnvVar[]>(CLAUDE_CODE_ENV_VARS_KEY) ?? []).filter(
-            (v): v is EnvVar => !!v && typeof v.name === 'string'
-        );
-        const userOwned = stripManagedVars(existing);
-
-        await cfg.update(
-            CLAUDE_CODE_ENV_VARS_KEY,
-            userOwned.length > 0 ? userOwned : undefined,
-            vscode.ConfigurationTarget.Global
-        );
-        await cfg.update(
-            CLAUDE_CODE_DISABLE_LOGIN_PROMPT_KEY,
-            false,
-            vscode.ConfigurationTarget.Global
-        );
+        await this.cleanGlobalEnv(cfg);
         await this.applyClaudeCliModel(null);
 
         Logger.info('已清除本扩展写入的 Claude Code 环境变量');

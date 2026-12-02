@@ -3,6 +3,7 @@
 import * as fs from 'fs/promises';
 import * as vscode from 'vscode';
 
+import { postChatAd } from './topAd';
 import { cancelOfficeDialog } from '../remoteWorkspace/officeDialog';
 import { watchOfficeGuide } from '../remoteWorkspace/officeGuide';
 import { CHAT_SECONDARY_VIEW_ID } from '../constants';
@@ -131,6 +132,10 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
         this.updateNativeTitle();
         webviewView.webview.html = await this.buildHtml(webviewView.webview);
         webviewView.webview.onDidReceiveMessage((message: WebviewToExtension | Record<string, unknown>) => {
+            if (message.type === 'topAd/load') {
+                if (this.target?.view === webviewView) postChatAd(webviewView.webview);
+                return;
+            }
             if (message.type === 'webview/ready' && this.target?.view === webviewView) {
                 this.releaseOfficeGuide?.();
                 this.releaseOfficeGuide = watchOfficeGuide(update => { void this.postMessage(update); });
@@ -430,10 +435,13 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
             .replace(/{{imageScriptUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'imageGeneration.js'))))
             .replace(/{{chatPolishStyleUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'chatPolish.css'))))
             .replace(/{{thinkingScriptUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'thinking.js'))))
+            .replace(/{{permissionStyleUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'permissionPicker.css'))))
+            .replace(/{{permissionScriptUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'permissionPicker.js'))))
             .replace(/{{styleUri}}/g, String(styleUri))
             .replace(/{{bridgeUri}}/g, String(bridgeUri))
             .replace(/{{cacheSolutionScriptUri}}/g, String(cacheSolutionScriptUri))
             .replace(/{{clipboardUri}}/g, String(clipboardUri))
+            .replace(/{{markdownLinksUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'markdownLinks.js'))))
             .replace(/{{scriptUri}}/g, String(scriptUri));
     }
 

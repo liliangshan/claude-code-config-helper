@@ -24,7 +24,7 @@ test('socket lifecycle logging is bounded and never publishes raw errors, payloa
   assert.equal(events.some(event => event.event === 'local_disconnect'), false);
   assert.equal(events.find(event => event.event === 'close').pingReceived, 1);
   assert.equal(events.find(event => event.event === 'close').connectionId, 'a'.repeat(48));
-  assert.equal(events.find(event => event.event === 'handshake_rejected').retryScheduled, false);
+  assert.equal(events.find(event => event.event === 'handshake_rejected').httpStatus, 502);
   assert.equal(events.at(-1).retryMs, 5500);
   assert.doesNotMatch(JSON.stringify(events), /PRIVATE_/);
 });

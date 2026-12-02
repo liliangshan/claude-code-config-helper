@@ -148,11 +148,13 @@ export class SetupController {
         const providerController = new ConfigWebviewController(this.context, this.manager, view, undefined, { providersOnly: true, embedded: true });
         const messages = view.webview.onDidReceiveMessage(message => { void this.receive(message).catch(error => { const detail = `${this.text(1)}: ${String(error)}`; this.publish(detail); }); });
         const nonce = randomUUID().replace(/-/g, '');
+        const pickerScript = view.webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'chat', 'permissionPicker.js'));
+        const pickerStyle = view.webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'chat', 'permissionPicker.css'));
         const script = view.webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'setup.js'));
         const style = view.webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'setup.css'));
         const providerScript = view.webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'configView.js'));
         const providerStyle = view.webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'configView.css'));
-        view.webview.html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src ${view.webview.cspSource};"><link rel="stylesheet" href="${providerStyle}"><link rel="stylesheet" href="${style}"></head><body><main class="setup-shell"><header class="setup-header"><span class="brand">LLS CCAI <span class="brand-divider">/</span> SETUP</span><h1 id="title"></h1><p id="environment"></p></header><div id="page"></div><p id="error" role="alert"></p></main><script nonce="${nonce}" src="${script}"></script><script nonce="${nonce}" src="${providerScript}"></script></body></html>`;
+        view.webview.html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src ${view.webview.cspSource};"><link rel="stylesheet" href="${providerStyle}"><link rel="stylesheet" href="${style}"><link rel="stylesheet" href="${pickerStyle}"></head><body><main class="setup-shell"><header class="setup-header"><span class="brand">LLS CCAI <span class="brand-divider">/</span> SETUP</span><h1 id="title"></h1><p id="environment"></p></header><div id="page"></div><p id="error" role="alert"></p></main><script nonce="${nonce}" src="${pickerScript}"></script><script nonce="${nonce}" src="${script}"></script><script nonce="${nonce}" src="${providerScript}"></script></body></html>`;
         return { dispose: () => { messages.dispose(); providerController.dispose(); if (this.view === view) this.view = undefined; } };
     }
     /** Publish only display-safe setup and selected-model data. */
@@ -180,7 +182,7 @@ export class SetupController {
         void this.view?.webview.postMessage({ type: 'setup/progress', progress });
     }
     /** Handle explicit wizard actions without launching unapproved model requests. */
-    private async receive(message: { type: string; value?: string; providerId?: string; modelId?: string }): Promise<void> {
+    private async receive(message: { type: string; value?: string; providerId?: string; modelId?: string; permissionMode?: unknown; previousPermissionMode?: unknown }): Promise<void> {
         if (message.type === 'setup/providers') return;
         if (message.type === 'ready') { this.publish(); return; }
         if (message.type === 'cancelDownload') { this.abort?.abort(); return; }
@@ -245,20 +247,40 @@ export class SetupController {
             }
             case 'finish': {
                 if (this.state.lastStep !== 3) throw new Error('Complete the preceding setup steps first');
-                this.assertTrusted();
-                const cli = this.state.cli, model = this.manager.getCurrentModel();
-                if (!cli || !await probeCliVersion(cli.path) || !model || !this.manager.getProvider(model.providerId) || this.manager.getProvider(model.providerId)?.enabled === false || !this.manager.isModelEnabled(this.manager.getProviderModel(model.providerId, model.modelId))) throw new Error('CLI or model is not configured');
-                if (this.manager.getChatCliPath() !== cli.path) throw new Error('CLI path changed; validate it again');
-                this.state = { ...this.state, completed: true, lastStep: 3, defaultModel: model, completedAt: Date.now() }; await this.save();
-                this.wizardRequested = false; this.pageEmitter.fire();
-                const { restoreTaskFlowSafelyForSetup } = await import('./finish');
-                await restoreTaskFlowSafelyForSetup();
-                const { restorePreferredSidebarLayout } = await import('../activation/sidebarLayout');
-                await restorePreferredSidebarLayout(this.context);
-                await vscode.commands.executeCommand('claudeRouter.chat.open'); break;
+                try {
+                    this.busy = true;
+                    this.assertTrusted();
+                    const cli = this.state.cli, model = this.manager.getCurrentModel();
+                    if (!cli || !await probeCliVersion(cli.path) || !model || !this.manager.getProvider(model.providerId) || this.manager.getProvider(model.providerId)?.enabled === false || !this.manager.isModelEnabled(this.manager.getProviderModel(model.providerId, model.modelId))) throw new Error('CLI or model is not configured');
+                    if (this.manager.getChatCliPath() !== cli.path) throw new Error('CLI path changed; validate it again');
+                    this.assertTrusted();
+                    await this.applyPermissionChoice(message.permissionMode, message.previousPermissionMode);
+                    this.state = { ...this.state, completed: true, lastStep: 3, defaultModel: model, completedAt: Date.now() }; await this.save();
+                    this.wizardRequested = false; this.pageEmitter.fire();
+                    const { restoreTaskFlowSafelyForSetup } = await import('./finish');
+                    await restoreTaskFlowSafelyForSetup();
+                    const { restorePreferredSidebarLayout } = await import('../activation/sidebarLayout');
+                    await restorePreferredSidebarLayout(this.context);
+                    await vscode.commands.executeCommand('claudeRouter.chat.open');
+                } finally { this.busy = false; }
+                break;
             }
         }
         this.publish();
+    }
+    /**
+     * Commit an explicit step-three permission change to the workspace, before opening chat.
+     * An unchanged/legacy Finish has no permission payload and preserves inherited or advanced modes.
+     * @param choice Mode explicitly selected by the user, or undefined to leave the setting untouched.
+     * @param previous Effective mode the user saw when making that selection.
+     */
+    private async applyPermissionChoice(choice: unknown, previous: unknown): Promise<void> {
+        if (choice === undefined && previous === undefined) return;
+        if (choice !== 'acceptEdits' && choice !== 'bypassPermissions') throw new Error('Invalid setup permission mode');
+        const cliConfig = new ChatCliConfigService(this.manager);
+        const current = cliConfig.getConfig().permissionMode ?? 'acceptEdits';
+        if (current !== previous) throw new Error('CLI permission mode changed. Review the current setting before finishing setup.');
+        if (current !== choice) await cliConfig.updatePermissionMode(choice);
     }
     /** Share the persisted download destination between the page, confirmation dialog and installer. */
     private resolveInstallRoot(): string {

@@ -88,6 +88,27 @@ test('slow image uploads stay outside publication with two-job concurrency and s
     } finally { await service.close(); }
 });
 
+/** A heartbeat can retry a transient upload, but never invalid data, an expired binding or the model request. */
+test('image retries use the same generated output with a bounded backoff', async t => {
+    const service = new RemoteWorkspaceService({ workspaceState: {get: (_: string, v: unknown) => v} } as any, {listProviders: () => []} as any);
+    const state = service as any, account = {computer:{id:'pc'}}, binding = {workspacePath:'file:///root',target:'t',conversationId:'c'};
+    const records = require('../imageRecords'), transport = require('../imageUpload');
+    let now = Date.now(), uploads = 0, mode = 'temporary'; t.mock.method(Date, 'now', () => now);
+    t.mock.method(records, 'imageCompletion', () => ({text:'fixture', images:[{src:'data:image/png;base64,fixture',mimeType:'image/png'}]}));
+    t.mock.method(transport, 'uploadRemoteImage', async () => { uploads++; if (mode === 'ok') return {src:'/workspace/api/v1/images/fixture',mimeType:'image/png'};
+        throw Error(mode === 'temporary' ? 'IMAGE_OUTPUT_UNAVAILABLE' : 'IMAGE_OUTPUT_INVALID'); });
+    state.bindingRuntime=()=>({remoteTarget:()=>binding.target}); state.account=account; state.bindings=[binding];
+    const render=async (m: object) => {const r=state.projectImages(m,binding,account,state.generation);await Promise.all(state.imageJobs.values());return r;};
+    const message=()=>({role:'user',id:'fixture',text:'output',segments:[]});
+    try {
+        const a=message(); await render(a); mode='ok'; await render(a); assert.equal(uploads,1);
+        now+=60000; await render(a); assert.equal((await render(a)).images.length,1); assert.equal(uploads,2);
+        const b=message(); mode='invalid'; await render(b); now+=60000; await render(b); assert.equal(uploads,3);
+        const c=message(); mode='temporary'; for(let i=0;i<5;i++){await render(c);now+=60000;} assert.equal(uploads,6);
+        const d=message(); await render(d); now+=60000; state.bindings=[]; await render(d); assert.equal(uploads,7);
+    } finally { await service.close(); }
+});
+
 test('logical completion defers mail projection until consumed and never persists raw text', () => {
     const runs = new RunNotifications(); runs.begin('fixture'); runs.end('succeeded', 'password="PRIVATE"\nanswer');
     assert.equal((runs as any).completed[0].result, undefined);

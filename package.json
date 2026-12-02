@@ -2,7 +2,7 @@
     "name": "claude-code-config-helper",
     "displayName": "%extension.displayName%",
     "description": "%extension.description%",
-    "version": "3.2.100",
+    "version": "3.2.113",
     "publisher": "liliangshan",
     "license": "MIT",
     "repository": {
@@ -243,7 +243,7 @@
                 {
                     "id": "claudeRouterChatSecondary",
                     "title": "%view.chat.container.title%",
-                    "icon": "resources/reference-claude-logo.svg"
+                    "icon": "resources/activity-bar.svg"
                 }
             ]
         },
@@ -262,7 +262,7 @@
                     "id": "claudeRouter.chatSidebarSecondary",
                     "type": "webview",
                     "name": "%view.chat.name%",
-                    "icon": "resources/reference-claude-logo.svg"
+                    "icon": "resources/activity-bar.svg"
                 }
             ]
         },

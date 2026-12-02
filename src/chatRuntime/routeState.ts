@@ -84,6 +84,19 @@ export function isAnyRouteBusy(): boolean {
 let composerRunId = '';
 let composerInput = '';
 
+// A relay request may end long before its CLI turn. Only the final result releases
+// continuations; a process reset or failed send invalidates them instead.
+let pendingCliTurn: { result: Promise<boolean>; settle: (finished: boolean) => void } | undefined;
+
+/** Return the current main CLI turn's terminal signal, or undefined when no result is outstanding. */
+export function currentCliTurnResult(): Promise<boolean> | undefined { return pendingCliTurn?.result; }
+
+/** Settle waiters once, without letting an interrupted process authorize a new send. */
+function settleCliTurn(finished: boolean): void {
+    pendingCliTurn?.settle(finished);
+    pendingCliTurn = undefined;
+}
+
 /** Return the explicit input for this generation only, never an attachment-expanded or internal prompt. */
 export function mainComposerInput(): string { return composerRunId && isAnyRouteBusy() ? composerInput : ''; }
 
@@ -140,11 +153,18 @@ export function isRouteBusy(route: ChatRoute): boolean {
  * 登记整轮投递/结束，保护原生设置重启不打断工具执行。
  * @param delta 投递 +1，result 或发送失败 -1。
  * @param input 已确认的输入框原文；内部回合不传，不使用 CLI 拼装的提示。
+ * @param finished false when stdin failed rather than a CLI result arriving.
  */
-export function noteCliTurn(delta: 1 | -1, input = ''): void {
+export function noteCliTurn(delta: 1 | -1, input = '', finished = true): void {
+    if (delta === 1 && !pendingCliTurn) {
+        let settle!: (finished: boolean) => void;
+        const result = new Promise<boolean>(resolve => { settle = resolve; });
+        pendingCliTurn = { result, settle };
+    }
     routes.normal.pendingTurns = Math.max(0, routes.normal.pendingTurns + delta);
     if (delta === 1) { composerRunId = randomUUID(); composerInput = input; }
-    else if (routes.normal.pendingTurns === 0) { composerRunId = ''; composerInput = ''; }
+    else if (routes.normal.pendingTurns === 0) { composerRunId = ''; composerInput = ''; settleCliTurn(finished); }
+    Logger.debug(`[task-flow] CLI turn ${delta === 1 ? 'sent' : finished ? 'finished' : 'aborted'}, pending=${routes.normal.pendingTurns}`);
     publishComposerRunning();
 }
 
@@ -154,6 +174,7 @@ export function resetRouteBusy(route: ChatRoute): void {
     state.relayActiveCount = 0;
     state.busy = false;
     state.pendingTurns = 0;
+    if (route === 'normal') settleCliTurn(false);
     publishComposerRunning(route);
 }
 

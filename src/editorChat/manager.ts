@@ -8,6 +8,7 @@ import { ChatCliConfigService } from '../chat/cli/cliConfig';
 import { independentChatDefaults } from './defaults';
 import { EditorConversationStore, type EditorConversation, type EditorSettings } from './store';
 import { editorSessionLimit, unopenedEditorHistory } from './history';
+import { postChatAd } from '../chat/topAd';
 import { EditorChatRuntime } from './runtime';
 
 /** Manager tracks opening/closing slots as well as visible panels to avoid duplicate CLI processes. */
@@ -139,9 +140,11 @@ export class EditorChatManager {
         const entry = { panel, runtime, closing: undefined as Promise<void> | undefined }; this.active.set(data.conversationId, entry);
         panel.onDidDispose(() => {
             if (this.disposed) return; // VS Code owns tab restoration during window reload.
-            entry.closing ??= runtime.close().then(() => { this.active.delete(data.conversationId); }).catch(error => { void vscode.window.showErrorMessage(`关闭会话失败 / Close failed: ${String(error)}`); });
+            entry.closing ??= runtime.close().catch(error => { void vscode.window.showErrorMessage(`关闭会话失败 / Close failed: ${String(error)}`); })
+                .finally(() => { if (runtime.ownershipReleased && this.active.get(data.conversationId) === entry) this.active.delete(data.conversationId); });
         });
         panel.webview.onDidReceiveMessage((message: any) => {
+            if (message?.type === 'topAd/load') { postChatAd(panel.webview); return; }
             if (message?.type === 'clipboard/write') {
                 void (async () => {
                     let ok = false;
@@ -155,7 +158,7 @@ export class EditorChatManager {
             const root = vscode.Uri.joinPath(this.context.extensionUri, 'media', 'chat');
             let html = await fs.readFile(vscode.Uri.joinPath(root, 'index.html').fsPath, 'utf8');
             const replacements: Record<string, string> = { cspSource: panel.webview.cspSource, nonce: randomUUID().replace(/-/g, '') };
-            for (const [key, file] of Object.entries({ chatPolishStyleUri: 'chatPolish.css', thinkingScriptUri: 'thinking.js', remoteOfficeStyleUri: 'remoteOffice.css', remoteOfficeScriptUri: 'remoteOffice.js', imageStyleUri: 'imageGeneration.css', imageScriptUri: 'imageGeneration.js', styleUri: 'style.css', bridgeUri: 'bridge.js', cacheSolutionScriptUri: 'cacheSolution.js', clipboardUri: 'clipboard.js', scriptUri: 'main.js' })) replacements[key] = String(panel.webview.asWebviewUri(vscode.Uri.joinPath(root, file)));
+            for (const [key, file] of Object.entries({ permissionStyleUri: 'permissionPicker.css', permissionScriptUri: 'permissionPicker.js', chatPolishStyleUri: 'chatPolish.css', thinkingScriptUri: 'thinking.js', remoteOfficeStyleUri: 'remoteOffice.css', remoteOfficeScriptUri: 'remoteOffice.js', imageStyleUri: 'imageGeneration.css', imageScriptUri: 'imageGeneration.js', styleUri: 'style.css', bridgeUri: 'bridge.js', cacheSolutionScriptUri: 'cacheSolution.js', clipboardUri: 'clipboard.js', markdownLinksUri: 'markdownLinks.js', scriptUri: 'main.js' })) replacements[key] = String(panel.webview.asWebviewUri(vscode.Uri.joinPath(root, file)));
             html = html.replace(/{{(\w+)}}/g, (match, key: string) => replacements[key] ?? match);
             // Persist identity before asynchronous CLI startup or an early window reload.
             const identity = JSON.stringify({ editorConversationId: data.conversationId, cwd: data.cwd }).replace(/</g, '\\u003c');

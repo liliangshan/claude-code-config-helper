@@ -140,9 +140,9 @@ test("remote office shows bound directory and connection without starting setup 
   assert.ok(shown[0].includes("已绑定") && shown[0].includes("已连接") && shown[0].includes(cwd));
   assert.ok(shown[0].includes("请在本地恢复已绑定会话"));
   assert.doesNotMatch(shown[0], /PRIVATE_ACCOUNT_TOKEN|PRIVATE_MACHINE_SECRET/);
-  state.conflicts.add(bindingScope(state.bindings[0]));
+  state.conflicts.set(bindingScope(state.bindings[0]), {});
   await service.openOffice({ cwd, chatArea: "parallel", conversationId: "bound" });
-  assert.ok(shown[1].includes("未连接"));
+  assert.ok(shown[1].includes("正在重新登记此目录"));
   assert.equal(state.account.base, "https://www.zhineng.dev/workspace/", "Simplified Chinese must not silently migrate an existing binding");
 });
 
