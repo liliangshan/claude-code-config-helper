@@ -6,7 +6,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { installVscodeStub } from '../../chat/__tests__/testUtils/vscodeStub';
-installVscodeStub({ values: {} });
+const vscodeStub = installVscodeStub({ values: {} });
 const runtime = require('../../runtime') as typeof import('../../runtime');
 const lifecycle = require('../cliLifecycle') as typeof import('../cliLifecycle');
 const sessions = require('../chatSession') as typeof import('../chatSession');
@@ -30,6 +30,41 @@ test('a refused sidebar send reports only its own draft receipt without appendin
 });
 type ChatViewHostInstance = InstanceType<typeof ChatViewHost>;
 
+test('shell cd does not move the main transcript or pointer; remote scope still follows the reported boundary', async t => {
+    const { StreamJsonCliAdapter } = require('../../chat/cli/cliAdapter') as typeof import('../../chat/cli/cliAdapter');
+    const { handleParsedCliEvent } = require('../cliEventHandlers') as typeof import('../cliEventHandlers');
+    const { mainRemoteWorkspaceRoot } = require('../../remoteWorkspace/mainRuntime') as typeof import('../../remoteWorkspace/mainRuntime');
+    const { ChatCliConfigService } = require('../../chat/cli/cliConfig') as typeof import('../../chat/cli/cliConfig');
+    const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'sidebar-cd-')));
+    const root = path.join(temp, 'project'), child = path.join(root, 'web-console');
+    await fs.mkdir(child, { recursive: true }); vscodeStub.workspaceFolderFsPath = root;
+    const sid = randomUUID(), store = new ChatCliSessionStore();
+    const process = { getCwd: () => root, isRunning: () => true, onChunk: () => ({ dispose() {} }), onExit: () => ({ dispose() {} }) };
+    const adapter = new StreamJsonCliAdapter(process as any);
+    const previous = routes.normal.process; routes.normal.process = process as any;
+    t.mock.method(lifecycle, 'getChatCliSessionStore', () => store);
+    const config = new ChatCliConfigService(undefined, () => root);
+    try {
+        for (const reported of [child, temp, child]) {
+            const [event] = adapter.parseOutput({ source: 'stdout', receivedAt: 1, text: JSON.stringify({type: 'system', subtype: 'init', session_id: sid, cwd: reported}) + '\n' });
+            await handleParsedCliEvent(event);
+            assert.equal(sessions.chatSessionState.cwd, root);
+            assert.equal(sessions.chatSessionState.reportedCwd, reported);
+            assert.equal(mainRemoteWorkspaceRoot(), reported === temp ? '' : root);
+            assert.equal(await store.readSessionId(root), sid);
+            assert.equal(await store.readSessionId(reported), undefined);
+        }
+        vscodeStub.workspaceFolderFsPath = temp; // Simulate another folder becoming the default.
+        assert.equal(config.getConfig().cwd, root);
+        assert.equal(lifecycle.resolveMainResumeId(config.getConfig().cwd, routes.normal.sessionId, sessions.chatSessionState), sid);
+        assert.throws(() => lifecycle.resolveMainResumeId(root, randomUUID(), sessions.chatSessionState));
+    } finally {
+        adapter.dispose(); routes.normal.process = previous; routes.normal.sessionId = routes.taskFlow.sessionId = '';
+        await sessions.clearPersistedChatSession(); vscodeStub.workspaceFolderFsPath = undefined;
+        await fs.rm(temp, { recursive: true, force: true });
+    }
+});
+
 test('empty cache reloads native history and manual resume persists identity before another reload', async t => {
     const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'sidebar-restore-'));
     const configDir = path.join(cwd, 'private-config'); const sid = randomUUID(); const second = randomUUID();
@@ -45,14 +80,14 @@ test('empty cache reloads native history and manual resume persists identity bef
     t.mock.method(lifecycle, 'restartChatCliPair', async () => { restarted++; });
     const directory = sessions.resolveClaudeProjectDir(cwd, configDir); await fs.mkdir(directory, { recursive: true });
     /** Create isolated native history; it never invokes a CLI or upstream API. */
-    const history = (title: string) => [
+    const history = (title: string, sessionId: string) => [
         { type: 'custom-title', customTitle: title },
-        { type: 'user', uuid: randomUUID(), timestamp: new Date().toISOString(), message: { role: 'user', content: [{ type: 'text', text: 'saved question' }] } },
-        { type: 'assistant', uuid: randomUUID(), timestamp: new Date().toISOString(), message: { role: 'assistant', content: [{ type: 'text', text: 'saved answer' }] } }
+        { type: 'user', sessionId, uuid: randomUUID(), timestamp: new Date().toISOString(), message: { role: 'user', content: [{ type: 'text', text: 'saved question' }] } },
+        { type: 'assistant', sessionId, uuid: randomUUID(), timestamp: new Date().toISOString(), message: { role: 'assistant', content: [{ type: 'text', text: 'saved answer' }] } }
     ].map(value => JSON.stringify(value)).join('\n') + '\n';
     try {
-        await fs.writeFile(path.join(directory, `${sid}.jsonl`), history('Original task'));
-        await fs.writeFile(path.join(directory, `${second}.jsonl`), history('Second task'));
+        await fs.writeFile(path.join(directory, `${sid}.jsonl`), history('Original task', sid));
+        await fs.writeFile(path.join(directory, `${second}.jsonl`), history('Second task', second));
         await store.writeSessionId(cwd, sid);
         routes.normal.sessionId = ''; routes.taskFlow.sessionId = '';
         sessions.restorePersistedChatSession(); assert.equal(sessions.chatSessionState.messages.length, 0);
@@ -62,8 +97,30 @@ test('empty cache reloads native history and manual resume persists identity bef
         assert.equal(host.getSessionTitle().title, 'Original task');
         assert.equal(state.get('claudeRouter.chat.session.v1').sessionId, sid);
         assert.equal(state.get('claudeRouter.chat.session.v1').messages.length, 2);
-        const cached = sessions.chatSessionState.messages;
-        await sessions.ensureSidebarHistoryRestored(); assert.equal(sessions.chatSessionState.messages, cached, 'Do not reset a populated matching cache');
+        // Simulate 3.2.113 persisting a child cwd on the last init of a successful turn.
+        vscodeStub.workspaceFolderFsPath = cwd;
+        const child = path.join(cwd, 'web-console'); await fs.mkdir(child);
+        const legacy = { ...state.get('claudeRouter.chat.session.v1'), cwd: child, reportedCwd: undefined };
+        state.set('claudeRouter.chat.session.v1', legacy);
+        sessions.restorePersistedChatSession();
+        const originalCache = sessions.chatSessionState.messages;
+        const originalFile = path.join(directory, `${sid}.jsonl`);
+        await fs.unlink(originalFile);
+        await sessions.ensureSidebarHistoryRestored();
+        assert.equal(sessions.chatSessionState.cwd, child, 'Missing launch history cannot repair the binding');
+        await fs.writeFile(originalFile, history('Conflicting native identity', second));
+        await sessions.ensureSidebarHistoryRestored();
+        assert.equal(sessions.chatSessionState.cwd, child, 'The JSONL filename alone is not evidence of identity');
+        await fs.writeFile(originalFile, history('Original task', sid));
+        await sessions.ensureSidebarHistoryRestored();
+        assert.equal(sessions.chatSessionState.messages, originalCache);
+        assert.equal(sessions.chatSessionState.cwd, cwd); assert.equal(sessions.chatSessionState.reportedCwd, child);
+        assert.equal(await store.readSessionId(child), undefined);
+        assert.equal(state.get('claudeRouter.chat.session.v1').remoteTargetEpoch, legacy.remoteTargetEpoch);
+        sessions.restorePersistedChatSession();
+        assert.equal(sessions.chatSessionState.cwd, cwd); assert.equal(sessions.chatSessionState.reportedCwd, child);
+        const restoredCache = sessions.chatSessionState.messages;
+        await sessions.ensureSidebarHistoryRestored(); assert.equal(sessions.chatSessionState.messages, restoredCache, 'Do not reset a populated matching cache');
         messages.configureWebviewMessages({ clearHttpExpectation: () => {}, cancelPendingResend: () => {} } as any);
         await messages.handleChatWebviewMessage({ type: 'session/resume', sessionId: second });
         assert.equal(state.get('claudeRouter.chat.session.v1').sessionId, second);

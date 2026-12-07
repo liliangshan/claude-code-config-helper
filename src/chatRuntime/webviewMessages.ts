@@ -13,7 +13,8 @@ import { requestRecoveryController, postRecoveryState } from './selfHealing';
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { randomUUID } from 'node:crypto';
-import { mainRemoteRuntime, mainSessionId, mainRemoteWorkspaceRoot } from '../remoteWorkspace/mainRuntime';
+import { notifyRemoteChange } from '../remoteWorkspace/registry';
+import { mainRemoteRuntime, mainSessionId, mainRemoteWorkspaceRoot, interruptMainRemote } from '../remoteWorkspace/mainRuntime';
 import { promises as fs } from 'fs';
 
 import { receiveImageMessage, resetImageIdentity } from '../imageTools/entry';
@@ -350,10 +351,11 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
             return;
         case 'session/clear':
             (await import('../remoteWorkspace/mainRuntime')).interruptMainRemote(false);
-            chatSessionState.remoteTargetEpoch = randomUUID();
             await resetImageIdentity(getChatCliConfigService()?.getConfig().cwd ?? '', 'main');
             requestUsageRegistry.clearRequestUsageBindings();
+            chatSessionState.remoteTargetEpoch = randomUUID();
             chatSessionState.messages = [];
+            notifyRemoteChange();
             chatSessionState.activeAssistantMessageId = undefined;
             requireDeps().clearHttpExpectation('session_clear');
             requireDeps().cancelPendingResend('session_clear');
@@ -428,13 +430,18 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
             await resetImageIdentity(cwd, 'main');
             await getChatCliSessionStore()?.writeSessionId(cwd, targetSessionId, 'normal');
             requestUsageRegistry.clearRequestUsageBindings();
-            if (mainSessionId() !== targetSessionId) chatSessionState.remoteTargetEpoch = randomUUID();
+            if (mainSessionId() !== targetSessionId) {
+                interruptMainRemote(false);
+                chatSessionState.remoteTargetEpoch = randomUUID();
+            }
             routes.normal.sessionId = targetSessionId;
             routes.taskFlow.sessionId = targetSessionId;
             chatSessionRouteById.clear(); chatSessionRouteById.set(targetSessionId, 'normal');
             chatSessionState.messages = historyMessages;
             chatSessionState.activeAssistantMessageId = undefined;
             chatSessionState.sessionId = targetSessionId; chatSessionState.cwd = cwd;
+            chatSessionState.reportedCwd = cwd; // Explicit history switch, not a shell directory change.
+            notifyRemoteChange();
             await flushPersistedChatSession();
             Logger.info(`[session/resume] 推送历史消息：sessionId=${targetSessionId}, messages=${historyMessages.length}`);
             await getChatViewHost()?.postMessage({ type: 'session/init', messages: historyMessages, cliPath: config?.cliPath ?? '', replace: true });

@@ -628,7 +628,7 @@ export function rebuildNormalAdapter(): void {
     routes.normal.adapterSubscription = adapter.onParsedEvent((event) => {
         // 旧 adapter 的异步/迟到事件不能复位新进程的压缩状态。
         if (routes.normal.adapter !== adapter) return;
-        if (event.type === 'session/init') routes.normal.process?.bindInitialSession(event.cwd, event.sessionId);
+        if (event.type === 'session/init') routes.normal.process?.bindInitialSession(event.launchCwd, event.sessionId);
         let identity = getRecoveryAdapterIdentity(adapter);
         if (identity && event.type === 'session/init' && !identity.sessionId) {
             const bound = requestRecoveryController.bindSession(identity, event.sessionId);

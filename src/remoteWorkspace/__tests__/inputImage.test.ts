@@ -16,7 +16,10 @@ const route = '/workspace/api/v1/computers/pc/commands/' + command + '/input-ima
 
 test('input photo uses the saved binding domain for either region and respects an older controller deadline', () => {
     for (const [region, host] of [['cn','work.hlwidc.com'], ['global','www.zhineng.dev']]) {
-        assert.equal(inputImageURL({...fixture,base:remoteRouteURL(region)},command).href, 'https://' + host + route);
+        const account = {...fixture,base:remoteRouteURL(region)};
+        assert.equal(inputImageURL(account,command).href, 'https://' + host + route);
+        for (let i=0;i<5;i++) assert.equal(inputImageURL(account,command,i).href,'https://' + host + route + '?index='+i);
+        assert.throws(() => inputImageURL(account,command,5),/INVALID_IMAGE/);
     }
     assert.equal(inputDownloadBudget(211000,1000),180000);
     assert.equal(inputDownloadBudget(91000,1000),90000);

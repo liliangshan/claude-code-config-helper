@@ -2,6 +2,25 @@
 
 All notable changes to this extension are documented in this file.
 
+## [3.2.116] - 2026-12-04
+
+### Added
+
+- Main and parallel chats can receive up to five photos in one task from a mobile workspace. The extension verifies every photo before sending the task to the CLI, preserving selection order. Single-photo tasks remain compatible with older controllers.
+
+## [3.2.115] - 2026-12-03
+
+### Fixed
+
+- Remote workspaces now follow the current VS Code conversation when switching history or opening an empty chat in an authorized area. Delayed receipts stay with the original task; switching never resubmits it.
+
+## [3.2.114] - 2026-12-03
+
+### Fixed
+
+- Main chat now keeps its original session when the CLI changes directories. The next message continues the same conversation without creating a session pointer in the subdirectory. Remote workspace checks still use the CLI’s reported location.
+- When a previous version saved a subdirectory as the main chat’s location, the extension can restore the original binding after verifying the workspace and native session history, without clearing messages or resending a task.
+
 ## [3.2.113] - 2026-12-03
 
 ### Changed

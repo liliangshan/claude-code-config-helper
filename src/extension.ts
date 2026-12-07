@@ -30,7 +30,7 @@ import { configureEditorChat } from './editorChat/entry';
 import { configureRemoteWorkspace } from './remoteWorkspace/entry';
 import { ChatViewHost } from './chat/chatViewHost';
 import { createCliLifecycleServices, registerChatCliStatusHandlers } from './chatRuntime/cliLifecycle';
-import { restorePersistedChatSession } from './chatRuntime/chatSession';
+import { chatSessionState, restorePersistedChatSession } from './chatRuntime/chatSession';
 import { hasPendingTaskFlowModelRestore, restoreMainModelAfterTaskFlow } from './chatRuntime/modelSelection';
 import { postChatTaskFlowStatus } from './chatRuntime/webviewMessages';
 import { currentCliTurnResult, routes } from './chatRuntime/routeState';
@@ -61,7 +61,12 @@ function createCoreServices(context: vscode.ExtensionContext): {
 } {
     const configManager = new ConfigManager(context);
     runtime.setConfigManager(configManager);
-    createCliLifecycleServices(new ChatCliConfigService(configManager));
+    createCliLifecycleServices(new ChatCliConfigService(configManager, () => {
+        const cli = routes.normal.process;
+        if (cli?.isRunning()) return cli.getCwd();
+        // Only new-format bindings are launch paths. Legacy cwd may have come from shell cd.
+        return chatSessionState.reportedCwd !== undefined ? chatSessionState.cwd : undefined;
+    }));
 
     const chatViewHost = new ChatViewHost(context);
     runtime.setChatViewHost(chatViewHost);

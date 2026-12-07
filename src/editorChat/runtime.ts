@@ -498,11 +498,11 @@ export class EditorChatRuntime {
         finally { this.sendInProgress = false; notifyRemoteChange(); }
     }
     /** Submit a command only to this owned conversation; result identity remains explicit through continuations. */
-    public async sendRemote(text: string, commandId: string, stillAuthorized?: () => boolean, image?: import('../chat/protocol').ChatComposerAttachment): Promise<void> {
+    public async sendRemote(text: string, commandId: string, stillAuthorized?: () => boolean, images?: import('../chat/protocol').ChatComposerAttachment[]): Promise<void> {
         if (stillAuthorized && !stillAuthorized()) throw new Error('STALE_TARGET');
         if (this.remoteCommand || this.busy || this.sendInProgress || this.cancelling) throw new Error('UNRESOLVED_TASK');
         this.remoteCommand = commandId;
-        try { await this.submitOwned(text, image ? [image] : undefined, false, undefined, commandId, stillAuthorized); }
+        try { await this.submitOwned(text, images, false, undefined, commandId, stillAuthorized); }
         catch (error) { this.remoteOutcome ??= { commandId, status: 'unknown', text: '' }; throw error; }
     }
     /** Return a persisted context epoch; reset/history replacement rotates it and invalidates remote targets. */

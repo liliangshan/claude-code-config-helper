@@ -31,7 +31,7 @@ export interface RemoteRuntime {
   runCompletions?(): import('./runNotifications').RunCompletion[];
   acknowledgeRun?(id:string):void;
   /** Deliver one admitted command; main CLI sends recheck the grant after asynchronous preparation. */
-  sendRemote(text: string, commandId: string, stillAuthorized?: () => boolean, image?: import('../chat/protocol').ChatComposerAttachment): Promise<void>;
+  sendRemote(text: string, commandId: string, stillAuthorized?: () => boolean, images?: import('../chat/protocol').ChatComposerAttachment[]): Promise<void>;
   /** Older remote command whose outcome must be journaled before admitting a different explicit turn. */
   previousRemoteCommand?(): string | undefined;
   /** Detach only this command, after its result is durable or after a superseding send has recorded uncertainty. */

@@ -132,7 +132,8 @@ export type ParsedCliEvent =
     | CliApiRetryEvent
     | { type: 'segments'; segments: ChatSegment[]; done?: boolean; turnFinished?: boolean; turnResult?: CliTurnResult; detachedShellIds?: string[]; sessionId?: string }
     | { type: 'error'; message: string; detail?: string }
-    | { type: 'session/init'; sessionId: string; cwd: string }
+    /** cwd is the CLI's current location; launchCwd belongs to the emitting process and never follows shell cd. */
+    | { type: 'session/init'; sessionId: string; cwd: string; launchCwd: string }
     | { type: 'compact/status'; status: 'compacting' | null; compactResult?: string; compactError?: string; sessionId?: string; uuid?: string }
     /** 当前后台任务的全量快照；空数组表示列表已清空。 */
     | { type: 'backgroundTasks/snapshot'; tasks: CliBackgroundTask[]; sessionId?: string }
@@ -860,9 +861,10 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
     private parseSystemInitEvent(record: Record<string, unknown>): ParsedCliEvent | undefined {
         if (record.type !== 'system' || record.subtype !== 'init') return undefined;
         const sessionId = typeof record.session_id === 'string' ? record.session_id.trim() : '';
-        const cwd = typeof record.cwd === 'string' ? record.cwd.trim() : this.process.getCwd();
         if (!sessionId) return { type: 'done' };
-        return { type: 'session/init', sessionId, cwd };
+        const launchCwd = this.process.getCwd();
+        const cwd = typeof record.cwd === 'string' ? record.cwd.trim() : launchCwd;
+        return { type: 'session/init', sessionId, cwd, launchCwd };
     }
 
     /**

@@ -6,6 +6,8 @@
  * 对上层（webview 消息分发）的调用通过 {@link configureChatSession} 注入。
  */
 import { randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { createInterface } from 'node:readline';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -21,6 +23,7 @@ import { currentChatCliSessionIdSync, getChatCliConfigService, getChatCliSession
 import { chatRouteState } from './routeState';
 import { imageResultMessageFromPrompt } from '../imageTools/results';
 import { mainOutputCommandId } from '../remoteWorkspace/mainToken';
+import { mainWorkspaceOwner } from '../remoteWorkspace/workspaceOwner';
 
 /** chatSession 对尚未拆出的上层模块的依赖，由 activate 在装配期注入。 */
 export interface ChatSessionDeps {
@@ -54,8 +57,10 @@ export interface PersistedChatSession {
     sessionId?: string;
     /** Persisted remote context generation; changing history must invalidate the previous authorization. */
     remoteTargetEpoch?: string;
-    /** CLI working directory associated with the message cache. */
+    /** Fixed launch directory associated with the message cache (legacy caches may store shell cwd). */
     cwd?: string;
+    /** Independently retained shell location for remote authorization; absent on legacy records. */
+    reportedCwd?: string;
 }
 
 /** Chat 会话 workspaceState 持久化键。 */
@@ -91,8 +96,10 @@ export const chatSessionState: {
     sessionId?: string;
     /** Persisted context generation, rotated when the user resets or replaces main-chat history. */
     remoteTargetEpoch?: string;
-    /** CLI working directory that owns the displayed history. */
+    /** Fixed launch directory that owns the displayed history (unverified on legacy caches). */
     cwd?: string;
+    /** Latest protocol cwd. This is evidence for remote ownership, not a launch directory. */
+    reportedCwd?: string;
 } = { messages: [] };
 
 /** Deduplicate startup history reads when both the view and auto-open path restore concurrently. */
@@ -123,7 +130,7 @@ export function restorePersistedChatSession(): void {
     const persisted = getExtensionContext()?.workspaceState.get<PersistedChatSession>(CHAT_SESSION_STATE_KEY);
     chatSessionState.activeAssistantMessageId = undefined;
     chatSessionState.remoteTargetEpoch = typeof persisted?.remoteTargetEpoch === 'string' ? persisted.remoteTargetEpoch : undefined;
-    chatSessionState.sessionId = undefined; chatSessionState.cwd = undefined;
+    chatSessionState.sessionId = undefined; chatSessionState.cwd = undefined; chatSessionState.reportedCwd = undefined;
     chatHistoryRestore = undefined;
     if (!persisted || persisted.version !== 1 || !Array.isArray(persisted.messages)) {
         chatSessionState.messages = [];
@@ -131,6 +138,7 @@ export function restorePersistedChatSession(): void {
     }
     chatSessionState.sessionId = typeof persisted.sessionId === 'string' ? persisted.sessionId : undefined;
     chatSessionState.cwd = typeof persisted.cwd === 'string' ? persisted.cwd : undefined;
+    chatSessionState.reportedCwd = typeof persisted.reportedCwd === 'string' ? persisted.reportedCwd : undefined;
     chatSessionState.messages = sanitizePersistedChatMessages(persisted.messages).map((message) => ({
         ...message,
         pending: false
@@ -145,26 +153,60 @@ export async function ensureSidebarHistoryRestored(): Promise<void> {
     try { await operation; } finally { if (chatHistoryRestore === operation) chatHistoryRestore = undefined; }
 }
 
+/** Verify a legacy pointer against an actual conversation record, without materializing a long transcript. */
+async function confirmsNativeSession(file: string, sessionId: string): Promise<boolean> {
+    const input = createReadStream(file, { encoding: 'utf8' });
+    const lines = createInterface({ input, crlfDelay: Infinity });
+    try {
+        for await (const line of lines) {
+            let record;
+            try { record = JSON.parse(line); } catch { continue; }
+            if (!record || record.isSidechain || (record.type !== 'user' && record.type !== 'assistant')) continue;
+            return record.sessionId === sessionId;
+        }
+        return false;
+    } catch { return false; }
+    finally { lines.close(); input.destroy(); }
+}
+
 /** Match UI cache to the CLI identity, loading native history when cached messages are absent or mismatched. */
 async function restoreSidebarHistory(): Promise<void> {
     const config = getChatCliConfigService()?.getConfig();
     if (!config?.cwd) return;
     const sessionId = currentChatCliSessionIdSync() || await getChatCliSessionStore()?.readSessionId(config.cwd, 'normal');
     if (!sessionId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId)) return;
-    if (chatSessionState.messages.length && chatSessionState.sessionId === sessionId && chatSessionState.cwd === config.cwd) return;
+    const oldCwd = chatSessionState.cwd;
+    const directoryChanged = !!oldCwd && oldCwd !== config.cwd;
+    // A legacy cache could contain the last reported shell directory. Only repair the same
+    // native session, in the same canonical open root, after the launch history was verified.
+    if (directoryChanged && (chatSessionState.reportedCwd !== undefined || chatSessionState.sessionId !== sessionId ||
+        !mainWorkspaceOwner(vscode.workspace.workspaceFolders?.map(folder => folder.uri.fsPath) ?? [], config.cwd, oldCwd))) return;
+    if (chatSessionState.messages.length && chatSessionState.sessionId === sessionId && oldCwd === config.cwd) {
+        if (chatSessionState.reportedCwd === undefined) { chatSessionState.reportedCwd = oldCwd; schedulePersistChatSession(); }
+        return;
+    }
     const originalMessages = chatSessionState.messages;
     const originalLength = originalMessages.length;
     const file = path.join(resolveClaudeProjectDir(config.cwd, config.cliEnv?.CLAUDE_CONFIG_DIR), `${sessionId}.jsonl`);
-    const messages = await parseSessionJsonl(file);
+    if (directoryChanged && !await confirmsNativeSession(file, sessionId)) return;
+    const metadataOnly = directoryChanged && originalLength > 0;
+    const messages = metadataOnly ? originalMessages : await parseSessionJsonl(file);
     const currentId = currentChatCliSessionIdSync() || await getChatCliSessionStore()?.readSessionId(config.cwd, 'normal');
     if (currentId !== sessionId || originalMessages !== chatSessionState.messages || originalLength !== chatSessionState.messages.length || chatSessionState.activeAssistantMessageId) return;
     const sameCache = (!chatSessionState.sessionId || chatSessionState.sessionId === sessionId) && (!chatSessionState.cwd || chatSessionState.cwd === config.cwd);
     // An empty/non-readable native history is not evidence that the saved transcript is empty.
     // In particular, never retag a populated cache as belonging to a different CLI.
     if (!messages.length) return;
-    if (sameCache) requestUsageRegistry.restoreSegmentUsage(sessionId, messages, originalMessages);
-    else chatSessionState.remoteTargetEpoch = randomUUID();
-    chatSessionState.messages = messages;
+    if (directoryChanged && (chatSessionState.cwd !== oldCwd || chatSessionState.sessionId !== sessionId ||
+        chatSessionState.reportedCwd !== undefined)) return;
+    if (!metadataOnly) {
+        if (sameCache) requestUsageRegistry.restoreSegmentUsage(sessionId, messages, originalMessages);
+        else chatSessionState.remoteTargetEpoch = randomUUID();
+        chatSessionState.messages = messages;
+    }
+    // In a legacy repair keep rendered messages, usage and target generation; preserve the shell location separately.
+    const reported = directoryChanged ? oldCwd : (sameCache ? chatSessionState.reportedCwd : undefined);
+    chatSessionState.reportedCwd = reported ?? config.cwd;
     chatSessionState.sessionId = sessionId; chatSessionState.cwd = config.cwd;
     await flushPersistedChatSession();
     await pushSessionTitleToWebview(config.cwd, sessionId);
@@ -432,7 +474,8 @@ export async function flushPersistedChatSession(): Promise<void> {
         messages: chatSessionState.messages.slice(-MAX_PERSISTED_CHAT_MESSAGES),
         remoteTargetEpoch: chatSessionState.remoteTargetEpoch,
         sessionId: chatSessionState.sessionId || currentChatCliSessionIdSync() || undefined,
-        cwd: chatSessionState.cwd || getChatCliConfigService()?.getConfig().cwd
+        cwd: chatSessionState.cwd || getChatCliConfigService()?.getConfig().cwd,
+        reportedCwd: chatSessionState.reportedCwd
     };
     await context.workspaceState.update(CHAT_SESSION_STATE_KEY, payload);
 }
@@ -441,7 +484,7 @@ export async function flushPersistedChatSession(): Promise<void> {
  * 清空 workspaceState 中保存的 Chat 会话。
  */
 export async function clearPersistedChatSession(): Promise<void> {
-    chatSessionState.sessionId = undefined; chatSessionState.cwd = undefined;
+    chatSessionState.sessionId = undefined; chatSessionState.cwd = undefined; chatSessionState.reportedCwd = undefined;
     if (chatSessionPersistTimer) clearTimeout(chatSessionPersistTimer);
     chatSessionPersistTimer = undefined;
     await getExtensionContext()?.workspaceState.update(CHAT_SESSION_STATE_KEY, undefined);

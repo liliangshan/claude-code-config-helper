@@ -78,7 +78,9 @@ test('restoration prepares once in the background, never saves an unchanged hist
         assert.equal(posted.length, previousPosts);
         release(); await first;
         assert.equal(cli, 1); assert.equal(saves, 0); assert.equal(posted.filter(item => item.type === 'session/init').length, 2);
-        await owned.onEvent({ type: 'session/init', sessionId: value.cliSessionId, cwd: value.cwd }); assert.equal(saves, 0);
+        const { cwd, conversationId, cliSessionId } = value;
+        await owned.onEvent({ type: 'session/init', sessionId: cliSessionId, launchCwd: cwd, cwd: cwd + '/web-console' });
+        assert.deepEqual([value.cwd, value.conversationId, value.cliSessionId, saves], [cwd, conversationId, cliSessionId, 0]);
     } finally {
         release(); await runtime.start();
         owned.closed = true; clearInterval(owned.checkpoint); owned.releaseRemoteRuntime?.(); owned.imageSubscription.dispose();

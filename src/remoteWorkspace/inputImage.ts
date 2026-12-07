@@ -15,9 +15,10 @@ export function validInputImage(ref: unknown): ref is string {
 }
 
 /** Address the authenticated command on the computer's saved binding route, not the phone's route or current UI language. */
-export function inputImageURL(account: Account, command: string): URL {
+export function inputImageURL(account: Account, command: string, index?: number): URL {
     if (!/^[a-zA-Z0-9-]{16,128}$/.test(command)) throw new Error('INVALID_IMAGE');
-    return new URL(`api/v1/computers/${encodeURIComponent(account.computer.id)}/commands/${command}/input-image`, systemURL(account.base));
+    if (index !== undefined && (!Number.isInteger(index) || index < 0 || index >= 5)) throw new Error('INVALID_IMAGE');
+    return new URL(`api/v1/computers/${encodeURIComponent(account.computer.id)}/commands/${command}/input-image${index === undefined ? "" : "?index=" + index}`, systemURL(account.base));
 }
 
 /** Cap the complete network transfer at three minutes without exceeding the remaining dispatch window. */
@@ -59,9 +60,9 @@ async function downloadInput(account: Account, url: URL, deadline: number): Prom
 }
 
 /** Download the command-owned JPEG, verify its digest and atomically cache it for the local CLI before its delivery deadline. */
-export async function materializeInputImage(account: Account, command: string, ref: string, storage: string, deadline: number): Promise<ChatComposerAttachment> {
+export async function materializeInputImage(account: Account, command: string, ref: string, storage: string, deadline: number, index?: number): Promise<ChatComposerAttachment> {
     if (!validInputImage(ref)) throw new Error('INVALID_IMAGE');
-    const bytes = await downloadInput(account, inputImageURL(account, command), deadline);
+    const bytes = await downloadInput(account, inputImageURL(account, command, index), deadline);
     const [day, digest] = ref.split('/');
     if (bytes[0] !== 255 || bytes[1] !== 216 || bytes[2] !== 255 || createHash('sha256').update(bytes).digest('hex') !== digest) throw new Error('INVALID_IMAGE');
     const base = path.join(storage, 'mobile-inputs');
@@ -76,5 +77,5 @@ export async function materializeInputImage(account: Account, command: string, r
     const file = path.join(dir, digest + '.jpg'), temp = path.join(dir, randomUUID() + '.tmp');
     try { await fs.writeFile(temp, bytes, { flag: 'wx', mode: 0o600 }); await fs.rename(temp, file); }
     finally { await fs.rm(temp, { force: true }); }
-    return { path: file, name: 'image.jpg' };
+    return { path: file, name: index === undefined ? 'image.jpg' : `image-${index + 1}.jpg` };
 }

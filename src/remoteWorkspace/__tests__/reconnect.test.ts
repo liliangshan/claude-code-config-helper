@@ -75,6 +75,28 @@ test('a transient receiver conflict recovers on the same socket; a different own
     } finally { await host.close(); }
 });
 
+/** Publication alone follows a changed desktop, including an empty history, and replays only journal evidence for A. */
+test('publish registers the new target and never stamps old records or receipts with it', async t => {
+    const {host,state}=fixture();
+    const workspace=require('vscode').workspace;
+    Object.defineProperty(workspace,'isTrusted',{value:true, configurable:true});
+    const grant=Object.assign(state.bindings[0],{directoryBinding:true,chatArea:'main',conversationId:'main',target:'A',targetVersion:4});
+    let target='A'; const frames:any[]=[], registrations:any[]=[];
+    state.epoch='fixture';state.ensure=async(b:any,_confirm:boolean,prior:any)=>registrations.push([prior.target,b.target,b.targetVersion]);
+    state.saveBindings=async()=>{}; state.send=(f:any)=>frames.push(f);
+    state.bindingRuntime=()=>({data:{cwd:grant.cwd,conversationId:'main',messages:target==='A'?[{id:'old',role:'user',text:'history A',segments:[],createdAt:1}]:[]},
+        remoteTarget:()=>target,remoteBusy:()=>false,remoteReady:()=>true,remoteWaitingApproval:()=>false});
+    state.journal={pending:()=>[{id:'old-command',path:grant.workspacePath,chatArea:'main',conversationId:'main',target:'A',targetVersion:4,status:'unknown',seq:3}],flush:async()=>{}};
+    try {
+        await state.publish(); target='B'; frames.length=0; await state.publish(); await state.publish();
+        assert.deepEqual(registrations,[['A','B',5]]);
+        assert.deepEqual(frames.filter(f=>f.type==='records.snapshot').map(f=>[f.target,f.records]),[['B',[]]]);
+        assert.ok(frames.some(f=>f.type==='workspace.status' && f.target==='B'));
+        assert.ok(frames.some(f=>f.type==='task.result' && f.target==='A' && f.commandId==='old-command'));
+        assert.ok(frames.every(f=>['workspace.status','records.snapshot','task.result'].includes(f.type)));
+    } finally { await host.close(); }
+});
+
 /** Revocation, logout or workspace changes invalidate any pending restore callback. */
 test('disconnect cancels a pending offline restore', async t => {
     t.mock.timers.enable({apis:['setTimeout']}); const {host,state}=fixture(); let calls=0;

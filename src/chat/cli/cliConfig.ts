@@ -118,8 +118,9 @@ export class ChatCliConfigService {
      * 创建 Chat CLI 配置读取器。
      *
      * @param configManager 可选的模型配置管理器，用于把当前模型转换成 --model 参数。
+     * @param boundLaunchCwd Optional main-session binding, independent of editor focus and shell cwd.
      */
-    public constructor(private readonly configManager?: ConfigManager) {}
+    public constructor(private readonly configManager?: ConfigManager, private readonly boundLaunchCwd?: () => string | undefined) {}
 
     /**
      * 读取当前生效的 CLI 配置，独立会话按其固定工作区解析文件与目录级设置；HTTP 工具仅在可信工作区注入。
@@ -127,7 +128,10 @@ export class ChatCliConfigService {
      * @returns 已补齐 cwd、transport、MCP 与默认环境变量的配置。
      */
     public getConfig(workspaceFolder?: string): ChatCliConfig {
-        const config = vscode.workspace.getConfiguration(CONFIG_NAMESPACE, workspaceFolder ? vscode.Uri.file(workspaceFolder) : undefined);
+        const launchCwd = workspaceFolder ?? this.boundLaunchCwd?.();
+        // A custom launch directory isn't necessarily a workspace root (or even inside one).
+        const scope = workspaceFolder ?? (launchCwd ? vscode.workspace.getWorkspaceFolder(vscode.Uri.file(launchCwd))?.uri.fsPath : undefined);
+        const config = vscode.workspace.getConfiguration(CONFIG_NAMESPACE, scope ? vscode.Uri.file(scope) : undefined);
         const transport = this.normalizeTransport(config.get<string>(CHAT_TRANSPORT_KEY, DEFAULT_TRANSPORT));
         const userEnv = this.normalizeEnv(config.get<Record<string, unknown>>(CHAT_CLI_ENV_KEY, {}));
         const permissionMode = this.normalizePermissionMode(
@@ -138,7 +142,8 @@ export class ChatCliConfigService {
         );
         const strictMcpConfig = config.get<boolean>(CHAT_CLI_STRICT_MCP_CONFIG_KEY, false) === true;
         const includeVscodeMcpJson = config.get<boolean>(CHAT_CLI_INCLUDE_VSCODE_MCP_JSON_KEY, true) !== false;
-        const mergedMcpServers = this.mergeWithVscodeMcpJson(mcpServers, includeVscodeMcpJson, workspaceFolder);
+        const mcpRoot = launchCwd ? scope : workspaceFolderResolver.resolve();
+        const mergedMcpServers = this.mergeWithVscodeMcpJson(mcpServers, includeVscodeMcpJson, mcpRoot);
         const skills = this.normalizeSkills(config.get<unknown>(CHAT_CLI_SKILLS_KEY, undefined));
         const compactionMode = readCompactionConfigFromVscode();
         const browserToolsEnabled = config.get<boolean>(CHAT_BROWSER_TOOLS_ENABLED_KEY, true) !== false
@@ -160,7 +165,7 @@ export class ChatCliConfigService {
             cliPath: config.get<string>(CHAT_CLI_PATH_KEY, '').trim(),
             cliArgs: this.normalizeArgs(config.get<unknown[]>(CHAT_CLI_ARGS_KEY, [])),
             model: this.resolveCurrentModelArgument(),
-            cwd: workspaceFolder ?? this.resolveCwd(config.get<string>(CHAT_CLI_CWD_KEY, '').trim()),
+            cwd: launchCwd ?? this.resolveCwd(config.get<string>(CHAT_CLI_CWD_KEY, '').trim()),
             transport,
             cliEnv: transport === 'streamJsonStdio'
                 ? { ...DEFAULT_STREAM_JSON_ENV, ...userEnv }
@@ -598,7 +603,7 @@ export class ChatCliConfigService {
     private mergeWithVscodeMcpJson(
         extensionServers: Record<string, McpServerConfig>,
         includeVscodeMcpJson: boolean,
-        workspaceFolder = workspaceFolderResolver.resolve()
+        workspaceFolder: string | undefined
     ): Record<string, McpServerConfig> {
         if (!includeVscodeMcpJson) return extensionServers;
         const results = loadAllVscodeMcpJsons(workspaceFolder);

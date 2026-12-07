@@ -50,7 +50,9 @@ export function mainRemoteWorkspaceRoot(): string {
   if (!roots.length) return '';
   const process = routes.normal.process;
   const launch = process?.isRunning() ? process.getCwd() : getChatCliConfigService()?.getConfig().cwd || chatSessionState.cwd;
-  return mainWorkspaceOwner(roots, launch || '', chatSessionState.cwd);
+  if (chatSessionState.reportedCwd !== undefined && launch !== chatSessionState.cwd) return '';
+  const reported = chatSessionState.reportedCwd ?? chatSessionState.cwd;
+  return reported === '' ? '' : mainWorkspaceOwner(roots, launch || '', reported);
 }
 
 /** Own the main chat's stable workspace identity and preserve context fencing across reset/history changes. */
@@ -106,7 +108,7 @@ export const mainRemoteRuntime: RemoteRuntime = {
   /** Drop only host-journal persisted completion metadata. */
   acknowledgeRun(id) { localRuns.acknowledge(id); },
   /** Deliver only while the originating directory grant and conversation generation still match. */
-  async sendRemote(text, commandId, stillAuthorized, image) {
+  async sendRemote(text, commandId, stillAuthorized, images) {
     if (state.commandId || mainComposerRunID() || hasConversationSend(mainRemoteToken)) throw new Error("UNRESOLVED_TASK");
     const target = this.remoteTarget();
     const current = () => this.remoteTarget() === target && (stillAuthorized?.() ?? true);
@@ -114,10 +116,10 @@ export const mainRemoteRuntime: RemoteRuntime = {
     state.commandId = commandId; state.target = target; state.stillAuthorized = stillAuthorized; state.failed = false; state.finished = false; state.cancelled = false;
     Object.assign(mainRemoteToken, { owner: this, commandId, target, completed: false });
     try {
-      const prompt = image ? buildPromptWithAttachments(text, [image]) : text;
+      const prompt = images?.length ? buildPromptWithAttachments(text, images) : text;
       await sendUserMessageToCli(prompt, { composerInput: text, remoteCommandId: commandId, isTargetCurrent: current, beforeSend: async () => {
         if (!current()) throw new Error("STALE_TARGET");
-        await appendLocalChatMessage("user", prompt, image ? await buildUserDisplaySegments(prompt,[image]) : undefined);
+        await appendLocalChatMessage("user", prompt, images?.length ? await buildUserDisplaySegments(prompt,images) : undefined);
         const message = chatSessionState.messages.at(-1);
         if (message) message.remoteCommandId = commandId;
         schedulePersistChatSession();
@@ -134,6 +136,10 @@ export const mainRemoteRuntime: RemoteRuntime = {
   },
   /** Settle the owned remote turn from all its split messages, excluding trailing usage rows from the mail-only final reply. */
   get remoteOutcome() {
+    if (state.commandId && state.target !== this.remoteTarget() && !state.outcome) {
+      state.outcome = { commandId: state.commandId, status: 'unknown', text: '' };
+      mainRemoteToken.completed = true;
+    }
     if (state.commandId && state.finished && !state.outcome && !isAnyRouteBusy() && background.size === 0 && !AutoContinueScheduler.hasPendingWork() && !requestRecoveryController.hasPendingRecovery() && !hasConversationSend(mainRemoteToken)) {
       const text = chatSessionState.messages.filter(message => message.role === "assistant" && message.remoteCommandId === state.commandId)
         .flatMap(message => message.segments.filter(segment => segment.kind === "markdown" && !segment.thinking).map(segment => segment.text || "")).join("\n");
@@ -193,6 +199,8 @@ export function observeMainRemoteEvent(event: ParsedCliEvent): void {
 
 /** Preserve uncertainty until a real result/confirmed process exit; SIGINT alone never reports local cancellation. */
 export function interruptMainRemote(cancelled: boolean, preserveLocalRun = false): void {
+  // Capture an already finished turn while its original messages and busy evidence still exist.
+  const known = mainRemoteRuntime.remoteOutcome;
   bindMainOutputCommand();
   if (!preserveLocalRun) {
     if (cancelled) localRuns.end('cancelled');
@@ -202,7 +210,7 @@ export function interruptMainRemote(cancelled: boolean, preserveLocalRun = false
   }
   pendingAskUserRequests.clear(); clearQuestions(pendingAskUserRequests);
   if (!preserveLocalRun) background.clear();
-  if (!state.commandId || state.outcome) return;
+  if (!state.commandId || known || state.outcome) return;
   state.outcome = { commandId: state.commandId, status: cancelled ? "cancelled" : "unknown", text: "" };
   mainRemoteToken.completed = true;
   notifyRemoteChange();

@@ -49,6 +49,8 @@ interface Binding {
   artifactOptIn?: string;
   /** One directory opt-in authorizes its two presentation channels. */
   directoryBinding?: boolean;
+  /** Follow a replacement in the left parallel view only for bindings originating in that view. */
+  followLeft?: boolean;
   chatArea?: RemoteChatArea;
   sessionId?: string;
   cwd: string;
@@ -77,6 +79,7 @@ interface Dispatch {
   targetVersion: number;
   prompt: string;
   inputImage?: string;
+  inputImageRefs?: string[] | null;
   deadline: number;
   epoch: string;
 }
@@ -194,6 +197,8 @@ export class RemoteWorkspaceService {
   private officeOperation?: Promise<void>;
   private subscriptionPanel?: vscode.WebviewPanel;
   private selecting: Promise<void> = Promise.resolve();
+  /** Serialize automatic and explicit registration, without holding the queue while publishing snapshots. */
+  private registering: Promise<void> = Promise.resolve();
   private selectedRequests = new Map<string, unknown>();
   private stopping = new Set<RemoteRuntime>();
   private restarting = new Set<RemoteRuntime>();
@@ -749,6 +754,7 @@ export class RemoteWorkspaceService {
     }
     const binding: Binding = {
       directoryBinding: true,
+      followLeft: chatArea === 'parallel' && getLeftChatView()?.session.activeId === runtime.data.conversationId,
       ...(existing?.directoryBinding && existing.artifactOptIn ? {artifactOptIn:existing.artifactOptIn} : {}),
       ...root,
       ...identity,
@@ -784,7 +790,7 @@ export class RemoteWorkspaceService {
       );
   }
   /** Ensure only an explicitly saved computer/path/target identity is registered remotely. */
-  private async ensure(binding: Binding, confirmed = false): Promise<void> {
+  private async ensure(binding: Binding, confirmed = false, previous?: Binding): Promise<void> {
     const a = this.account!;
     await remoteRequest(
       a.base,
@@ -793,6 +799,7 @@ export class RemoteWorkspaceService {
         directoryBinding: binding.directoryBinding,
         computerID: a.computer.id,
         confirmed,
+        ...(previous ? { previous: { conversationId: previous.conversationId, target: previous.target, targetVersion: previous.targetVersion, epoch: this.epoch } } : {}),
         workspacePath: binding.workspacePath,
         chatArea: binding.chatArea,
         conversationId: binding.chatArea ? binding.conversationId : undefined,
@@ -916,7 +923,8 @@ export class RemoteWorkspaceService {
         if (
           entry &&
           journal &&
-          (entry.status !== 'unknown' || frame.type === 'task.resolved' || (frame.status === 'unknown' && frame.seq === entry.seq)) &&
+          (frame.type === 'task.resolved' || (frame.status === entry.status && frame.seq === entry.seq) ||
+            (frame.status === undefined && frame.seq === undefined && entry.status !== 'unknown')) &&
           bindingScope({ workspacePath: frame.workspacePath, chatArea: frame.chatArea, conversationId: frame.conversationId }) === bindingScope({ ...entry, workspacePath: entry.path })
         ) {
           // A new dispatch may follow this ACK immediately; clear the old runtime reservation before admitting it.
@@ -1083,6 +1091,45 @@ export class RemoteWorkspaceService {
     }
   }
 
+  /** Register exactly the runtime observed in this authorized area. Queue competing selections and
+   * keep the committed version as the base for a subsequent rapid switch, never replaying input. */
+  private registerArea(grant: Binding, area: RemoteChatArea, runtime: RemoteRuntime, current: () => boolean, followLeft: boolean): Promise<Binding> {
+    const target = runtime.remoteTarget();
+    const action = this.registering.then(async () => {
+      if (!current() || runtime.remoteTarget() !== target || runtime.data.cwd !== grant.cwd || !vscode.workspace.isTrusted) throw Error('STALE_TARGET');
+      const previous = this.bindings.find(b => b.workspacePath === grant.workspacePath && b.chatArea === area);
+      const changed = previous && (previous.target !== target || previous.conversationId !== runtime.data.conversationId);
+      const binding: Binding = { ...grant, chatArea: area, conversationId: runtime.data.conversationId, sessionId: runtime.data.cliSessionId,
+        target, targetVersion: previous ? previous.targetVersion + (changed ? 1 : 0) : 1, followLeft };
+      // Preserve the exact grant (including older optional fields) for a no-op confirmation.
+      const unchanged = previous && !changed && previous.directoryBinding && previous.sessionId === binding.sessionId && !!previous.followLeft === followLeft && previous.artifactOptIn === binding.artifactOptIn;
+      await this.ensure(unchanged ? previous : binding, false, changed && previous.directoryBinding ? previous : undefined);
+      if (!current()) throw Error('STALE_TARGET');
+      if (unchanged) return previous;
+      this.bindings = this.bindings.filter(item => item !== previous).concat(binding);
+      this.sentSnapshots.delete(bindingScope(binding));
+      await this.saveBindings();
+      return binding;
+    });
+    this.registering = action.then(() => {}, () => {});
+    return action;
+  }
+
+  /** Follow desktop context changes without opening a view, starting a CLI or broadening any directory grant. */
+  private async followDesktop(generation: number, account: Account): Promise<void> {
+    if (!vscode.workspace.isTrusted) return;
+    for (const grant of this.bindings) {
+      if (!grant.directoryBinding || !grant.chatArea || this.conflicts.has(bindingScope(grant))) continue;
+      const current = () => generation === this.generation && account === this.account && !!this.epoch && this.bindings.includes(grant);
+      const left = grant.chatArea === 'parallel' ? getLeftChatView()?.session.activeId : undefined;
+      const followLeft = !!grant.followLeft || !!left && left === grant.conversationId;
+      const runtime = followLeft && left ? remoteRuntime(left) : this.bindingRuntime(grant);
+      if (!current() || !runtime || runtime.data.cwd !== grant.cwd || (runtime.remoteTarget() === grant.target && !!grant.followLeft === followLeft)) continue;
+      try { await this.registerArea(grant, grant.chatArea, runtime, current, followLeft); }
+      catch (error) { if (current()) this.lastError = error instanceof Error ? error.message : 'REMOTE_TRANSPORT_ERROR'; }
+    }
+  }
+
   /** Publish one current snapshot; durable result evidence remains in the journal until server acknowledgement. */
   private async publishLatest(): Promise<void> {
     const generation = this.generation;
@@ -1119,6 +1166,8 @@ export class RemoteWorkspaceService {
           }
         }
         if (generation !== this.generation || this.account !== account) return;
+        await this.followDesktop(generation, account);
+        if (generation !== this.generation || this.account !== account) return;
         const probes = new Map<string, StatusProbe>();
         for (const binding of this.bindings) {
           const scope = bindingScope(binding), conflict = this.conflicts.get(scope);
@@ -1142,7 +1191,7 @@ export class RemoteWorkspaceService {
             targetVersion: binding.targetVersion,
             seq: statusSeq,
             isRunning: running,
-            inputImages: ready,
+            inputImages: ready, maxInputImages: ready ? 5 : 0,
             artifactGrant:this.artifactServer && same && binding.directoryBinding && binding.artifactOptIn && vscode.workspace.isTrusted ? this.artifactScope(binding):undefined,
             isGenerating: runtime?.remoteRunID ? !!runId : undefined,
             runId: runId || undefined,
@@ -1205,7 +1254,7 @@ export class RemoteWorkspaceService {
             if (runtime.remoteOutcome) {
               const previous = journal.get(runtime.remoteOutcome.commandId);
               // Wait for the dispatch's durable running receipt before publishing a terminal result.
-              if (previous && !previous.acked && previous.status !== 'pending') {
+              if (previous && !previous.acked && (previous.status === 'running' || previous.status === 'unknown' && runtime.remoteOutcome.status !== 'unknown')) {
                 const status = runtime.remoteOutcome.status;
                 const finalReply = runtime.remoteOutcome.finalReply === undefined ? undefined : safeMailReply(runtime.remoteOutcome.finalReply, secrets);
                 await journal.put({
@@ -1368,21 +1417,9 @@ export class RemoteWorkspaceService {
         runtime = view.session.activeId ? remoteRuntime(view.session.activeId) : undefined;
       }
       if (!current() || !runtime || runtime.data.cwd !== authorized.cwd) throw new Error("TARGET_UNAVAILABLE");
-      const known = this.bindings.find(binding => binding.workspacePath === authorized.workspacePath && binding.chatArea === frame.chatArea && binding.conversationId === runtime.data.conversationId);
-      const previous = this.bindings.find(binding => binding.workspacePath === authorized.workspacePath && binding.chatArea === frame.chatArea);
-      if (previous?.target !== runtime.remoteTarget()) this.sentSnapshots.delete(bindingScope({workspacePath: authorized.workspacePath, chatArea: frame.chatArea, conversationId: runtime.data.conversationId}));
-      const binding: Binding = { cwd: authorized.cwd, workspacePath: authorized.workspacePath, directoryBinding: true, ...(authorized.artifactOptIn ? {artifactOptIn:authorized.artifactOptIn}:{}), chatArea: frame.chatArea, conversationId: runtime.data.conversationId, sessionId: runtime.data.cliSessionId, target: runtime.remoteTarget(), targetVersion: known ? known.target === runtime.remoteTarget() ? known.targetVersion : known.targetVersion + 1 : 1 };
-      await this.ensure(binding);
-      if (!current()) throw new Error("TARGET_UNAVAILABLE");
-      // Re-selecting an unchanged channel is not a revocation. Preserve its live grant object for open QR panels.
-      if (!previous || previous.directoryBinding !== true || previous.cwd !== binding.cwd ||
-          previous.conversationId !== binding.conversationId || previous.target !== binding.target ||
-          previous.targetVersion !== binding.targetVersion || previous.sessionId !== binding.sessionId ||
-          previous.artifactOptIn !== binding.artifactOptIn) {
-        this.bindings = this.bindings.filter(item => item !== previous).concat(binding);
-        await this.saveBindings();
-      }
+      const binding = await this.registerArea(authorized, frame.chatArea, runtime, current, frame.chatArea === 'parallel');
       await this.publish();
+      if (!this.bindings.includes(binding) || runtime.remoteTarget() !== binding.target) throw Error('STALE_TARGET');
       result = { ...result, conversationId: binding.conversationId, sessionId: binding.sessionId, target: binding.target, targetVersion: binding.targetVersion };
     } catch (error) {
       const code = error instanceof Error && ["BUSY", "UNRESOLVED_TASK", "REMOTE_TRANSPORT_ERROR"].includes(error.message) ? error.message : "TARGET_UNAVAILABLE";
@@ -1425,7 +1462,7 @@ export class RemoteWorkspaceService {
         frame.target,
         frame.targetVersion,
         frame.prompt,
-        ...(frame.inputImage ? [frame.inputImage] : []),
+        ...(frame.inputImageRefs != null ? [frame.inputImageRefs] : frame.inputImage ? [frame.inputImage] : []),
       ]),
     );
     const old = journal.get(frame.commandId);
@@ -1459,7 +1496,8 @@ export class RemoteWorkspaceService {
         !frame.commandId ||
         !/^[a-zA-Z0-9-]{16,128}$/.test(frame.commandId) ||
         typeof frame.prompt !== "string" ||
-        (!frame.prompt.trim() && !frame.inputImage) ||
+        (!frame.prompt.trim() && !frame.inputImage && !frame.inputImageRefs?.length) ||
+        (frame.inputImageRefs != null && (frame.inputImage || !Array.isArray(frame.inputImageRefs) || frame.inputImageRefs.length < 2 || frame.inputImageRefs.length > 5 || !frame.inputImageRefs.every(validInputImage))) ||
         (frame.inputImage !== undefined && frame.inputImage !== '' && !validInputImage(frame.inputImage)) ||
         !Number.isFinite(frame.deadline) ||
         frame.deadline < Date.now() ||
@@ -1470,7 +1508,12 @@ export class RemoteWorkspaceService {
       if (this.composerBlocked(runtime)) throw new Error("BUSY");
       const deadline = frame.deadline;
       // Resolve the attachment before acknowledging or invoking the CLI; an unavailable image is never a text-only send.
-      const image = frame.inputImage ? await materializeInputImage(a, frame.commandId, frame.inputImage, this.context.globalStorageUri.fsPath, deadline) : undefined;
+      const refs = frame.inputImageRefs ?? (frame.inputImage ? [frame.inputImage] : []);
+      const images = [];
+      for (const [index, ref] of refs.entries()) {
+        if (!stillAuthorized()) throw new Error('STALE_TARGET');
+        images.push(await materializeInputImage(a, frame.commandId, ref, this.context.globalStorageUri.fsPath, deadline, frame.inputImageRefs ? index : undefined));
+      }
       if (!stillAuthorized() || Date.now() > deadline) throw new Error('STALE_TARGET');
       if (this.composerBlocked(runtime)) throw new Error('BUSY');
       const claimed = await journal.claim(entry);
@@ -1512,7 +1555,7 @@ export class RemoteWorkspaceService {
         status: "accepted",
       });
       // CLI preparation may await a restart: revalidate the exact grant before writing to stdin.
-      await runtime.sendRemote(frame.prompt, frame.commandId, stillAuthorized, image);
+      await runtime.sendRemote(frame.prompt, frame.commandId, stillAuthorized, images.length ? images : undefined);
       entry = { ...entry, status: "running", seq: 2 };
       await journal.put(entry);
       if (generation !== this.generation || this.account !== a) return;

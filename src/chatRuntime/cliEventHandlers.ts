@@ -178,13 +178,16 @@ export async function handleParsedCliEvent(event: ParsedCliEvent, source: ChatRo
             if (chatSessionState.sessionId && chatSessionState.sessionId !== event.sessionId) chatSessionState.remoteTargetEpoch = randomUUID();
             routes.normal.sessionId = event.sessionId;
             routes.taskFlow.sessionId = event.sessionId;
-            chatSessionState.sessionId = event.sessionId; chatSessionState.cwd = event.cwd;
+            chatSessionState.sessionId = event.sessionId;
+            chatSessionState.cwd = event.launchCwd;
+            chatSessionState.reportedCwd = event.cwd;
+            notifyRemoteChange();
             schedulePersistChatSession();
             // In-memory identity must survive a failed project write; never resume a different session silently.
-            try { await getChatCliSessionStore()?.writeSessionId(event.cwd, event.sessionId, source); }
+            try { await getChatCliSessionStore()?.writeSessionId(event.launchCwd, event.sessionId, source); }
             catch { Logger.warn('无法保存项目会话标识；本次仍使用当前 CLI 会话。'); }
-            if (getImageService()) await imageScope(event.cwd, 'main', event.sessionId, 'Chat').catch(() => {});
-            void pushSessionTitleToWebview(event.cwd, event.sessionId);
+            if (getImageService()) await imageScope(event.launchCwd, 'main', event.sessionId, 'Chat').catch(() => {});
+            void pushSessionTitleToWebview(event.launchCwd, event.sessionId);
             return;
         case 'compact/status':
             if (identity) recovery?.setBlocked(identity, 'compaction', event.status === 'compacting');
