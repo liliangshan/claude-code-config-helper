@@ -23,7 +23,6 @@ import {
 } from '../chatRuntime/chatMessaging';
 import {
     configureCliEventHandlers,
-    formatLogPreview,
     handleParsedCliEvent,
     notifyPermissionDeniedToUser
 } from '../chatRuntime/cliEventHandlers';
@@ -59,6 +58,7 @@ import {
     maybePostTaskFlowRestorePrompt,
     openLlsCcaiTaskMenu
 } from '../taskFlow/taskFlowCommands';
+import { TaskFlowPermissionWriter } from '../taskFlowPermissions';
 import { pasteTaskFlowToExternalClaudeCode } from '../taskFlow/externalPaste';
 import {
     enableBrowserAutoApprove,
@@ -70,7 +70,7 @@ import {
     logMcpInjection,
     logMcpToolsBeforeCliStart
 } from './mcpInjectionLog';
-import { cleanupLegacyRelaySettingsSafely, ensureRelayServerStarted, syncClaudeCliModelSettingsSafely } from './startup';
+import { cleanupLegacyRelaySettingsSafely, ensureRelayServerStarted } from './startup';
 
 /**
  * 把不依赖任何运行期实例的模块依赖注入完成。
@@ -85,8 +85,7 @@ export function configureStatelessModules(): void {
         armHttpExpectation,
         clearHttpExpectation,
         cancelPendingResend,
-        showChatToast,
-        formatLogPreview
+        showChatToast
     });
 }
 
@@ -125,7 +124,6 @@ export function configureRuntimeModules(): void {
     configureTaskFlowCommands({ pasteTaskFlowToExternalClaudeCode });
     configureCliLifecycle({
         ensureRelayServerStarted,
-        syncClaudeCliModelSettingsSafely,
         appendRestartNotice,
         getDisplayedHistory: () => ({ cwd: chatSessionState.cwd, sessionId: chatSessionState.sessionId }),
         getActiveAssistantId: () => chatSessionState.activeAssistantMessageId,
@@ -173,7 +171,6 @@ export function subscribeConfigManagerChanges(context: vscode.ExtensionContext):
         manager.onDidChange(() => {
             scheduleNativeCompactionRefresh();
             void cleanupLegacyRelaySettingsSafely();
-            void syncClaudeCliModelSettingsSafely();
             const refreshers: Array<[string, () => Promise<void>]> = [
                 ['模型列表', postChatModelOptions],
                 ['任务流模型列表', postChatTaskFlowModelOptions],
@@ -196,8 +193,16 @@ export function subscribeConfigManagerChanges(context: vscode.ExtensionContext):
  * @param context 扩展上下文，用于挂载 disposable。
  */
 export function subscribeVscodeConfigurationChanges(context: vscode.ExtensionContext): void {
+    const permissions = new TaskFlowPermissionWriter(context.globalState);
     context.subscriptions.push(
         vscode.workspace.onDidChangeConfiguration((event) => {
+            // Only the foreground window handles a real change of this application-level option.
+            if (event.affectsConfiguration('claudeCodeConfigHelper.taskFlowBypassPermissions') && vscode.window.state.focused) {
+                const manager = getConfigManager();
+                if (manager) void permissions.apply(manager.getTaskFlowBypassPermissions()).catch(() => {
+                    void vscode.window.showErrorMessage('未能同步任务流权限；请检查 Claude Code 用户设置。');
+                });
+            }
             if (event.affectsConfiguration('claudeCodeConfigHelper.chat.autoCompact.enabled')
                 || event.affectsConfiguration('claudeCodeConfigHelper.chat.cliEnv')) scheduleNativeCompactionRefresh();
             if (event.affectsConfiguration(`claudeCodeConfigHelper.${CODE_PREVIEW_SETTING_KEY}`)) {
@@ -243,7 +248,6 @@ export function subscribeChatWebviewMessages(context: vscode.ExtensionContext): 
     context.subscriptions.push(
         host.onDidReceiveMessage((message) => {
             if (message.type === 'webview/ready') {
-                Logger.show();
                 Logger.info('收到 Chat Webview ready，准备刷新默认上下文文件');
             }
             void handleChatWebviewMessage(message).catch((err: unknown) => {
@@ -263,26 +267,36 @@ export function subscribeChatWebviewMessages(context: vscode.ExtensionContext): 
  * @param context 扩展上下文，用于挂载 disposable。
  */
 export function subscribeActiveEditorContext(context: vscode.ExtensionContext): void {
-    const refresh = (label: string) => {
-        void postActiveEditorAttachmentToChat().catch((err: unknown) => {
-            Logger.warn(`${label}失败：${err instanceof Error ? err.message : String(err)}`);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let pendingEditor: vscode.TextEditor | undefined;
+    /** Read the latest selection once, not the intermediate ranges in a drag. File changes flush immediately. */
+    const flush = () => {
+        if (timer !== undefined) clearTimeout(timer);
+        timer = undefined;
+        const previousEditor = pendingEditor;
+        pendingEditor = undefined;
+        void postActiveEditorAttachmentToChat({onlyIfChanged:true, previousEditor}).catch(() => {
+            Logger.warn('刷新 Chat 默认编辑器上下文失败');
         });
     };
-
-    setTimeout(() => {
-        Logger.info('Chat 默认上下文文件延迟兜底刷新');
-        refresh('延迟刷新 Chat 默认上下文文件');
-    }, 300);
-
+    const initial = setTimeout(flush, 300);
     context.subscriptions.push(
-        vscode.window.onDidChangeActiveTextEditor(() => {
-            refresh('刷新 Chat 默认上下文文件');
+        vscode.window.onDidChangeActiveTextEditor(flush),
+        vscode.window.onDidChangeTextEditorSelection(({textEditor}) => {
+            if (textEditor !== vscode.window.activeTextEditor || textEditor.document.uri.scheme !== 'file') return;
+            pendingEditor = textEditor;
+            // A fixed window also produces progress during a continuous drag, without leaving a trailing update behind.
+            timer ??= setTimeout(flush, 100);
         }),
-        vscode.window.onDidChangeTextEditorSelection((event) => {
-            if (event.textEditor !== vscode.window.activeTextEditor) return;
-            const scheme = event.textEditor.document.uri.scheme;
-            if (scheme === 'comment' || scheme === 'output') return;
-            refresh('刷新 Chat 默认选区上下文');
-        })
+        {dispose() {
+            clearTimeout(initial);
+            if (timer !== undefined) clearTimeout(timer);
+            pendingEditor = undefined;
+        }}
     );
+    // When chat has focus, closing the last visible editor need not change activeTextEditor again.
+    const visible = vscode.window.onDidChangeVisibleTextEditors?.(() => {
+        if (!vscode.window.activeTextEditor && !vscode.window.visibleTextEditors.length) flush();
+    });
+    if (visible) context.subscriptions.push(visible);
 }

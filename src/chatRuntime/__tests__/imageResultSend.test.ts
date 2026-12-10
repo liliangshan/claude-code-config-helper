@@ -19,7 +19,7 @@ test('main image completion creates one normal user-input turn and failed guards
     routes.normal.adapter = { sendUserMessage: async (text: string) => { order.push('send'); sent.push(text); } } as any;
     routes.normal.sessionId = 'test-history'; session.chatSessionState.messages = [];
     session.configureChatSession({ getModelLabelForRoute: () => 'model' });
-    messaging.configureChatMessaging({ openBuiltInChat: async () => {}, switchChatRoute: async () => {}, armHttpExpectation() {}, clearHttpExpectation() {}, cancelPendingResend() {}, showChatToast: async () => {}, formatLogPreview: text => text });
+    messaging.configureChatMessaging({ openBuiltInChat: async () => {}, switchChatRoute: async () => {}, armHttpExpectation() {}, clearHttpExpectation() {}, cancelPendingResend() {}, showChatToast: async () => {} });
     try {
         mainCompactionFailures.fail('test-history');
         await messaging.sendUserMessageToCli('[image-generation-result]\n{}', { beforeSend: async () => { order.push('guard'); }, isTargetCurrent: () => true });

@@ -10,7 +10,7 @@ import { restoredImageOutputOptions } from './formats';
 import { publicImageUrl } from './outputSources';
 import { imageStorageFailure, parseImageErrorDetail } from './errorDetail';
 
-export const IMAGE_TASK_ID = /^\d{8}T\d{9}Z_[0-9a-f-]{36}$/;
+export const IMAGE_TASK_ID = /^\d{8}T\d{9}Z_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 /** Validate host-generated scope keys, never accepting directory segments from the model. */
 export function assertImageScope(scope: string): void {
@@ -66,27 +66,26 @@ export class ImageTaskStore {
     public async acquire(): Promise<void> {
         await this.directory(undefined, true); this.writable = true;
     }
-    /** Read extension-owned records from the MCP-compatible flat tasks directory without changing external tasks. */
-    private async records(): Promise<ImageTask[]> {
+    /** Enumerate only matching regular files; a bad or unfinished item can be reconsidered on the next scan. */
+    private async records(scope: string): Promise<ImageTask[]> {
         let directory: string;
         try { directory = await safeDirectory(await this.directory(), ['tasks'], false); }
         catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
         const tasks: ImageTask[] = [];
-        for (const name of await fs.readdir(directory)) {
-            if (!name.endsWith('.json')) continue;
-            if (!IMAGE_TASK_ID.test(name.slice(0, -5))) throw imageStorageFailure('read-task', 'INVALID_TASK');
-            const raw = await readJson(path.join(directory, name)) as Record<string, unknown>;
-            // The reference MCP owns projectName/schemaVersion records; never recover or rewrite those.
-            if (raw && typeof raw.projectName === 'string' && raw.scopeId === undefined) continue;
-            assertImageScope(String(raw?.scopeId ?? ''));
-            const task = parseImageTask(raw, raw.scopeId as string);
-            if (task.taskId !== name.slice(0, -5)) throw imageStorageFailure('read-task', 'INVALID_IMAGE'); tasks.push(task);
+        for (const entry of await fs.readdir(directory, {withFileTypes: true})) {
+            const id = entry.name.slice(0, -5);
+            if (!entry.isFile() || !entry.name.endsWith('.json') || !IMAGE_TASK_ID.test(id)) continue;
+            try {
+                const raw = await readJson(path.join(directory, entry.name)) as Partial<ImageTask> | null;
+                if (raw?.scopeId !== scope || raw.taskId !== id) continue;
+                tasks.push(parseImageTask(raw, scope));
+            } catch { /* This entry is unreadable, changed, or invalid. Never repair it during a list. */ }
         }
         return tasks.sort((a, b) => b.createdAt - a.createdAt || b.taskId.localeCompare(a.taskId));
     }
     /** Filter shared task files by host-owned scope metadata, not per-conversation directories. */
     public async list(scope: string): Promise<ImageTask[]> {
-        assertImageScope(scope); return (await this.records()).filter(task => task.scopeId === scope);
+        assertImageScope(scope); return this.records(scope);
     }
     /** Resolve a single owned record; foreign or absent IDs receive the same safe error. */
     public async get(scope: string, taskId: string): Promise<ImageTask> {

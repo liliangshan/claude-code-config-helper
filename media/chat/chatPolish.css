@@ -114,7 +114,6 @@
 .composer-box { border: 1px solid var(--lls-border); border-radius: 11px; background: var(--lls-polish-surface); padding: 9px 10px 8px; box-shadow: 0 2px 8px #00000008; }
 .composer-box:focus-within { border-color: var(--vscode-focusBorder, var(--lls-border-strong)); box-shadow: 0 0 0 2px color-mix(in srgb, var(--lls-border-strong) 10%, transparent); }
 .composer-box textarea[data-role='composer'] { font-size: var(--vscode-chat-font-size, var(--lls-font-md)); line-height: 1.8; padding: 2px 2px 9px; }
-.composer-box--running, .composer-box--running:focus-within { background: var(--lls-polish-surface); border-color: var(--lls-border); box-shadow: none; }
 .composer-toolbar { gap: 6px; row-gap: 6px; align-items: flex-end; flex-wrap: nowrap; }
 .composer-toolbar__left { gap: 4px; flex: 1 1 0; }
 .composer-toolbar__right { flex: 0 0 auto; align-self: flex-end; }

@@ -469,7 +469,7 @@ test('stderr 上 [claude-code:unrecognized_model] 日志行被静默丢弃', () 
 });
 
 test('stderr 上普通错误仍然渲染为 error 段', () => {
-    const events = parseStderrChunk('ECONNREFUSED 127.0.0.1:1042');
+    const events = parseStderrChunk('ECONNREFUSED 127.0.0.1:1042\n');
     assert.equal(events.length, 1);
     assert.equal(events[0].type, 'segments');
     if (events[0].type === 'segments') {
@@ -495,4 +495,36 @@ test('退出时残留的 [claude-code: 日志行不会在 flush 阶段漏出', (
             }
         }
     }
+});
+
+/** Only whole debug lines are discarded; subsequent errors in the same read are retained. */
+test('split debug prefix followed by a real stderr line is filtered per line', () => {
+    const adapter = new StreamJsonCliAdapter(createFakeCliProcess());
+    try {
+        assert.deepEqual(adapter.parseOutput({source:'stderr',text:'[claude-',receivedAt:1}),[]);
+        const result = adapter.parseOutput({source:'stderr',text:'code:notice] fixture\r\nordinary failure\n',receivedAt:2});
+        assert.deepEqual(result.flatMap(e=>e.type==='segments'?e.segments.map(s=>s.text):[]),['ordinary failure']);
+    } finally { adapter.dispose(); }
+});
+
+/** Use one real adapter across two turns so a newly constructed parser cannot hide fence leakage. */
+test('text opening and inline thinking render once, an unclosed fence does not affect the next send', async () => {
+    const adapter = new StreamJsonCliAdapter(createFakeCliProcess());
+    const parse = (body:object) => adapter.parseOutput({source:'stdout',text:JSON.stringify(body)+'\n',receivedAt:1}).flatMap(e=>e.type==='segments'?e.segments:[]);
+    const turn = (id:string, opening:string, delta:string) => {
+        const segments = [
+          {type:'message_start',message:{id,role:'assistant',content:[]}},
+          {type:'content_block_start',index:0,content_block:{type:'text',text:opening}},
+          {type:'content_block_delta',index:0,delta:{type:'text_delta',text:delta}},
+          {type:'content_block_stop',index:0},{type:'message_stop'}
+        ].flatMap(event=>parse({type:'stream_event',event}));
+        return segments.concat(parse({type:'result',subtype:'success',result:opening+delta}));
+    };
+    try {
+        turn('one','','```js\nlet n=1;\n'); await adapter.sendUserMessage('next');
+        const after = turn('two','<think>note</think>','visibleMarker');
+        assert.ok(!after.some(s=>s.kind==='code'));
+        const text = after.map(s=>s.text||'').join('');
+        assert.doesNotMatch(text,/<think>/);assert.equal(text.split('visibleMarker').length,2);assert.equal(text.split('note').length,2);
+    } finally {adapter.dispose();}
 });

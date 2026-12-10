@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
+import { buildCliCommand } from './cliCommand';
 import { NATIVE_COMPACTION_ENV_KEYS, parseCliVersion } from '../../nativeCompactionPolicy';
 
 /** 同一文件/环境的并发探测合并；失败不缓存，成功仅缓存一分钟。 */
@@ -20,15 +21,7 @@ export function clearCliVersionCache(): void { versions.clear(); }
  * @returns 可执行文件及参数；cmd 无法安全引用的路径拒绝而非拼接执行。
  */
 export function buildCliVersionCommand(cliPath: string, platform: NodeJS.Platform, env: NodeJS.ProcessEnv): { file: string; args: string[]; windowsVerbatimArguments?: boolean } {
-    const ext = path.win32.extname(cliPath).toLowerCase();
-    if (platform === 'win32' && ['.cmd', '.bat'].includes(ext)) {
-        if (/["%\r\n\0]/.test(cliPath)) throw new Error('unsupported_cmd_path');
-        return { file: env.ComSpec || env.COMSPEC || 'cmd.exe', args: ['/d', '/s', '/v:off', '/c', `""${cliPath}" --version"`], windowsVerbatimArguments: true };
-    }
-    if (platform === 'win32' && ext === '.ps1') {
-        return { file: 'powershell.exe', args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', cliPath, '--version'] };
-    }
-    return { file: cliPath, args: ['--version'] };
+    return buildCliCommand(cliPath, ['--version'], platform, env);
 }
 
 /**
@@ -51,7 +44,7 @@ export async function probeCliVersion(cliPath: string, options: { cwd?: string; 
         try {
             const command = buildCliVersionCommand(cliPath, process.platform, env);
             execFile(command.file, command.args, { cwd: options.cwd, env, timeout: 15000, maxBuffer: 65536, windowsHide: true, windowsVerbatimArguments: command.windowsVerbatimArguments }, (error, stdout, stderr) => {
-                resolve(error ? undefined : parseCliVersion(stdout) ?? parseCliVersion(stderr));
+                resolve(error ? undefined : parseCliVersion(stdout, true) ?? parseCliVersion(stderr, true));
             });
         } catch { resolve(undefined); }
     });

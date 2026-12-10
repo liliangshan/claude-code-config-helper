@@ -139,3 +139,38 @@ test('没有待还原记录时还原是空操作', async () => {
     await modelSelection.restoreMainModelAfterTaskFlow('test');
     assert.equal(state.calls.length, 0);
 });
+
+/** A gap between HTTP calls is not a completed CLI turn; coalesced restore checks must not force a restart. */
+test('restore waits for both the CLI result and the last HTTP completion', async t => {
+    const route = await import('../routeState');
+    const lifecycle = require('../cliLifecycle') as typeof import('../cliLifecycle');
+    const refresh = t.mock.method(lifecycle, 'scheduleNativeCompactionRefresh', () => {});
+    const force = t.mock.method(lifecycle, 'restartChatCliPair', async () => {});
+    const {state, workspaceState} = installFakes({current:{providerId:'p1', modelId:'fast'}});
+    workspaceState.set(PREVIOUS_MODEL_KEY, 'p1/strong');
+    try {
+        route.noteCliTurn(1); route.setRelayRouteBusy('taskFlow', true, 'fixture');
+        await modelSelection.restoreMainModelAfterTaskFlow('workflow-finished');
+        route.setRelayRouteBusy('taskFlow', false, 'fixture');
+        await modelSelection.restoreMainModelAfterTaskFlow('gap');
+        assert.equal(state.calls.length, 0); assert.ok(workspaceState.has(PREVIOUS_MODEL_KEY));
+        route.setRelayRouteBusy('normal', true, 'fixture'); route.noteCliTurn(-1);
+        await modelSelection.restoreMainModelAfterTaskFlow('result'); assert.equal(state.calls.length, 0);
+        route.setRelayRouteBusy('normal', false, 'fixture');
+        await Promise.all(['idle','duplicate'].map(reason => modelSelection.restoreMainModelAfterTaskFlow(reason)));
+        assert.deepEqual(state.calls, [{providerId:'p1', modelId:'strong'}]);
+        assert.equal(refresh.mock.callCount(), 1); assert.equal(force.mock.callCount(), 0);
+        assert.ok(!workspaceState.has(PREVIOUS_MODEL_KEY));
+    } finally { route.resetAllRouteBusy(); }
+});
+
+/** Failure or a newly active workflow must not consume the saved preference. */
+test('restore keeps its marker on failure and skips a resumed workflow', async t => {
+    const {state, workspaceState} = installFakes({current:{providerId:'p1', modelId:'fast'}});
+    workspaceState.set(PREVIOUS_MODEL_KEY,'p1/strong');
+    let active=true; t.mock.method(runtime,'getLlsTaskService',()=>({hasActiveWorkflow:()=>active}) as never);
+    const failed=t.mock.method(runtime.getConfigManager()!, 'setCurrentModel',async()=>{throw Error('storage unavailable');});
+    await modelSelection.restoreMainModelAfterTaskFlow('active'); assert.equal(failed.mock.callCount(),0);
+    active=false; await modelSelection.restoreMainModelAfterTaskFlow('idle'); assert.equal(failed.mock.callCount(),1);
+    assert.equal(workspaceState.get(PREVIOUS_MODEL_KEY),'p1/strong'); assert.equal(state.current.modelId,'fast');
+});

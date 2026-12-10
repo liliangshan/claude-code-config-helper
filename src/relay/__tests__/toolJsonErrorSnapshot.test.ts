@@ -40,7 +40,7 @@ function provider(port: number): ProviderConfig {
 }
 
 for (const scenario of ['valid', 'invalid_complete', 'truncated_end', 'aborted', 'client_closed', 'invalid_utf8', 'final_replaces_delta', 'wrapped_invalid', 'late_delta', 'valid_chunked'] as const) {
-    test(`Responses ${scenario}: 错误才归档，完整保留已收到的原始响应`, { timeout: 10000 }, async () => {
+    test(`Responses ${scenario}: 错误才归档，只保留异常元数据`, { timeout: 10000 }, async () => {
         const workspace = path.join(root, scenario);
         stub.workspaceFolderFsPath = workspace;
         const valid = scenario === 'valid' || scenario === 'valid_chunked';
@@ -72,7 +72,7 @@ for (const scenario of ['valid', 'invalid_complete', 'truncated_end', 'aborted',
             }
         });
         const upstreamPort = await listen(upstream);
-        const recorder = new DebugRecorder(() => false);
+        const recorder = new DebugRecorder(() => true);
         let failure: unknown;
         let finish!: () => void;
         const finished = new Promise<void>(resolve => { finish = resolve; });
@@ -104,22 +104,16 @@ for (const scenario of ['valid', 'invalid_complete', 'truncated_end', 'aborted',
                 return;
             }
             assert.equal(files.length, 1);
-            assert.match(files[0], /error[/\\]\d{4}-\d{2}-\d{2}[/\\]error-tooljson-\d+-[a-z0-9]+\.json$/);
+            assert.match(files[0], /error[/\\]\d{4}-\d{2}-\d{2}[/\\]error-tooljson-\d+-[a-f0-9-]+\.json$/);
             const text = await fs.readFile(files[0], 'utf8');
-            const saved = JSON.parse(text) as ToolJsonErrorSnapshot;
-            assert.equal(saved.upstreamResponseBody, rawBytes.toString('utf8'));
+            const saved = JSON.parse(text);
             assert.equal(saved.upstreamResponseBytes, rawBytes.length);
-            if (scenario === 'invalid_utf8') assert.deepEqual(Buffer.from(saved.upstreamResponseBase64!, 'base64'), rawBytes);
-            assert.equal(saved.requestParameters.max_output_tokens, 32000);
-            assert.deepEqual(saved.requestParameters.reasoning, { effort: 'xhigh', summary: 'auto' });
-            assert.ok(saved.diagnostics.some(item => item.includes('call_fixture')));
-            if (scenario === 'wrapped_invalid') assert.ok(saved.diagnostics.some(item => item.includes('__unparsedToolInput')));
-            if (scenario === 'final_replaces_delta' || scenario === 'late_delta') {
-                assert.ok(saved.diagnostics.some(item => item.includes(scenario === 'late_delta' ? 'delta after tool block closed' : 'emitted arguments differ')));
-                assert.ok(saved.diagnostics.some(item => item.includes('emittedArgumentsRaw')));
-            }
-            assert.ok(saved.responseBody.includes('input_json_delta'));
+            assert.ok(saved.diagnosticCount > 0);
+            assert.equal(saved.upstreamResponseBody, undefined);
+            assert.equal(saved.upstreamResponseBase64, undefined);
+            assert.equal(saved.responseBody, undefined);
             assert.equal(text.includes('do-not-save-test-key'), false);
+            assert.equal(text.includes('file_path'), false);
             if (scenario === 'aborted') {
                 assert.match(saved.reason, /http_error|upstream_closed/);
                 assert.equal(saved.httpComplete, false);
@@ -138,7 +132,7 @@ for (const scenario of ['valid', 'invalid_complete', 'truncated_end', 'aborted',
     });
 }
 
-test('完整响应不截断，跨日清理及并发保存后最多保留 20 份', async () => {
+test('响应原文不归档，跨日清理及并发保存后最多保留 20 份', async () => {
     const workspace = path.join(root, 'retention');
     stub.workspaceFolderFsPath = workspace;
     const old = path.join(workspace, '.LLSOAI', 'error', '2000-01-01');
@@ -148,29 +142,27 @@ test('完整响应不截断，跨日清理及并发保存后最多保留 20 份'
     const sample: ToolJsonErrorSnapshot = {
         protocol: 'responses', providerId: 'fixture', modelId: 'fixture', startedAt: 1, endedAt: 2,
         reason: 'http_end', httpStatus: 200, httpComplete: true, readableEnded: true, destroyed: false,
-        requestParameters: { max_output_tokens: 32000 }, upstreamResponseBytes: Buffer.byteLength(raw),
-        upstreamResponseBody: raw, responseBody: raw, diagnostics: ['invalid arguments'], warnings: []
+        upstreamResponseBytes: Buffer.byteLength(raw), diagnosticCount: 1, warningCount: 0
     };
-    const recorder = new DebugRecorder(() => false);
+    const recorder = new DebugRecorder(() => true);
     await Promise.all(Array.from({ length: 22 }, () => recorder.recordToolJsonError(sample)));
     const files = await listSnapshots(workspace);
     assert.equal(files.length, 20);
     assert.ok(files.every(file => !file.includes('2000-01-01')));
-    const saved = JSON.parse(await fs.readFile(files[0], 'utf8')) as ToolJsonErrorSnapshot;
-    assert.equal(saved.upstreamResponseBody, raw);
-    assert.equal(saved.responseBody, raw);
+    const saved = JSON.parse(await fs.readFile(files[0], 'utf8'));
+    assert.equal(saved.upstreamResponseBody, undefined);
+    assert.equal(saved.responseBody, undefined);
     if (process.platform !== 'win32') assert.equal((await fs.stat(files[0])).mode & 0o777, 0o600);
 });
 
-test('CLI 下轮解析失败关联上一轮完整响应，历史重放和普通工具失败不重复落盘', async () => {
+test('CLI 下轮解析失败关联上一轮诊断摘要，历史重放和普通工具失败不重复落盘', async () => {
     const workspace = path.join(root, 'cli-feedback');
     stub.workspaceFolderFsPath = workspace;
-    const recorder = new DebugRecorder(() => false);
+    const recorder = new DebugRecorder(() => true);
     const evidence: ToolJsonErrorSnapshot = {
         protocol: 'responses', providerId: 'fixture', modelId: 'fixture', sessionId: 'session-1', startedAt: 1, endedAt: 2,
         reason: 'http_end', httpStatus: 200, httpComplete: true, readableEnded: true, destroyed: false,
-        requestParameters: { max_output_tokens: 32000 }, upstreamResponseBytes: 16, upstreamResponseBody: 'original raw SSE',
-        responseBody: 'original converted SSE', diagnostics: [], warnings: []
+        upstreamResponseBytes: 16, diagnosticCount: 0, warningCount: 0
     };
     recorder.rememberToolResponse(evidence, ['call_late']);
     const identity = { providerId: 'fixture', modelId: 'fixture', sessionId: 'session-1' };
@@ -180,10 +172,10 @@ test('CLI 下轮解析失败关联上一轮完整响应，历史重放和普通�
     await recorder.recordCliToolJsonErrors(body, identity);
     const files = await listSnapshots(workspace);
     assert.equal(files.length, 1);
-    const saved = JSON.parse(await fs.readFile(files[0], 'utf8')) as ToolJsonErrorSnapshot;
-    assert.equal(saved.upstreamResponseBody, evidence.upstreamResponseBody);
-    assert.equal(saved.responseBody, evidence.responseBody);
-    assert.equal(saved.cliToolErrors?.[0].toolUseId, 'call_late');
+    const saved = JSON.parse(await fs.readFile(files[0], 'utf8'));
+    assert.equal(saved.upstreamResponseBody, undefined);
+    assert.equal(saved.responseBody, undefined);
+    assert.equal(saved.cliErrorCount, 1);
     assert.equal(saved.originalResponseUnavailable, undefined);
     await recorder.recordCliToolJsonErrors({ messages: [...body.messages, { role: 'assistant', content: [] }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ordinary', is_error: true, content: 'File not found' }] }] }, identity);
     assert.equal((await listSnapshots(workspace)).length, 1);
@@ -192,17 +184,17 @@ test('CLI 下轮解析失败关联上一轮完整响应，历史重放和普通�
     const snapshots = await Promise.all((await listSnapshots(workspace)).map(async file => JSON.parse(await fs.readFile(file, 'utf8')) as ToolJsonErrorSnapshot));
     const fallback = snapshots.find(item => item.originalResponseUnavailable);
     assert.equal(snapshots.length, 2);
-    assert.equal(fallback?.upstreamResponseBody, '');
-    assert.equal(fallback?.cliToolErrors?.[0].toolUseId, 'call_missing');
+    assert.ok(fallback && !('upstreamResponseBody' in fallback));
+    assert.ok(fallback?.originalResponseUnavailable);
 });
 
 test('目录不可写时记录器吞掉 IO 异常，不打断主请求', async () => {
     const workspace = path.join(root, 'blocked');
     await fs.writeFile(workspace, 'not a directory');
     stub.workspaceFolderFsPath = workspace;
-    await assert.doesNotReject(new DebugRecorder(() => false).recordToolJsonError({
+    await assert.doesNotReject(new DebugRecorder(() => true).recordToolJsonError({
         protocol: 'responses', providerId: 'fixture', modelId: 'fixture', startedAt: 1, endedAt: 2,
         reason: 'http_end', httpComplete: true, readableEnded: true, destroyed: false,
-        requestParameters: {}, upstreamResponseBytes: 0, upstreamResponseBody: '', responseBody: '', diagnostics: ['bad'], warnings: []
+        upstreamResponseBytes: 0, diagnosticCount: 1, warningCount: 0
     }));
 });

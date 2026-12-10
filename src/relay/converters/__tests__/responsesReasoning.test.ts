@@ -137,7 +137,8 @@ test('thinking 关闭早于工具 start，工具参数分片与原参数完全�
         + converter.feed(sse('response.function_call_arguments.delta', { output_index: 1, delta: args.slice(0, 20) }))
         + converter.feed(sse('response.function_call_arguments.delta', { output_index: 1, delta: args.slice(20) }))
         + converter.feed(sse('response.function_call_arguments.done', { output_index: 1, arguments: args }))
-        + converter.feed(sse('response.output_item.done', { output_index: 1, item: { type: 'function_call', arguments: args } })) + converter.end();
+        + converter.feed(sse('response.output_item.done', { output_index: 1, item: { type: 'function_call', arguments: args } }))
+        + converter.feed(sse('response.completed', { response: { status: 'completed' } })) + converter.end();
     const parsed = events(out);
     const stopIndex = parsed.findIndex(event => event.type === 'content_block_stop' && event.index === 0);
     const toolIndex = parsed.findIndex(event => event.content_block?.type === 'tool_use');
@@ -154,7 +155,8 @@ test('断流/incomplete/failed/error 均关闭摘要一次，失败不伪装成�
         const out = converter.feed(summary('text.delta', { delta: '未完成摘要' })) + converter.feed(terminal) + converter.end() + converter.end();
         assert.equal(thinking(out), '未完成摘要');
         assert.equal(events(out).filter(event => event.type === 'content_block_stop').length, 1);
-        const failed = terminal.includes('response.failed') || terminal.startsWith('event: error');
+        const failed = !terminal || terminal.includes('response.failed') || terminal.startsWith('event: error');
+        assert.equal(events(out).filter(event => event.type === 'error').length, failed ? 1 : 0);
         assert.equal(events(out).filter(event => event.type === 'message_stop').length, failed ? 0 : 1);
     }
 });

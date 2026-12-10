@@ -84,6 +84,8 @@ interface ResponsesOutputItemState {
 
 /** 单个 Responses 文本 content part 的状态。 */
 interface ResponsesTextPartState {
+    /** Prefix actually delivered to the client; a final snapshot must not repeat or rewrite it. */
+    emittedText: string;
     /** Responses 顶层 output_index。 */
     outputIndex: number;
     /** Responses content_index。 */
@@ -215,6 +217,16 @@ export class OpenAIResponsesToAnthropicStreamConverter {
     private readonly emittedSearches = new Set<string>();
     private readonly searchCitations: unknown[] = [];
     private searchFailure?: string;
+    private completedEvent = false;
+    /** At least one local tool was withheld pending response.completed. Item-level done is insufficient. */
+    private toolWasDeferred = false;
+    private toolCompletionUnconfirmed = false;
+
+    /** Whether the upstream terminated without confirming a tool held by this response. */
+    public hasUnconfirmedToolCompletion(): boolean { return this.toolCompletionUnconfirmed; }
+
+    /** True only after an explicit upstream completion, not on incomplete/failed or synthesized EOF. */
+    public hasCompletedResponse(): boolean { return this.completedEvent; }
 
     /** Return protocol-level search failure evidence so the proxy does not report HTTP 200 as successful search. */
     public getSearchFailure(): string | undefined { return this.searchFailure; }
@@ -224,8 +236,11 @@ export class OpenAIResponsesToAnthropicStreamConverter {
      * @param onInvalidToolArguments 工具 JSON 异常诊断。
      * @param reasoningMode 仅 passthrough 显示上游提供的可见摘要。
      * @param requireWebSearch 搜索专用请求必须有真正的服务端搜索结果，不能伪装为空成功。
+     * @param deferTool Locally intercepted tools must not reach an executor until response.completed confirms this turn.
+     * @param onUsage Receive original usage for local metering before CLI compatibility defaults are applied.
      */
-    public constructor(private readonly onInvalidToolArguments?: (message: string) => void, private readonly reasoningMode: ModelReasoningMode = 'off', private readonly requireWebSearch = false) {}
+    public constructor(private readonly onInvalidToolArguments?: (message: string) => void, private readonly reasoningMode: ModelReasoningMode = 'off', private readonly requireWebSearch = false,
+        private readonly deferTool?: (name: string) => boolean, private readonly onUsage?: (usage: unknown) => void) {}
 
     private readonly warnings: ResponsesConversionWarning[] = [];
 
@@ -695,14 +710,8 @@ export class OpenAIResponsesToAnthropicStreamConverter {
         const outputIndex = readOutputIndex(payload, this.warnings, 'response.content_part.done');
         const contentIndex = readContentIndex(payload, this.warnings, 'response.content_part.done');
         if (outputIndex === undefined || contentIndex === undefined) return '';
-        const key = makeTextPartKey(outputIndex, contentIndex);
-        const existing = this.state.textParts.get(key);
-        if (!existing) {
-            const part = isRecord(payload.part) ? payload.part : {};
-            const text = typeof part.text === 'string' ? part.text : typeof part.refusal === 'string' ? part.refusal : '';
-            return this.startTextPart(outputIndex, contentIndex, text) + this.closeTextPart(outputIndex, contentIndex);
-        }
-        return this.closeTextPart(outputIndex, contentIndex);
+        const part = isRecord(payload.part) ? payload.part : {};
+        return this.finishTextPart(outputIndex, contentIndex, part.text ?? part.refusal);
     }
 
     /**
@@ -729,7 +738,21 @@ export class OpenAIResponsesToAnthropicStreamConverter {
         const outputIndex = readOutputIndex(payload, this.warnings, 'response.output_text.done');
         const contentIndex = readContentIndex(payload, this.warnings, 'response.output_text.done');
         if (outputIndex === undefined || contentIndex === undefined) return '';
-        return this.closeTextPart(outputIndex, contentIndex);
+        return this.finishTextPart(outputIndex, contentIndex, payload.text ?? payload.refusal);
+    }
+
+    /** Reconcile a done snapshot against text already sent for this part, then close it exactly once. */
+    private finishTextPart(outputIndex: number, contentIndex: number, final: unknown): string {
+        const part = this.state.textParts.get(makeTextPartKey(outputIndex, contentIndex));
+        if (part?.closed) return '';
+        const prefix = part?.emittedText ?? '';
+        let out = '';
+        if (typeof final === 'string' && final.startsWith(prefix)) {
+            out = this.emitTextDelta(outputIndex, contentIndex, final.slice(prefix.length));
+        } else if (typeof final === 'string' && final) {
+            this.warnings.push({ path: `output[${outputIndex}].content[${contentIndex}]`, code: 'text_snapshot_conflict', message: 'Final text differs from the streamed prefix; kept the streamed text.' });
+        }
+        return out + this.closeTextPart(outputIndex, contentIndex);
     }
 
     /**
@@ -791,6 +814,7 @@ export class OpenAIResponsesToAnthropicStreamConverter {
         const response = isRecord(payload.response) ? payload.response : payload;
         this.readResponseMetadata(response);
         this.state.status = status;
+        this.completedEvent = status === 'completed';
         if (response.incomplete_details !== undefined) this.state.incompleteDetails = response.incomplete_details;
         let out = '';
         this.searchCitations.push(...responseSearchCitations(response.output));
@@ -801,6 +825,18 @@ export class OpenAIResponsesToAnthropicStreamConverter {
         if (this.reasoningMode === 'passthrough' && Array.isArray(response.output)) {
             response.output.forEach((item, outputIndex) => {
                 if (isRecord(item) && item.type === 'reasoning') out += this.reconcileReasoningItem(outputIndex, item, true);
+            });
+        }
+        if (status === 'completed' && Array.isArray(response.output)) {
+            // Some gateways send message text only in the completed snapshot. Reuse the same part indexes
+            // as output_text.done so a streamed prefix is not duplicated and a closed part stays closed.
+            response.output.forEach((item, outputIndex) => {
+                if (!isRecord(item) || item.type !== 'message' || !Array.isArray(item.content)) return;
+                item.content.forEach((part, contentIndex) => {
+                    if (isRecord(part) && part.type === 'output_text' && typeof part.text === 'string') {
+                        out += this.finishTextPart(outputIndex, contentIndex, part.text);
+                    }
+                });
             });
         }
         return out + this.finishIfNeeded(status);
@@ -842,6 +878,7 @@ export class OpenAIResponsesToAnthropicStreamConverter {
         if (response.incomplete_details !== undefined) this.state.incompleteDetails = response.incomplete_details;
         const usage = isRecord(response.usage) ? response.usage : undefined;
         if (usage) {
+            this.onUsage?.(usage);
             const normalizedUsage = normalizeOpenAIUsage(usage, 'responses');
             this.state.inputTokens = normalizedUsage.inputTokens;
             this.state.cacheReadTokens = normalizedUsage.cacheReadTokens;
@@ -913,7 +950,7 @@ export class OpenAIResponsesToAnthropicStreamConverter {
         const reasoningTail = this.closeReasoningParts();
         this.hasVisibleNonReasoning = true;
         const index = this.state.nextBlockIndex++;
-        this.state.textParts.set(key, { outputIndex, contentIndex, anthropicBlockIndex: index, closed: false });
+        this.state.textParts.set(key, { outputIndex, contentIndex, anthropicBlockIndex: index, closed: false, emittedText: '' });
         let out = this.ensureMessageStart() + reasoningTail;
         out += formatAnthropicSse('content_block_start', {
             type: 'content_block_start',
@@ -937,6 +974,7 @@ export class OpenAIResponsesToAnthropicStreamConverter {
         let out = this.startTextPart(outputIndex, contentIndex);
         const part = this.state.textParts.get(makeTextPartKey(outputIndex, contentIndex));
         if (!part || part.closed) return out;
+        part.emittedText += delta;
         out += formatAnthropicSse('content_block_delta', {
             type: 'content_block_delta',
             index: part.anthropicBlockIndex,
@@ -967,6 +1005,10 @@ export class OpenAIResponsesToAnthropicStreamConverter {
      */
     private maybeStartFunctionCall(state: ResponsesOutputItemState): string {
         if (state.started || state.type !== 'function_call' || !state.name) return '';
+        if (!this.completedEvent && this.deferTool?.(state.name)) {
+            this.toolWasDeferred = true;
+            return '';
+        }
         const reasoningTail = this.closeReasoningParts();
         this.hasVisibleNonReasoning = true;
         const index = this.state.nextBlockIndex++;
@@ -1009,10 +1051,23 @@ export class OpenAIResponsesToAnthropicStreamConverter {
     private finishIfNeeded(source: string): string {
         if (this.state.finished) return '';
         let out = this.ensureMessageStart();
+        if (source === 'done' && this.toolWasDeferred && !this.completedEvent) {
+            // The sentinel closes transport framing, not a pending local call. Do not close/flush tool blocks.
+            this.state.finished = true;
+            this.toolCompletionUnconfirmed = true;
+            return out + this.closeReasoningParts() + formatAnthropicSseError('api_error',
+                'Local tool execution was not confirmed: upstream sent [DONE] without response.completed. The deferred tool was not run.');
+        }
         if (this.requireWebSearch && (!this.emittedSearches.size || source === 'end')) {
             this.state.finished = true;
             this.searchFailure = 'Native web search did not return a complete search result. The provider may not support Responses web_search.';
             return out + this.closeAllOpenBlocks() + formatAnthropicSseError('api_error', this.searchFailure);
+        }
+        if (source === 'end') {
+            // EOF is transport state, not a Responses completion. Do not finalize unfinished tool blocks.
+            this.state.finished = true;
+            this.warnings.push({ path: 'sse', code: 'stream_ended_without_terminal_event', message: 'Responses SSE ended before a terminal event.' });
+            return out + this.closeReasoningParts() + formatAnthropicSseError('api_error', 'Upstream Responses stream ended before a terminal event.');
         }
         out += this.closeAllOpenBlocks();
         // usage 通常随 response.completed 才到达，message_start 那份可能为 0，这里补发真值。
@@ -1027,9 +1082,6 @@ export class OpenAIResponsesToAnthropicStreamConverter {
         });
         out += formatAnthropicSse('message_stop', { type: 'message_stop' });
         this.state.finished = true;
-        if (source === 'end') {
-            this.warnings.push({ path: 'sse', code: 'stream_ended_without_terminal_event', message: 'Responses SSE 断流或未收到终止事件，已合成 message_stop。' });
-        }
         return out;
     }
 
@@ -1064,8 +1116,8 @@ export class OpenAIResponsesToAnthropicStreamConverter {
      * @returns Anthropic stop_reason。
      */
     private mapStreamStopReason(): AnthropicResponsesMessageResponse['stop_reason'] {
-        if (Array.from(this.state.outputItems.values()).some((item) => item.type === 'function_call' && item.started)) return 'tool_use';
         if (this.state.status === 'incomplete') return mapIncompleteReason(this.state.incompleteDetails);
+        if (Array.from(this.state.outputItems.values()).some((item) => item.type === 'function_call' && item.started)) return 'tool_use';
         return 'end_turn';
     }
 }
@@ -1081,7 +1133,7 @@ export class OpenAIResponsesToAnthropicStreamConverter {
 export function convertResponsesJsonToAnthropic(json: unknown, reasoningMode: ModelReasoningMode = 'off', requireWebSearch = false): OpenAIResponsesToAnthropicJsonResult {
     const source = isRecord(json) ? json : {};
     const warnings: ResponsesConversionWarning[] = [];
-    const content = convertOutputToContent(source.output, warnings, reasoningMode);
+    const content = convertOutputToContent(source.output, warnings, reasoningMode, source.status !== 'incomplete');
     if (requireWebSearch && !content.some(block => block.type === 'web_search_tool_result')) throw new NativeWebSearchError('The provider returned no native web-search result. Use a model/provider supporting Responses web_search.');
     const stopReason = mapResponseStopReason(source, content);
     ensureFilteredPlaceholder(source, content);
@@ -1106,9 +1158,10 @@ export function convertResponsesJsonToAnthropic(json: unknown, reasoningMode: Mo
  * @param output Responses output 字段。
  * @param warnings warning 收集器。
  * @param reasoningMode 可见摘要策略；不展示 encrypted_content。
+ * @param allowTools False for an incomplete response: never turn a partial call into an executable empty object.
  * @returns Anthropic content blocks。
  */
-function convertOutputToContent(output: unknown, warnings: ResponsesConversionWarning[], reasoningMode: ModelReasoningMode): AnthropicContentBlock[] {
+function convertOutputToContent(output: unknown, warnings: ResponsesConversionWarning[], reasoningMode: ModelReasoningMode, allowTools: boolean): AnthropicContentBlock[] {
     if (!Array.isArray(output)) return [];
     const content: AnthropicContentBlock[] = [];
     const searchIds = new Set<string>();
@@ -1127,7 +1180,8 @@ function convertOutputToContent(output: unknown, warnings: ResponsesConversionWa
                 }
                 break;
             case 'function_call':
-                appendFunctionCall(content, item, path, warnings);
+                if (allowTools) appendFunctionCall(content, item, path, warnings);
+                else warnings.push({ path, code: 'incomplete_tool_call', message: 'Incomplete response; function call was not forwarded.' });
                 break;
             case 'reasoning':
                 if (reasoningMode === 'passthrough') {
@@ -1337,8 +1391,8 @@ function mapResponseStopReason(
     source: Record<string, unknown>,
     content: AnthropicContentBlock[]
 ): AnthropicResponsesMessageResponse['stop_reason'] {
-    if (content.some((block) => block.type === 'tool_use')) return 'tool_use';
     if (source.status === 'incomplete') return mapIncompleteReason(source.incomplete_details);
+    if (content.some((block) => block.type === 'tool_use')) return 'tool_use';
     if (source.status === 'failed') return 'end_turn';
     return 'end_turn';
 }

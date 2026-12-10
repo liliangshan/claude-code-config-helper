@@ -20,10 +20,22 @@ function makeStore(initial: WakeupJob[] = []): WakeupStore {
     let jobs = [...initial];
     return {
         load: () => Promise.resolve([...jobs]),
+        settleReceipt: async () => {},
         saveAll: (next: WakeupJob[]) => { jobs = [...next]; return Promise.resolve(); },
         add: (job: WakeupJob) => {
             jobs = [...jobs.filter((item) => item.id !== job.id), job];
             return Promise.resolve();
+        },
+        /** In-memory compare-and-consume for these timer-only tests; disk arbitration is tested separately. */
+        claimDue: async (expected: WakeupJob, current: () => boolean) => {
+            const job = jobs.find(item => item.id === expected.id);
+            if (!current() || !job || job.fireAt !== expected.fireAt || job.firedCount !== expected.firedCount) return {};
+            const fired = { ...job, firedCount:(job.firedCount ?? 0)+1, remainingFires:Math.max(0,(job.remainingFires ?? 1)-1) };
+            const next = fired.remainingFires > 0 && job.intervalSeconds !== undefined
+                ? {...fired, fireAt:new Date(Date.now()+job.intervalSeconds*1000).toISOString()} : undefined;
+            jobs = jobs.filter(item => item.id !== job.id);
+            if (next) jobs.push(next);
+            return { fired, next };
         },
         remove: (id: string) => {
             const next = jobs.filter((item) => item.id !== id);

@@ -9,8 +9,12 @@
  */
 
 import { JSON_RPC_ERROR, type JsonRpcRequest, type JsonRpcResponse } from './jsonRpc';
+import { MAX_BODY_BYTES } from './httpBridge';
 import type { McpBridgeDescriptor } from './registry';
 import { createToolNameGuard, type McpToolExecutor, type McpToolResult } from './types';
+
+/** Distinguish an unknown RPC method from a tool execution failure. */
+class MethodNotFound extends Error {}
 
 /** MCP stdio server 启动选项。 */
 export interface McpStdioServerOptions<TName extends string = string, TResult = McpToolResult> {
@@ -41,8 +45,11 @@ export class McpStdioServer<TName extends string = string, TResult = McpToolResu
     /** 标准输出流。 */
     private readonly stdout: NodeJS.WritableStream;
 
-    /** stdin 行缓冲区。 */
-    private buffer = '';
+    private state: 'new' | 'reading' | 'eof' | 'disposed' = 'new';
+    private readonly pending = new Map<string | number | null, AbortController>();
+    private buffer = Buffer.alloc(0);
+    private length = 0;
+    private discardUntilLF = false;
 
     /**
      * @param options 启动选项。
@@ -55,64 +62,107 @@ export class McpStdioServer<TName extends string = string, TResult = McpToolResu
         this.stdout = options.stdout ?? process.stdout;
     }
 
-    /** 启动 server 并开始监听 stdin。 */
+    /** Attach each listener once. A disposed server cannot take ownership of the stream again. */
     public start(): void {
-        this.stdin.setEncoding?.('utf-8');
-        this.stdin.on('data', (chunk: string | Buffer) => {
-            this.buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf-8');
-            this.flushLines();
-        });
-        this.stdin.on('end', () => {
-            this.flushLines();
-        });
+        if (this.state !== 'new') return;
+        this.state = 'reading';
+        this.stdin.on('error', this.onInterrupted).on('close', this.onInterrupted).on('end', this.onEnd).on('data', this.onData);
+        this.stdout.on?.('error', this.onInterrupted);
+        this.stdout.on?.('close', this.onInterrupted);
     }
 
-    /** 关闭 server。 */
+    /** Discard unfinished input and cancel still-owned calls; late completions cannot write. */
     public dispose(): void {
-        this.buffer = '';
+        if (this.state === 'disposed') return;
+        this.state = 'disposed';
+        this.detachInput();
+        this.stdout.off?.('error', this.onInterrupted);
+        this.stdout.off?.('close', this.onInterrupted);
+        for (const controller of this.pending.values()) controller.abort();
+        this.pending.clear();
+        this.buffer = Buffer.alloc(0);
+        this.length = 0;
     }
 
-    /** 把 buffer 中完整的 NDJSON 行依序处理，不完整的一行留待下个 chunk。 */
-    private flushLines(): void {
-        let idx = this.buffer.indexOf('\n');
-        while (idx >= 0) {
-            const line = this.buffer.slice(0, idx).trim();
-            this.buffer = this.buffer.slice(idx + 1);
-            if (line.length > 0) {
-                void this.handleLine(line);
+    /** Remove only this instance's input listeners. Normal EOF leaves pending replies alive. */
+    private detachInput(): void {
+        this.stdin.off('data', this.onData).off('end', this.onEnd).off('close', this.onInterrupted).off('error', this.onInterrupted);
+    }
+    /** Interruption is not EOF: never parse a partially delivered frame. */
+    private readonly onInterrupted = () => this.dispose();
+    /** Parse at most one complete trailing JSON value on normal EOF, then drain admitted calls. */
+    private readonly onEnd = () => {
+        if (this.state !== 'reading') return;
+        this.state = 'eof';
+        this.detachInput();
+        this.finishLine();
+        this.buffer = Buffer.alloc(0);
+        if (!this.pending.size) this.dispose();
+    };
+    /** Split bytes at LF before decoding UTF-8. Discard oversized frames through the next LF. */
+    private readonly onData = (chunk: string | Buffer) => {
+        if (this.state !== 'reading') return;
+        const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        for (let start = 0; start < bytes.length && this.state === 'reading';) {
+            const lf = bytes.indexOf(10, start), end = lf < 0 ? bytes.length : lf;
+            if (!this.discardUntilLF) {
+                const needed = this.length + end - start;
+                if (needed > MAX_BODY_BYTES) {
+                    this.discardUntilLF = true; this.length = 0; this.buffer = Buffer.alloc(0);
+                    this.writeError(null, JSON_RPC_ERROR.INVALID_REQUEST, 'MCP frame too large');
+                } else if (end > start) {
+                    if (needed > this.buffer.length) {
+                        const next = Buffer.allocUnsafe(Math.min(MAX_BODY_BYTES, Math.max(needed, 512, this.buffer.length * 2)));
+                        this.buffer.copy(next, 0, 0, this.length); this.buffer = next;
+                    }
+                    bytes.copy(this.buffer, this.length, start, end); this.length = needed;
+                }
             }
-            idx = this.buffer.indexOf('\n');
+            if (lf < 0) break;
+            this.finishLine(); start = lf + 1;
         }
+    };
+    /** Dispatch a nonempty frame only after a delimiter or a clean end-of-input. */
+    private finishLine(): void {
+        const line = this.discardUntilLF ? '' : this.buffer.toString('utf8', 0, this.length).trim();
+        this.discardUntilLF = false; this.length = 0;
+        if (line) void this.handleLine(line);
     }
-
-    /**
-     * 处理单行 JSON-RPC 消息。
-     *
-     * @param line 一行 NDJSON 文本。
-     */
+    /** Write a protocol error without copying malformed input into the response. */
+    private writeError(id: string | number | null, code: number, message: string): void {
+        this.write({jsonrpc:'2.0', id, error:{code,message}});
+    }
+    /** Classify a JSON-RPC envelope before touching a tool or allocating an in-flight request ID. */
     private async handleLine(line: string): Promise<void> {
         let request: JsonRpcRequest;
-        try {
-            request = JSON.parse(line) as JsonRpcRequest;
-        } catch (err) {
-            this.write({
-                jsonrpc: '2.0',
-                id: null,
-                error: { code: JSON_RPC_ERROR.PARSE_ERROR, message: `Parse error: ${String(err)}` }
-            });
-            return;
+        try { request = JSON.parse(line) as JsonRpcRequest; }
+        catch { this.writeError(null, JSON_RPC_ERROR.PARSE_ERROR, 'Parse error'); return; }
+        if (!request || request.jsonrpc !== '2.0' || typeof request.method !== 'string' ||
+            (request.id !== undefined && request.id !== null && typeof request.id !== 'string' && !Number.isFinite(request.id))) {
+            this.writeError(null, JSON_RPC_ERROR.INVALID_REQUEST, 'Invalid request'); return;
         }
-
-        if (request.method === 'notifications/initialized') return;
-        if (request.method === 'notifications/cancelled') return;
-
-        const id = request.id ?? null;
+        const id = request.id;
+        if (id === undefined) {
+            if (request.method === 'notifications/cancelled') {
+                const target = (request.params as {requestId?: unknown} | null)?.requestId;
+                if (typeof target === 'number' || typeof target === 'string') {
+                    const call = this.pending.get(target);
+                    this.pending.delete(target); call?.abort();
+                }
+            }
+            return; // No method reply (including errors) to a well-formed notification.
+        }
+        if (this.pending.has(id)) { this.writeError(id, JSON_RPC_ERROR.INVALID_REQUEST, 'Request ID already in use'); return; }
+        const controller = new AbortController(); this.pending.set(id, controller);
         try {
-            const result = await this.dispatch(request);
-            if (id !== null) this.write({ jsonrpc: '2.0', id, result });
+            const result = await this.dispatch(request, controller.signal);
+            if (!controller.signal.aborted) this.write({ jsonrpc: '2.0', id, result });
         } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            this.write({ jsonrpc: '2.0', id, error: { code: JSON_RPC_ERROR.INTERNAL_ERROR, message } });
+            if (!controller.signal.aborted) this.writeError(id, err instanceof MethodNotFound ? JSON_RPC_ERROR.METHOD_NOT_FOUND : JSON_RPC_ERROR.INTERNAL_ERROR,
+                err instanceof Error ? err.message : String(err));
+        } finally {
+            if (this.pending.get(id) === controller) this.pending.delete(id);
+            if (this.state === 'eof' && !this.pending.size) this.dispose();
         }
     }
 
@@ -122,8 +172,9 @@ export class McpStdioServer<TName extends string = string, TResult = McpToolResu
      * @param request JSON-RPC 请求。
      * @returns 方法结果。
      */
-    private async dispatch(request: JsonRpcRequest): Promise<unknown> {
+    private async dispatch(request: JsonRpcRequest, signal: AbortSignal): Promise<unknown> {
         switch (request.method) {
+            case 'ping': return {};
             case 'initialize':
                 return {
                     protocolVersion: '2024-11-05',
@@ -133,9 +184,9 @@ export class McpStdioServer<TName extends string = string, TResult = McpToolResu
             case 'tools/list':
                 return { tools: this.descriptor.schemas };
             case 'tools/call':
-                return this.handleToolCall(request);
+                return this.handleToolCall(request, signal);
             default:
-                throw new Error(`Method not found: ${request.method}`);
+                throw new MethodNotFound(`Method not found: ${request.method}`);
         }
     }
 
@@ -145,7 +196,7 @@ export class McpStdioServer<TName extends string = string, TResult = McpToolResu
      * @param request JSON-RPC 请求。
      * @returns 工具结果。
      */
-    private async handleToolCall(request: JsonRpcRequest): Promise<TResult | McpToolResult> {
+    private async handleToolCall(request: JsonRpcRequest, signal: AbortSignal): Promise<TResult | McpToolResult> {
         const params = (request.params && typeof request.params === 'object')
             ? request.params as Record<string, unknown>
             : {};
@@ -160,7 +211,7 @@ export class McpStdioServer<TName extends string = string, TResult = McpToolResu
                 content: [{ type: 'text', text: `Unknown tool: ${String(name)}` }]
             };
         }
-        return this.host.execute(name, args);
+        return this.host.execute(name, args, signal);
     }
 
     /**

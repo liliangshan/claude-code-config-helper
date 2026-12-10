@@ -62,8 +62,8 @@ export const WAKEUP_TOOL_SCHEMAS: readonly McpToolSchema<WakeupToolName>[] = [
     },
     {
         name: 'lls-ccai-list-wakeups',
-        description: 'List all scheduled wake-ups that have not fired yet.',
-        inputSchema: { type: 'object', properties: {}, required: [] }
+        description: 'List pending wake-ups. Include receipts to inspect CLI write outcomes without displaying prompts or reasons. Unknown outcomes are never replayed automatically.',
+        inputSchema: { type: 'object', properties: { includeReceipts: { type: 'boolean', description: 'Include per-round transport receipts and redact job text.' } }, required: [] }
     },
     {
         name: 'lls-ccai-cancel-wakeup',

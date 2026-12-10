@@ -1,5 +1,6 @@
 /** @file Extension-owned image service and stable history-to-task scope mapping. */
 import * as vscode from 'vscode';
+import { folderRoots, owningFolder, physicalDirectory } from '../sharedFiles/workspaceRoots';
 import { createHash, randomUUID } from 'node:crypto';
 import type { ConfigManager } from '../configManager';
 import { ImageToolHost, type ImageViewBinding } from './imageToolHost';
@@ -23,6 +24,27 @@ export async function configureImages(context: vscode.ExtensionContext, manager:
     service.config.on('change', () => { environmentRevision++; environmentCache = undefined; });
     await service.initialize();
 }
+/** Repair only damaged global configuration, after confirmation in VS Code (never from an MCP tool).
+ * No old credential is deleted or attached to a new endpoint. The form must be reopened afterwards.
+ */
+export async function recoverImageConfiguration(): Promise<void> {
+    const owner = service;
+    if (!owner) throw new ImageError('IMAGE_STORAGE_FAILED');
+    const allowed = () => service === owner && vscode.workspace.isTrusted;
+    let prompted = false;
+    const chinese = vscode.env.language.toLowerCase().startsWith('zh');
+    const choice = chinese ? '恢复图像配置' : 'Recover image settings';
+    const repaired = await owner.config.recover(async () => {
+        prompted = true;
+        const detail = chinese
+            ? '现有损坏文件将备份。图像功能将停用，连接设置需重新填写。已存密钥不会删除，也不会自动绑定到新地址。本次不会生成图像。'
+            : 'The damaged file, if present, will be backed up. Image generation will be disabled. Re-enter the connection settings. Stored keys will not be deleted or attached to a new endpoint. No image will be generated.';
+        return await vscode.window.showWarningMessage(choice + '?', { modal: true, detail }, choice) === choice;
+    }, allowed);
+    if (repaired) void vscode.window.showInformationMessage(chinese ? '图像配置已恢复并停用。请重新打开图像设置。' : 'Image settings recovered and disabled. Reopen image settings to configure the connection.');
+    else if (!prompted) void vscode.window.showInformationMessage(chinese ? '没有需要恢复的损坏图像配置。' : 'No damaged image configuration to recover.');
+}
+
 /** Obtain the host service without exposing it to MCP subprocesses. */
 export function getImageService(): ImageToolHost | undefined { return service; }
 /** Reuse only non-secret output switches for warm sends; changes invalidate immediately and a short TTL fences missed watches. */
@@ -46,17 +68,33 @@ export async function refreshImageToolsForRequest(body: unknown): Promise<unknow
 }
 /** Hash stable identity fields, never accepting model-supplied filesystem keys. */
 function scopeHash(cwd: string, owner: string, identity: string): string { return createHash('sha256').update(JSON.stringify([cwd, owner, identity])).digest('hex'); }
+/** Namespace the local identity receipt by its owning resource, not by the first folder in a multi-root window. */
+async function imageLookup(cwd: string): Promise<{actual: string; namespace: string; local: boolean}> {
+    const actual = await physicalDirectory(cwd);
+    const roots = await folderRoots(vscode.workspace.workspaceFolders);
+    const folder = owningFolder(roots, actual)?.folder;
+    // The identity may be prepared before a workspace opens; this is not an authorization to read any tasks.
+    const scheme = folder?.uri.scheme ?? 'unbound', authority = folder?.uri.authority ?? '';
+    return {actual, namespace: JSON.stringify([actual, scheme, authority, vscode.env.machineId, vscode.env.remoteName]),
+        local: scheme === 'file' && !authority && !vscode.env.remoteName};
+}
 /** Resolve/persist an image identity before a CLI session exists and bind it when native history appears. */
 export function imageScope(cwd: string, owner: string, sessionId: string | undefined, title: string): Promise<ImageScope> {
     const operation = identityQueue.then(async () => {
         if (!extensionContext || !cwd) throw new ImageError('IMAGE_WORKSPACE_REQUIRED');
-        const key = scopeHash(cwd, owner, 'pending');
+        const {actual, namespace, local} = await imageLookup(cwd);
+        const key = scopeHash(namespace, owner, 'pending');
         const records = { ...extensionContext.workspaceState.get<Record<string, string>>('llsccai.imageGeneration.scopes.v1', {}) };
-        const historyKey = sessionId ? scopeHash(cwd, owner, sessionId) : key;
+        const historyKey = sessionId ? scopeHash(namespace, owner, sessionId) : key;
+        // An old local receipt with a random ID carries evidence; an ID derived solely from cwd/SID does not.
+        // Never migrate a remote or alias-only receipt without evidence of the original physical host and root.
+        const legacy = scopeHash(actual, owner, sessionId || 'pending');
         let identity = records[historyKey];
         if (sessionId && !identity && records[key] && !pending.has(key)) pending.set(key, records[key]);
         if (!identity) {
-            identity = sessionId ? pending.get(key) || scopeHash(cwd, owner, sessionId) : records[key] || scopeHash(cwd, owner, randomUUID());
+            const previous = local && /^[a-f0-9]{64}$/.test(records[legacy] || '') && records[legacy] !== legacy ? records[legacy] : undefined;
+            identity = previous || (sessionId ? pending.get(key) : undefined) || scopeHash(namespace, owner, randomUUID());
+            if (previous) delete records[legacy];
             records[historyKey] = identity;
             if (!sessionId) { records[key] = identity; pending.set(key, identity); }
             else { delete records[key]; pending.delete(key); }
@@ -72,8 +110,11 @@ export async function resetImageIdentity(cwd: string, owner: string): Promise<vo
     for (const [token, value] of capabilities) if (value.owner === owner) capabilities.delete(token);
     const operation = identityQueue.then(async () => {
         if (!extensionContext) return;
-        const key = scopeHash(cwd, owner, 'pending'); pending.delete(key);
+        const lookup = await imageLookup(cwd).catch(() => undefined);
+        if (!lookup) return;
+        const key = scopeHash(lookup.namespace, owner, 'pending'); pending.delete(key);
         const records = { ...extensionContext.workspaceState.get<Record<string, string>>('llsccai.imageGeneration.scopes.v1', {}) };
+        if (lookup.local) delete records[scopeHash(lookup.actual, owner, 'pending')];
         delete records[key]; await extensionContext.workspaceState.update('llsccai.imageGeneration.scopes.v1', records);
     });
     identityQueue = operation.catch(() => {}); await operation;

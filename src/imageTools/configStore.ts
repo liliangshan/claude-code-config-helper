@@ -7,7 +7,7 @@ import { EventEmitter } from 'node:events';
 import type { ConfigManager } from '../configManager';
 import { buildOpenAIForwardHeaders } from '../relay/openAIHeaders';
 import { imageApiUrl, imageEndpoints, parseImageConfig } from './config';
-import { ImageFileLock, readJson, safeDirectory, writeJson } from './storage';
+import { ImageFileLock, readJson, readImageConfigBytes, safeDirectory, writeJson } from './storage';
 import { defaultImageConfig, ImageError, imageErrorCode, type ImageConfigInput, type ImageGenerationConfig, type ImageGenerationExecutionSnapshot, type ImageGenerationPublicState } from './types';
 
 /** Minimal secret interface makes failure/rollback tests independent of VS Code. */
@@ -18,6 +18,18 @@ function publicEndpoint(value: string): string {
     try { imageApiUrl(value, true); return value; } catch { return ''; }
 }
 
+/** Validate only persisted configuration fields; credentials are never resolved during recovery. */
+function decodeConfig(value: unknown): ImageGenerationConfig {
+    const raw = value as Record<string, unknown> | null;
+    if (!raw || raw.version !== 1) throw new ImageError('IMAGE_CONFIG_INVALID');
+    const config = parseImageConfig(raw, raw.revision as number);
+    if (raw.secretRef !== undefined) {
+        if (typeof raw.secretRef !== 'string' || !/^llsccai\.imageGeneration\.secret\.[0-9a-f-]{36}$/.test(raw.secretRef)) throw new ImageError('IMAGE_CONFIG_INVALID');
+        config.secretRef = raw.secretRef;
+    }
+    return config;
+}
+
 /** One global store, not one store per chat; reads always consult the committed disk revision. */
 export class ImageConfigStore extends EventEmitter {
     private directory = '';
@@ -26,6 +38,7 @@ export class ImageConfigStore extends EventEmitter {
     private initialized?: Promise<void>;
     private queue: Promise<unknown> = Promise.resolve();
     private seen = false;
+    private highestRevision = 0;
     private disposed = false;
     /** Bind extension-owned global storage and the existing provider resolver. */
     public constructor(private readonly root: string, private readonly secrets: ImageSecrets, private readonly manager: ConfigManager) { super(); }
@@ -52,13 +65,8 @@ export class ImageConfigStore extends EventEmitter {
     public async read(): Promise<ImageGenerationConfig> {
         await this.initialize(); await safeDirectory(this.root, ['image-generation'], false);
         try {
-            const raw = await readJson(path.join(this.directory, 'config.json')) as Record<string, unknown>;
-            if (raw.version !== 1) throw new ImageError('IMAGE_CONFIG_INVALID');
-            const config = parseImageConfig(raw, raw.revision as number);
-            if (raw.secretRef !== undefined) {
-                if (typeof raw.secretRef !== 'string' || !/^llsccai\.imageGeneration\.secret\.[0-9a-f-]{36}$/.test(raw.secretRef)) throw new ImageError('IMAGE_CONFIG_INVALID');
-                config.secretRef = raw.secretRef;
-            }
+            const config = decodeConfig(await readJson(path.join(this.directory, 'config.json')));
+            this.highestRevision = Math.max(this.highestRevision, config.revision);
             this.seen = true; return config;
         } catch (error) {
             if ((error as NodeJS.ErrnoException).code === 'ENOENT' && !this.seen && !await this.secrets.get(this.missingMarker)) return defaultImageConfig();
@@ -119,16 +127,77 @@ export class ImageConfigStore extends EventEmitter {
                     await this.secrets.store(newRef, input.apiKey!.trim()); next.secretRef = newRef;
                 }
                 await lock.check(); await writeJson(path.join(this.directory, 'config.json'), next);
-                published = true; this.seen = true;
+                published = true; this.seen = true; this.highestRevision = Math.max(this.highestRevision, next.revision);
                 await this.secrets.store(this.missingMarker, '1').then(undefined, () => {});
                 this.emit('change'); return next;
             } finally {
-                if (newRef && !published) await this.secrets.delete(newRef).then(undefined, () => {});
-                await lock.release();
+                try {
+                    if (newRef && !published) await this.secrets.delete(newRef).then(undefined, () => {});
+                } finally { await lock.release(); }
             }
         });
         this.queue = action.catch(() => {}); return action;
     }
+    /** Return the exact damaged bytes, or null for a missing previously-initialized record.
+     * Healthy/fresh settings, future formats, unsafe paths and I/O errors are never reset.
+     */
+    private async recoveryCandidate(): Promise<Buffer | null | undefined> {
+        await this.initialize();
+        const directory = await safeDirectory(this.root, ['image-generation'], false);
+        if (directory !== this.directory) throw new ImageError('IMAGE_CONFIG_CONFLICT');
+        let bytes: Buffer;
+        try { bytes = await readImageConfigBytes(path.join(directory, 'config.json')); }
+        catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+            return this.seen || await this.secrets.get(this.missingMarker) ? null : undefined;
+        }
+        let value: unknown;
+        try { value = JSON.parse(bytes.toString('utf8')); } catch { return bytes; }
+        const version = (value as {version?:unknown} | null)?.version;
+        if (version !== undefined && version !== 1) throw new ImageError('IMAGE_CONFIG_VERSION_UNSUPPORTED');
+        try { decodeConfig(value); return undefined; }
+        catch (error) {
+            if (!(error instanceof ImageError) || error.code !== 'IMAGE_CONFIG_INVALID') throw error;
+            return bytes;
+        }
+    }
+
+    /** Offer an explicit repair, then recheck the exact damage under the same lock as ordinary saves.
+     * @param confirm Host-owned user confirmation; no lock is held while the dialog is open.
+     * @param allowed Recheck trust/lifecycle after asynchronous work and immediately before publication.
+     * @returns True only after a disabled configuration is committed. Never reads or deletes a credential value.
+     */
+    public async recover(confirm: () => Promise<boolean>, allowed: () => boolean = () => true): Promise<boolean> {
+        const check = () => { if (this.disposed || !allowed()) throw new ImageError('IMAGE_PERMISSION_DENIED'); };
+        check();
+        const original = await this.recoveryCandidate();
+        if (original === undefined || !await confirm()) return false;
+        const action = this.queue.then(async () => {
+            check(); await safeDirectory(this.root, ['image-generation'], false);
+            const lock = new ImageFileLock(path.join(this.directory, 'config.lock')); await lock.acquire();
+            try {
+                const current = await this.recoveryCandidate();
+                if (current === undefined || (original === null ? current !== null : current === null || !original.equals(current))) {
+                    throw new ImageError('IMAGE_CONFIG_CONFLICT');
+                }
+                const next = defaultImageConfig();
+                next.revision = Math.max(Date.now(), this.highestRevision + 1);
+                if (!Number.isSafeInteger(next.revision)) throw new ImageError('IMAGE_CONFIG_CONFLICT');
+                check(); await lock.check();
+                if (current !== null) {
+                    const backup = await fsp.open(path.join(this.directory, `config-damaged-${randomUUID()}.bak`), 'wx', 0o600);
+                    try { await backup.writeFile(current); await backup.sync(); } finally { await backup.close(); }
+                }
+                await lock.check(); check();
+                await writeJson(path.join(this.directory, 'config.json'), next, current === null);
+                this.highestRevision = next.revision; this.seen = true;
+                await this.secrets.store(this.missingMarker, '1').then(undefined, () => {});
+                this.emit('change'); return true;
+            } finally { await lock.release(); }
+        });
+        this.queue = action.catch(() => {}); return action;
+    }
+
     /** Produce a minimal safe state; provider headers and secret references never enter Webview messages. */
     public async publicState(): Promise<ImageGenerationPublicState> {
         let config = defaultImageConfig(); let error: string | undefined; let snapshot: ImageGenerationExecutionSnapshot | undefined;

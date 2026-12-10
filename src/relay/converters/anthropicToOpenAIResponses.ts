@@ -7,6 +7,7 @@
 
 import type { ModelCacheMode, ModelReasoningMode } from '../../types';
 import { applyResponsesExplicitPromptCache } from '../explicitPromptCache';
+import { lastConversationIndex, emptyConvertedTurn, InvalidMessagesRequest } from '../requestValidation';
 import { readThinkingEffort } from './reasoningEffort';
 import type { ReasoningEffort } from './reasoningEffort';
 import { isNativeWebSearchTool, toResponsesWebSearch, type ResponsesWebSearchTool } from './nativeWebSearch';
@@ -125,8 +126,11 @@ export function convertAnthropicToOpenAIResponses(
     const warnings: ResponsesConversionWarning[] = [];
     const input: OpenAIResponsesInputItem[] = [];
     if (Array.isArray(source.messages)) {
+        const last = lastConversationIndex(source.messages);
         source.messages.forEach((message, index) => {
-            input.push(...convertAnthropicMessage(message, `messages[${index}]`, warnings, cacheMode));
+            const converted = convertAnthropicMessage(message, `messages[${index}]`, warnings, cacheMode);
+            if (index === last && !converted.length) emptyConvertedTurn(index);
+            input.push(...converted);
         });
     }
     const body: OpenAIResponsesRequestBody = {
@@ -152,8 +156,8 @@ export function convertAnthropicToOpenAIResponses(
         const effort = readThinkingEffort(source.thinking);
         if (effort) body.reasoning = { effort };
     }
-    if (options?.reasoningMode === 'passthrough') {
-        // 请求上游可见摘要，不请求/解密隐藏推理；不改变已经解析出的 effort。
+    if (body.reasoning && options?.reasoningMode === 'passthrough') {
+        // Only ask for a visible summary when the caller actually requested reasoning.
         body.reasoning = { ...body.reasoning, summary: 'auto' };
     }
     const metadata = convertMetadata(source.metadata, warnings);
@@ -229,7 +233,8 @@ function convertSystemToInstructions(system: unknown, warnings: ResponsesConvers
  */
 function convertSystemToInputItem(
     system: unknown,
-    warnings: ResponsesConversionWarning[]
+    warnings: ResponsesConversionWarning[],
+    cacheMode: ModelCacheMode = 'passthrough'
 ): OpenAIResponsesInputItem | undefined {
     if (typeof system === 'string') {
         return system.trim() ? { role: 'system', content: [{ type: 'input_text', text: system }] } : undefined;
@@ -240,7 +245,7 @@ function convertSystemToInputItem(
         if (!isRecord(block)) return;
         if (block.type === 'text' && typeof block.text === 'string') {
             parts.push(
-                block.cache_control !== undefined
+                cacheMode === 'passthrough' && block.cache_control !== undefined
                     ? { type: 'input_text', text: block.text, cache_control: block.cache_control }
                     : { type: 'input_text', text: block.text }
             );
@@ -271,6 +276,11 @@ function convertAnthropicMessage(
     cacheMode: ModelCacheMode
 ): OpenAIResponsesInputItem[] {
     if (!isRecord(message)) return [];
+    if (message.role === 'system') {
+        const reminder = convertSystemToInputItem(message.content, warnings, cacheMode);
+        if (!reminder) throw new InvalidMessagesRequest(`${path}.content contains no supported system text.`);
+        return [reminder];
+    }
     const role = readAnthropicRole(message.role);
     if (!role) {
         warnings.push({ path: `${path}.role`, code: 'unsupported_role', message: '已跳过未知 role 消息。' });
@@ -597,9 +607,20 @@ function convertToolChoice(toolChoice: unknown, warnings: ResponsesConversionWar
  */
 function convertMetadata(metadata: unknown, warnings: ResponsesConversionWarning[]): Record<string, unknown> | undefined {
     if (metadata === undefined) return undefined;
-    if (isRecord(metadata)) return metadata;
-    warnings.push({ path: 'metadata', code: 'invalid_metadata', message: 'metadata 非对象，已忽略。' });
-    return undefined;
+    if (!isRecord(metadata)) {
+        warnings.push({path:'metadata',code:'invalid_metadata',message:'metadata must be an object; omitted.'});
+        return undefined;
+    }
+    // Responses accepts 16 pairs, keys up to 64 characters and string values up to 512.
+    // Omit unsupported fields rather than truncating identifiers or stringifying arbitrary objects.
+    const pairs: [string,string][] = [];
+    let omitted = false;
+    for (const [key,value] of Object.entries(metadata)) {
+        if (typeof value !== 'string' || !key || [...key].length > 64 || [...value].length > 512 || pairs.length >= 16) { omitted = true; continue; }
+        pairs.push([key,value]);
+    }
+    if (omitted) warnings.push({path:'metadata',code:'ignored_metadata_fields',message:'Unsupported Responses metadata entries omitted; retained supported string pairs.'});
+    return pairs.length ? Object.fromEntries(pairs) : undefined;
 }
 
 /**

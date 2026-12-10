@@ -1,6 +1,9 @@
 /** @file LLS CCAI 任务流核心服务。 */
 
 import * as vscode from 'vscode';
+import { randomUUID } from 'node:crypto';
+import { Logger } from '../logger';
+import { TaskFlowConflict } from './checkpointMerge';
 
 import type { ConfigManager } from '../configManager';
 import { getLlsCcaiTaskTexts } from './messages';
@@ -54,6 +57,11 @@ export class LlsTaskService implements vscode.Disposable {
 
     /** 持久化防抖定时器句柄；undefined 表示当前没有待落盘的写。 */
     private persistTimer: NodeJS.Timeout | undefined;
+    /** Last admitted disk operation, including clear; flush waits for it even after the debounce fired. */
+    private lastWrite: Promise<void> = Promise.resolve();
+    /** Persists across debounce retries. Explicit creates must not inherit an identical older workflow's generation. */
+    private createdGeneration?: string;
+    private persistenceWarning?: string;
 
     /** 恢复阶段标志：为 true 时 emitChange 跳过一次 persist，避免“载入即回写”。 */
     private restoring = false;
@@ -209,8 +217,10 @@ export class LlsTaskService implements vscode.Disposable {
             clearTimeout(this.persistTimer);
             this.persistTimer = undefined;
         }
-        void this.store?.clear();
-        this.emitChange();
+        if (this.store) this.trackWrite(this.store.clear());
+        this.createdGeneration = undefined;
+        // clear itself is the durable operation. Do not enqueue an empty snapshot after it.
+        this.changeEmitter.fire(this.getSnapshot());
     }
 
     /**
@@ -388,6 +398,7 @@ export class LlsTaskService implements vscode.Disposable {
         this.workflowCreationPending = false;
         try {
             const normalized = this.normalizeWorkflow(workflow as Partial<LlsTaskWorkflow>);
+            this.createdGeneration = randomUUID();
             this.lastTaskUpdate = '';
             this.repeatedTaskUpdate = false;
             const trimmedPath = planningDocumentPath.trim();
@@ -412,21 +423,46 @@ export class LlsTaskService implements vscode.Disposable {
         }
     }
 
-    /** Flush this instance's pending workflow checkpoint before its owner releases the session lock. */
+    /** Flush only this service's outstanding change, or wait for its already admitted save/clear. */
     public async flush(): Promise<void> {
-        if (this.persistTimer) clearTimeout(this.persistTimer);
-        this.persistTimer = undefined;
-        await this.store?.save(this.getSnapshot());
+        if (this.persistTimer) {
+            clearTimeout(this.persistTimer);
+            this.persistTimer = undefined;
+            this.savePendingSnapshot();
+        }
+        await this.lastWrite;
     }
 
-    /** Release event resources and flush any remaining legacy debounce write. */
+    /** Admit the final debounced mutation once. Await flush() first when the caller owns shutdown. */
     public dispose(): void {
         if (this.persistTimer) {
             clearTimeout(this.persistTimer);
             this.persistTimer = undefined;
-            void this.store?.save(this.getSnapshot());
+            this.savePendingSnapshot();
         }
         this.changeEmitter.dispose();
+    }
+
+    /** Store the original promise for explicit flush callers while also handling background rejections. */
+    private trackWrite(write: Promise<void>): void {
+        this.lastWrite = write;
+        void write.then(() => {
+            if (this.lastWrite === write) this.persistenceWarning = undefined;
+        }, error => {
+            const message = error instanceof TaskFlowConflict
+                ? '任务流未保存：其他窗口已更改快照。请先核对已保存的任务进度。'
+                : '任务流快照写入或清除失败。请检查存储目录及写权限，并核对已保存的进度。';
+            Logger.warn(`[llsTask.store] ${message}`);
+            if (this.persistenceWarning !== message) {
+                this.persistenceWarning = message;
+                void vscode.window.showWarningMessage(message);
+            }
+        });
+    }
+
+    /** Take a detached copy at admission so a later mutation cannot change a queued write. */
+    private savePendingSnapshot(): void {
+        if (this.store) this.trackWrite(this.store.save(this.getSnapshot(), this.createdGeneration));
     }
 
     /**
@@ -484,7 +520,7 @@ export class LlsTaskService implements vscode.Disposable {
         if (this.persistTimer) clearTimeout(this.persistTimer);
         this.persistTimer = setTimeout(() => {
             this.persistTimer = undefined;
-            void this.store?.save(this.getSnapshot());
+            this.savePendingSnapshot();
         }, 250);
     }
 

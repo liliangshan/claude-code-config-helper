@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { buildCliCommand } from '../cliCommand';
 import { buildCliVersionCommand, clearCliVersionCache, probeCliVersion } from '../nativeCompactionProbe';
 
 test('Windows cmd/bat 显式解释器与引用；PowerShell -File 不拼接命令', () => {
@@ -38,5 +39,17 @@ test('探测继承 cwd/env；失败不缓存；成功缓存可显式清除', { s
         assert.equal(await probeCliVersion(script, options), undefined);
         await fs.writeFile(marker, 'ready');
         assert.equal(await probeCliVersion(script, { ...options, env: { ...options.env, PROBE_VERSION: 'v2.1.279' } }), '2.1.279');
+        assert.equal(await probeCliVersion(script, { ...options, env: { ...options.env, PROBE_VERSION: '2.1.311-rc.1 (Claude Code)' } }), '2.1.311-rc.1');
     } finally { clearCliVersionCache(); await fs.rm(root, { recursive: true, force: true }); }
+});
+
+/** Only native/PowerShell argument arrays can carry opaque CLI data; batch command strings never receive such data. */
+test('stream-json Windows argv and version probe share a launcher; unsupported batch data fails before launch',()=>{
+    for(const ext of ['exe','ps1','cmd','bat']) {
+        const file=`C:\\Program Files\\Claude\\cli.${ext}`;
+        assert.deepEqual(buildCliVersionCommand(file,'win32',{}),buildCliCommand(file,['--version'],'win32',{}));
+        const args=['--mcp-config',JSON.stringify({label:'example fixture'})];
+        if(ext==='cmd'||ext==='bat') assert.throws(()=>buildCliCommand(file,args,'win32',{}),/原生 CLI/);
+        else assert.deepEqual(buildCliCommand(file,args,'win32',{}).args.slice(-2),args);
+    }
 });

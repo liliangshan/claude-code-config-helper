@@ -12,11 +12,16 @@ class Element {
     public className = ''; public textContent = ''; public open = false;
     public dataset: Record<string, string> = {};
     public children: Element[] = [];
+    private parent?: Element;
+    /** Match Node.contains, including the node itself. */
+    public contains(node:Element):boolean { return this===node || this.children.some(child=>child.contains(node)); }
+    /** Unlink this element, keeping its subtree intact. */
+    public remove():void { if(this.parent)this.parent.children=this.parent.children.filter(child=>child!==this);this.parent=undefined; }
     public handlers = new Map<string, () => void>();
     /** Record literal child nodes. */
-    public append(...children: Element[]): void { this.children.push(...children); }
-    /** Record a single native child append. */
-    public appendChild(child: Element): Element { this.children.push(child); return child; }
+    public append(...children: Element[]): void { for (const child of children) this.appendChild(child); }
+    /** Move an existing child, as native appendChild does. */
+    public appendChild(child: Element): Element { child.remove(); child.parent=this; this.children.push(child); return child; }
     /** Record ARIA attributes without executing markup. */
     public setAttribute(): void {}
     /** Observe real user-activation callbacks. */
@@ -119,6 +124,20 @@ test('multiple thinking blocks share one disclosure with isolated request member
     const otherUi = fixture(); assert.equal(otherUi.container.querySelectorAll('.thinking-disclosure__block').length, 1);
 });
 
+/** A streaming replacement can detach one anchor while its siblings and the container survive. */
+test('L06 removed thinking anchors are not reused or counted twice', () => {
+    const f=fixture(), second={...f.segment,id:'second',thinking:{text:'second fixture',complete:false}};
+    const other:Element=f.ui.render(f.container,second,'message-one');
+    other.remove(); const again:Element=f.ui.render(f.container,second,'message-one');
+    assert.ok(f.container.contains(again));assert.notEqual(again,other);
+    assert.equal(f.container.querySelectorAll('.thinking-disclosure__block').length,2);
+    f.anchor.remove(); f.ui.settle(f.container,true);
+    assert.equal(f.container.querySelectorAll('details').length,1);
+    assert.deepEqual(f.container.querySelectorAll('.thinking-disclosure__block').map(b=>b.textContent),['second fixture']);
+    const first=f.ui.render(f.container,f.segment,'message-one');assert.ok(f.container.contains(first));
+    assert.equal(f.container.querySelectorAll('details').length,1);
+});
+
 /** Legacy and structured thinking can share one reply without deduplicating distinct id-less historical blocks. */
 test('grouped thinking settles only when all members complete and keeps ordered legacy text', () => {
     const f = fixture();
@@ -158,10 +177,12 @@ test('chat polish preserves the existing running composer animation and reduced-
     const root = resolve(__dirname, '../../..');
     const base = readFileSync(resolve(root, 'media/chat/style.css'), 'utf8');
     const polish = readFileSync(resolve(root, 'media/chat/chatPolish.css'), 'utf8');
-    for (const pseudo of ['before', 'after']) {
-        assert.match(base, new RegExp('\\.composer-box--running::' + pseudo + '\\s*\\{[^}]*animation:\\s*lls-input-working-border-spin'));
-    }
-    assert.doesNotMatch(polish, /\.composer-box--running::(?:before|after)[^{]*\{[^}]*content:\s*none/);
+    const html = readFileSync(resolve(root, 'media/chat/index.html'), 'utf8');
+    assert.match(html, /class="composer-running-ring" aria-hidden="true"/);
+    assert.match(base, /\.composer-running-ring\s*\{\s*display:\s*none/);
+    assert.match(base, /\.composer-box--running > \.composer-running-ring::before\s*\{[^}]*animation:\s*lls-input-working-border-spin/);
+    assert.match(base, /@keyframes lls-input-working-border-spin\s*\{\s*from\s*\{\s*transform: rotate\(0turn\);\s*\}\s*to\s*\{\s*transform: rotate\(1turn\);/);
+    assert.match(base, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{\s*\.composer-box--running > \.composer-running-ring::before\s*\{\s*animation:\s*none/);
     assert.match(polish, /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*\.chat-root \*::before[\s\S]*animation:\s*none !important/);
 });
 

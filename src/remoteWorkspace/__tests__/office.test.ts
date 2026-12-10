@@ -16,7 +16,7 @@ const registry = require("../registry") as typeof import("../registry");
 
 /** Create a host-owned folder URI including the canonical URI methods used by binding. */
 function folderURI(cwd: string): any {
-  return { fsPath: cwd, path: cwd, with: (change: { path: string }) => folderURI(change.path), toString: () => pathToFileURL(cwd).href };
+  return { scheme: 'file', authority: '', fsPath: cwd, path: cwd, with: (change: { path: string }) => folderURI(change.path), toString: () => pathToFileURL(cwd).href };
 }
 
 /** Isolate the private service and keep every unexpected prompt or network side effect visible. */
@@ -663,3 +663,38 @@ test("missing local proof never rotates an online computer identity", async t =>
     showQuickPick: async () => ({ id: "foreign" }), showWarningMessage: async () => assert.fail("Cannot offer online recovery") };
   await assert.rejects(state.setup({ cwd }, ui), /LOCAL_COMPUTER_CREDENTIAL_REQUIRED/);
 });
+
+/** Exercise the real recovery menu; stub only transport, secure storage and the next login prompt. */
+for (const scenario of ['revoked','machine-rejected','success','offline','forbidden','unacked','admitted-during-drain','new-account'] as const) {
+  test(`recover computer: ${scenario}`, async t => {
+    const { state,cwd }=await officeFixture(t), client=require('../client');
+    const account={base:'https://www.zhineng.dev/workspace/',userId:'fixture-user',token:'fixture-session',expiresAt:Date.now()+60000,computer:{id:'pc',name:'Fixture'}};
+    state.account=account;
+    const deleted:string[]=[], calls:string[]=[], errors:string[]=[], logins:string[]=[];
+    state.context.secrets={get:async()=>undefined,delete:async(k:string)=>{deleted.push(k);}};
+    let pending=scenario==='unacked'; state.journal={pending:()=>pending?[{id:'receipt',status:'unknown'}]:[],flush:async()=>{}};
+    let resumed=0;t.mock.method(state,'resumeConnection',async()=>{resumed++;});
+    let release!:()=>void;
+    if(scenario==='admitted-during-drain') state.dispatching=new Promise<void>(ok=>{release=()=>{pending=true;ok();};});
+    t.mock.method(client,'remoteRequest',async (_base:string,route:string)=>{
+      calls.push(route);
+      if(scenario==='revoked')throw Object.assign(Error('UNAUTHORIZED'),{statusCode:401});
+      if(scenario==='machine-rejected')throw Object.assign(Error('COMPUTER_AUTH_REQUIRED'),{statusCode:403});
+      if(scenario==='forbidden')throw Object.assign(Error('FORBIDDEN'),{statusCode:403});
+      if(scenario==='offline')throw Error('REMOTE_TRANSPORT_ERROR');
+      if(scenario==='new-account')state.account={...account,userId:'replacement'};
+      return {ok:true};
+    });
+    const ui={assertActive(){},showQuickPick:async()=> '恢复已有电脑',showErrorMessage:async(e:string)=>{errors.push(e);},login:async(route:string)=>{logins.push(route);return undefined;}};
+    const run=state.manage({cwd},ui);
+    if(release){await new Promise<void>(ok=>setImmediate(ok));release();}
+    await run;
+    const recovered=['success','revoked','machine-rejected'].includes(scenario);
+    assert.deepEqual(calls,['unacked','admitted-during-drain'].includes(scenario)?[]:['auth/logout']);
+    assert.deepEqual(logins,recovered?['global']:[]);assert.equal(deleted.length>0,recovered);
+    assert.equal(resumed,['offline','forbidden','admitted-during-drain'].includes(scenario)?1:0);
+    if(recovered) {assert.equal(state.account,undefined);assert.equal(errors.length,0);}
+    else if(scenario==='new-account'){assert.equal(state.account.userId,'replacement');}
+    else {assert.equal(state.account,account);assert.equal(errors.length,1);}
+  });
+}

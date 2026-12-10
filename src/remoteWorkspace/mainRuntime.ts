@@ -1,16 +1,16 @@
 /** @file Main-chat remote adapter; it never redirects commands to a parallel conversation. */
 import * as vscode from 'vscode';
-import { mainWorkspaceOwner } from './workspaceOwner';
+import { filesystemFolder, physicalDirectorySync, owningFolder } from '../sharedFiles/workspaceRoots';
 import type { ParsedCliEvent } from "../chat/cli/cliAdapter";
 import { chatSessionState, appendLocalChatMessage, schedulePersistChatSession } from "../chatRuntime/chatSession";
 import { getChatCliConfigService, restartMainCliFromRemote } from "../chatRuntime/cliLifecycle";
 import { buildPromptWithAttachments, buildUserDisplaySegments, sendUserMessageToCli } from "../chatRuntime/chatMessaging";
-import { routes, isAnyRouteBusy, mainComposerRunID, mainComposerInput, pendingAskUserRequests, chatCliCancelState } from "../chatRuntime/routeState";
+import { routes, isAnyRouteBusy, mainComposerRunID, mainComposerInput, clearMainQuestions, pendingAskUserRequests, chatCliCancelState } from "../chatRuntime/routeState";
 import { mainRemoteToken, bindMainOutputCommand } from "./mainToken";
 import { AutoContinueScheduler } from "../llsTask/autoContinue";
 import { requestRecoveryController } from "../chatRuntime/selfHealing";
 import { hasConversationSend } from "./activity";
-import { answerQuestion, remoteQuestions, clearQuestions, questionsComplete } from './questions';
+import { answerQuestion, remoteQuestions, questionsComplete } from './questions';
 import { recentToolNames } from './toolProgress';
 import { RunNotifications } from './runNotifications';
 import { finalAssistantReply } from './finalReply';
@@ -46,13 +46,16 @@ export function mainSessionId(): string {
  * @returns Canonical root for existing root-scoped grants, or empty if the session has no eligible owner.
  */
 export function mainRemoteWorkspaceRoot(): string {
-  const roots = vscode.workspace.workspaceFolders?.map(folder => folder.uri.fsPath) ?? [];
+  const roots = (vscode.workspace.workspaceFolders ?? []).filter(filesystemFolder)
+    .map(folder => ({folder, cwd: physicalDirectorySync(folder.uri.fsPath)})).filter(root => root.cwd);
   if (!roots.length) return '';
   const process = routes.normal.process;
-  const launch = process?.isRunning() ? process.getCwd() : getChatCliConfigService()?.getConfig().cwd || chatSessionState.cwd;
-  if (chatSessionState.reportedCwd !== undefined && launch !== chatSessionState.cwd) return '';
-  const reported = chatSessionState.reportedCwd ?? chatSessionState.cwd;
-  return reported === '' ? '' : mainWorkspaceOwner(roots, launch || '', reported);
+  const launch = physicalDirectorySync((process?.isRunning() ? process.getCwd() : getChatCliConfigService()?.getConfig().cwd || chatSessionState.cwd) || '');
+  if (!launch || (chatSessionState.reportedCwd !== undefined && launch !== physicalDirectorySync(chatSessionState.cwd))) return '';
+  const reported = physicalDirectorySync(chatSessionState.reportedCwd ?? chatSessionState.cwd);
+  if (!reported) return '';
+  const owner = owningFolder(roots, launch);
+  return owner && owningFolder(roots, reported)?.cwd === owner.cwd ? owner.cwd : '';
 }
 
 /** Own the main chat's stable workspace identity and preserve context fencing across reset/history changes. */
@@ -208,7 +211,7 @@ export function interruptMainRemote(cancelled: boolean, preserveLocalRun = false
     localRunPreviousMessages.clear();
     localRunFinished = false;
   }
-  pendingAskUserRequests.clear(); clearQuestions(pendingAskUserRequests);
+  clearMainQuestions();
   if (!preserveLocalRun) background.clear();
   if (!state.commandId || known || state.outcome) return;
   state.outcome = { commandId: state.commandId, status: cancelled ? "cancelled" : "unknown", text: "" };

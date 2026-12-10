@@ -1,6 +1,9 @@
 /** @file 内置 Chat CLI 相关领域类型。 */
 import type { NativeCompactionPolicy } from '../../nativeCompactionPolicy';
 
+/** Transport evidence only: attempted immediately before stdin.write, confirmed by its success callback (not model completion). */
+export type CliWriteObserver = (phase: 'attempted' | 'confirmed') => void;
+
 /** 内置 Chat 支持的 CLI 通信通道。 */
 export type ChatCliTransport = 'streamJsonStdio' | 'printStdio' | 'pty';
 
@@ -162,6 +165,8 @@ export interface CliExitEvent {
     code: number | null;
     /** 终止信号；正常退出时可能为空。 */
     signal: NodeJS.Signals | null;
+    /** True only for an observed SIGINT exit following a cancellation of this child. */
+    cancelled?: boolean;
     /** 退出事件时间戳。 */
     exitedAt: number;
 }

@@ -48,8 +48,9 @@ export interface McpToolExecutor<TName extends string = string, TResult = McpToo
      *
      * @param name 工具裸名。
      * @param args 工具入参。
+     * @param signal 可选取消信号；取消只表示不再等待，不保证宿主操作已撤销。
      */
-    execute(name: TName, args?: Record<string, unknown>): Promise<TResult>;
+    execute(name: TName, args?: Record<string, unknown>, signal?: AbortSignal): Promise<TResult>;
 }
 
 /**

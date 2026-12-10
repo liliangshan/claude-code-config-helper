@@ -2,7 +2,7 @@
 
 import * as vscode from 'vscode';
 
-import { buildGetErrorsResult, emptyErrorResult, type RawDiag, type RawDiagSeverity } from './diagnostics';
+import { buildGetErrorsResult, DiagnosticFilterError, type RawDiag, type RawDiagSeverity } from './diagnostics';
 import type { VscodeToolName } from './tools';
 
 /** VS Code MCP 工具執行結果。 */
@@ -30,20 +30,13 @@ export class DiagnosticsHost implements VscodeToolExecutor {
             const filePaths = Array.isArray(args.filePaths)
                 ? args.filePaths.filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
                 : undefined;
-            const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-            const result = buildGetErrorsResult(collectDiagnostics(), { filePaths, workspaceRoot });
+            const workspaceRoots = vscode.workspace.workspaceFolders?.map(folder => folder.uri.fsPath);
+            const result = buildGetErrorsResult(collectDiagnostics(), { filePaths, workspaceRoots });
             return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
         } catch (err) {
-            const result = emptyErrorResult();
-            return {
-                content: [{
-                    type: 'text',
-                    text: JSON.stringify({
-                        ...result,
-                        summary: err instanceof Error ? err.message : String(err)
-                    }, null, 2)
-                }]
-            };
+            return { isError: true, content: [{ type: 'text', text: JSON.stringify({
+                summary: err instanceof DiagnosticFilterError ? err.message : 'Could not read VS Code diagnostics.'
+            }) }] };
         }
     }
 }

@@ -4,6 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { PassThrough } from 'node:stream';
 import * as http from 'node:http';
 
 import { installVscodeStub } from '../../chat/__tests__/testUtils/vscodeStub';
@@ -29,23 +30,9 @@ function makeRes(): { res: http.ServerResponse; body: () => string; status: () =
 
 /** 构造带 JSON body 的 IncomingMessage 替身。 */
 function makeReq(url: string, method: string, body: unknown): http.IncomingMessage {
-    const listeners: Record<string, Array<(arg?: unknown) => void>> = {};
-    const req = {
-        url,
-        method,
-        setEncoding() { /* noop */ },
-        on(event: string, cb: (arg?: unknown) => void) {
-            (listeners[event] ??= []).push(cb);
-            if (event === 'end') {
-                queueMicrotask(() => {
-                    for (const fn of listeners.data ?? []) fn(JSON.stringify(body));
-                    for (const fn of listeners.end ?? []) fn();
-                });
-            }
-            return req;
-        }
-    } as unknown as http.IncomingMessage;
-    return req;
+    const req = Object.assign(new PassThrough(), {url, method});
+    queueMicrotask(() => req.end(JSON.stringify(body)));
+    return req as unknown as http.IncomingMessage;
 }
 
 test('relay: 非目标路径返回 false 交由后续 handler 处理', async () => {

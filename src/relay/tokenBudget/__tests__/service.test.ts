@@ -192,6 +192,42 @@ test('afterRecv 原子覆盖缓存字段，并把缓存读取计入上下文占�
     assert.equal(snapshot.current.totalInputForBudget + snapshot.current.outputTokens, 462937);
 });
 
+for (const [read, write] of [[900, 0], [0, 300], [900, 300], [0, 0]]) {
+    test(`R12 explicit zero replaces older ordinary input (read=${read}, write=${write})`, () => {
+        const { service } = buildService();
+        const req = { sessionId:'r12', providerId:'p', modelId:'m', requestBodyAtSend:'' };
+        service.afterRecv({...req, usage:{inputTokens:700, outputTokens:12}});
+        service.beforeSend({...req, anthropicBody:'{}'});
+        service.afterRecv({...req, usage:{inputTokens:0, cacheReadInputTokens:read, cacheCreationInputTokens:write, outputTokens:3}});
+        const snap = service.getSnapshot(req.sessionId);
+        assert.equal(snap.current.inputTokens,0); assert.equal(snap.current.totalInputForBudget,read+write);
+        assert.equal(snap.history.at(-1).inputTokens,0); assert.equal(snap.lastSource,'api');
+    });
+}
+
+test('R12 first full cache hit replaces estimate and is API evidence', () => {
+    const { service } = buildService();
+    const req = {sessionId:'r12-estimate',providerId:'p',modelId:'m',requestBodyAtSend:''};
+    service.beforeSend({...req,anthropicBody:JSON.stringify({messages:[{role:'user',content:'estimate fixture'}]})});
+    assert.ok(service.getSnapshot(req.sessionId).current.totalInputForBudget>0);
+    service.afterRecv({...req,usage:{inputTokens:0,cacheReadInputTokens:900}});
+    const snap = service.getSnapshot(req.sessionId);
+    assert.equal(snap.lastSource,'api'); assert.equal(snap.current.totalInputForBudget,900);
+    assert.equal(snap.history.at(-1).outputTokens,undefined);
+});
+
+test('R12 incomplete input does not mix new cache counts with previous input or invent history values', () => {
+    const { service } = buildService();
+    const req = {sessionId:'r12-partial',providerId:'p',modelId:'m',requestBodyAtSend:''};
+    service.afterRecv({...req,usage:{inputTokens:700,cacheReadInputTokens:100,outputTokens:8}});
+    const before = {...service.getSnapshot(req.sessionId).current};
+    service.afterRecv({...req,usage:{cacheReadInputTokens:950,outputTokens:2}});
+    const snap = service.getSnapshot(req.sessionId);
+    assert.deepEqual(snap.current,before); assert.equal(snap.history.at(-1).inputTokens,undefined);
+    assert.equal(snap.history.at(-1).outputTokens,2);
+    service.afterRecv({...req,usage:{}}); assert.deepEqual(snap.current,before);
+});
+
 test('beforeSend 新请求期间保留上一轮统计，等待新 usage 原子覆盖', () => {
     const { service, store } = buildService();
     service.afterRecv({
@@ -350,7 +386,7 @@ test('超阈值请求不再自动触发压缩（压缩只能手动发起）', ()
     assert.equal(compactCalled, 0, '请求/响应两侧都不得自动发 /compact');
 });
 
-test('compactNow 仍可手动触发压缩', () => {
+test('compactNow 仍可手动触发压缩', async () => {
     let compactCalled = 0;
     const { service, store } = buildService({
         contextLength: 200000,
@@ -361,13 +397,13 @@ test('compactNow 仍可手动触发压缩', () => {
         anthropicBody: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] })
     });
 
-    assert.equal(service.compactNow('s1'), true);
+    assert.equal(await service.compactNow('s1'), true);
     assert.equal(compactCalled, 1);
     assert.equal(store.getSession('s1').compact.inProgress, true);
 });
 
 /** 摘要模型与主模型不同也不能改变主窗口、用量或再次触发压缩。 */
-test('摘要请求不污染主窗口和用量，开始/结束事件去重', () => {
+test('摘要请求不污染主窗口和用量，开始/结束事件去重', async () => {
     const events: string[] = [];
     const { service, store } = buildService({ contextLength: 500000, notifier: { notifyCompactionState: (state: { kind: string }) => events.push(state.kind) } });
     service.afterRecv({ sessionId: 's-summary', providerId: 'p1', modelId: 'm', usage: { inputTokens: 400000 }, requestBodyAtSend: '' });
@@ -378,7 +414,7 @@ test('摘要请求不污染主窗口和用量，开始/结束事件去重', () =
     assert.equal(store.getSession('s-summary').contextLimit, 500000);
     assert.equal(store.getSession('s-summary').modelId, 'm');
     assert.equal(store.getSession('s-summary').current.totalInputForBudget, 400000);
-    assert.equal(service.compactNow('s-summary'), false);
+    assert.equal(await service.compactNow('s-summary'), false);
     service.finishNativeCompaction('s-summary', false, '402 insufficient quota');
     service.finishNativeCompaction('s-summary', false, 'duplicate');
     assert.deepEqual(events, ['started', 'failed']);

@@ -116,7 +116,7 @@ function registerDisposables(
         void postChatTaskFlowStatus();
         // 工作流被清空或全部任务完成时，把切到任务流模型的主 CLI 还原回原主模型。
         // updateTaskStatuses 与 clear 都会触发 onDidChange，因此最后一个任务被标记
-        // completed 的那一刻就会还原。
+        // completed 时先检查安全点；仍在运行则由整轮 result / 最后一个 HTTP 回执接续。
         if (!llsTaskService.hasActiveWorkflow() || llsTaskService.isWorkflowCompleted()) {
             void restoreMainModelAfterTaskFlow('workflow-finished');
         }
@@ -180,8 +180,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             void restoreMainModelAfterTaskFlow('activate-compensate');
         }
         await promptEnableBrowserChatToolsIfNeeded();
-        void autoOpenBuiltInChatIfCliConfigured();
-        void getWakeupScheduler()?.restore().catch(error => Logger.warn(`恢复定时唤醒失败：${String(error)}`));
+        const chatPreparation = autoOpenBuiltInChatIfCliConfigured();
+        void getWakeupScheduler()?.restore(chatPreparation).catch(() => Logger.warn('恢复定时唤醒失败。'));
     }
 }
 

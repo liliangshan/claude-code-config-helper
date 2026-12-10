@@ -131,18 +131,21 @@ export function buildCliChildEnv(parent: NodeJS.ProcessEnv, overrides: Record<st
  * 从 CLI 版本行解析稳定版本，兼容 v 前缀、Claude Code 标签和 ANSI 颜色。
  * 不从任意警告中的 Node 等组件版本猜测 CLI 版本，不接管预发布版本。
  * @param output --version 输出。
- * @returns 规范化三段版本；无法唯一确认时未知。
+ * @param allowPrerelease For installation identity only; capability checks retain stable-only semantics.
+ * @returns Normalized CLI release, or undefined if the version cannot be uniquely identified.
  */
-export function parseCliVersion(output: string): string | undefined {
+export function parseCliVersion(output: string, allowPrerelease = false): string | undefined {
     const clean = output.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
     const found = new Set<string>();
     for (const raw of clean.split(/\r?\n/)) {
         const line = raw.trim();
-        const match = /^(?:v)?(\d+\.\d+\.\d+)(?:\s*\(Claude Code\))?$/i.exec(line)
-            ?? /^Claude(?:\s+Code)?(?:\s+version)?\s*[:：]?\s+v?(\d+\.\d+\.\d+)$/i.exec(line);
-        if (match && match[1].split('.').every(value => Number.isSafeInteger(Number(value)))) found.add(match[1]);
+        const match = /^(?:v)?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+(?:\+[0-9A-Za-z.-]+)?)?)(?:\s*\(Claude Code\))?$/i.exec(line)
+            ?? /^Claude(?:\s+Code)?(?:\s+version)?\s*[:：]?\s+v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+(?:\+[0-9A-Za-z.-]+)?)?)$/i.exec(line);
+        if (match && match[1].split(/[-+]/, 1)[0].split('.').every(value => Number.isSafeInteger(Number(value)))) found.add(match[1]);
     }
-    return found.size === 1 ? [...found][0] : undefined;
+    if (found.size !== 1) return undefined;
+    const [version] = found;
+    return allowPrerelease || !/[-+]/.test(version) ? version : undefined;
 }
 
 /** 比较 CLI 版本是否满足已验证能力基线；@param version --version 输出。 */

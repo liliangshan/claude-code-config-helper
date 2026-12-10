@@ -5,6 +5,9 @@
     "newPassword": "新密码",
     "resetSent": "如果该邮箱已注册，我们会发送 6 位验证码，10 分钟内有效。",
     "resetDone": "密码已重置，请使用新密码重新登录。",
+    "passwordRequired": "请输入密码后再登录。",
+    "resetExpired": "验证码已过期。请重新选择“忘记密码”申请新验证码。",
+    "resetLimited": "验证次数已达上限。请稍后重新申请验证码。",
     "resetInvalid": "验证码错误或已失效，请检查验证码或重新申请。"
   },
   "zh-tw": {
@@ -13,6 +16,9 @@
     "newPassword": "新密碼",
     "resetSent": "若此信箱已註冊，我們會寄送六位驗證碼，十分鐘內有效。",
     "resetDone": "密碼已重設，請使用新密碼重新登入。",
+    "passwordRequired": "請輸入密碼後再登入。",
+    "resetExpired": "驗證碼已過期。請重新選擇「忘記密碼」申請新驗證碼。",
+    "resetLimited": "驗證次數已達上限。請稍後重新申請驗證碼。",
     "resetInvalid": "驗證碼錯誤或已失效，請檢查或重新申請。"
   },
   "en": {
@@ -21,6 +27,9 @@
     "newPassword": "New password",
     "resetSent": "If this email is registered, we’ll send a six-digit code valid for 10 minutes.",
     "resetDone": "Password reset. Sign in again with your new password.",
+    "passwordRequired": "Enter your password to sign in.",
+    "resetExpired": "This code has expired. Select Forgot password to request a new one.",
+    "resetLimited": "Too many attempts. Wait before requesting a new code.",
     "resetInvalid": "Incorrect or expired code. Check the code or request a new one."
   },
   "ja": {
@@ -29,6 +38,9 @@
     "newPassword": "新しいパスワード",
     "resetSent": "登録済みのメールアドレスに、10分間有効な6桁のコードを送信します。",
     "resetDone": "再設定しました。新しいパスワードでログインしてください。",
+    "passwordRequired": "パスワードを入力してください。",
+    "resetExpired": "コードの有効期限が切れました。新しいコードをリクエストしてください。",
+    "resetLimited": "試行回数の上限に達しました。しばらくしてから新しいコードをリクエストしてください。",
     "resetInvalid": "コードが正しくないか、有効期限が切れています。"
   },
   "ko": {
@@ -37,6 +49,9 @@
     "newPassword": "새 비밀번호",
     "resetSent": "등록된 이메일이면 10분간 유효한 6자리 코드를 보냅니다.",
     "resetDone": "비밀번호가 변경되었습니다. 새 비밀번호로 로그인하세요.",
+    "passwordRequired": "로그인하려면 비밀번호를 입력하세요.",
+    "resetExpired": "코드가 만료되었습니다. 새 코드를 요청하세요.",
+    "resetLimited": "시도 횟수를 초과했습니다. 잠시 후 새 코드를 요청하세요.",
     "resetInvalid": "코드가 올바르지 않거나 만료되었습니다."
   },
   "fr": {
@@ -45,6 +60,9 @@
     "newPassword": "Nouveau mot de passe",
     "resetSent": "Si cette adresse est enregistrée, un code à six chiffres valable dix minutes sera envoyé.",
     "resetDone": "Mot de passe réinitialisé. Reconnectez-vous avec le nouveau mot de passe.",
+    "passwordRequired": "Saisissez votre mot de passe pour vous connecter.",
+    "resetExpired": "Ce code a expiré. Demandez un nouveau code.",
+    "resetLimited": "Trop de tentatives. Patientez avant de demander un nouveau code.",
     "resetInvalid": "Code incorrect ou expiré. Vérifiez-le ou demandez-en un autre."
   },
   "de": {
@@ -53,6 +71,9 @@
     "newPassword": "Neues Passwort",
     "resetSent": "Ist diese Adresse registriert, senden wir einen sechsstelligen Code, der zehn Minuten gültig ist.",
     "resetDone": "Passwort geändert. Bitte mit dem neuen Passwort anmelden.",
+    "passwordRequired": "Geben Sie Ihr Passwort ein, um sich anzumelden.",
+    "resetExpired": "Der Code ist abgelaufen. Fordern Sie einen neuen Code an.",
+    "resetLimited": "Zu viele Versuche. Warten Sie, bevor Sie einen neuen Code anfordern.",
     "resetInvalid": "Falscher oder abgelaufener Code. Bitte prüfen oder neu anfordern."
   }
 }

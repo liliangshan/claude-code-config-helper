@@ -1,6 +1,6 @@
 /** @file Host-authenticated read-only plan and order panel for Remote Office. */
 import * as vscode from 'vscode';
-import { randomBytes } from 'node:crypto';
+import { createWebviewNonce } from '../views/webviewNonce';
 import { remoteRequest, type Account } from './client';
 import { remoteRouteForURL, remoteRouteURL } from './routes';
 
@@ -90,7 +90,7 @@ export function openSubscriptionPanel(account: Account, language: string, isCurr
   });
   panel.onDidDispose(() => { closed = true; clearTimeout(expiry); messages.dispose(); });
   checkExpiry();
-  const nonce = randomBytes(18).toString('hex');
+  const nonce = createWebviewNonce();
   const labelJSON = JSON.stringify(labels).replace(/</g, '\\u003c');
   const descriptionJSON = JSON.stringify(descriptions[language.toLowerCase()] || descriptions.en).replace(/</g, '\\u003c');
   const localeJSON = JSON.stringify(copy[language.toLowerCase()] ? language : 'en');

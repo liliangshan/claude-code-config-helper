@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import type { ChatMessage, ChatSegment } from '../chat/protocol';
 import type { RequestUsageSummary } from '../relay/requestUsage';
+import { publicProse } from './publicProse';
 import { safeToolResult } from './toolResult';
 import { transcriptToolPaths } from './toolPaths';
 
@@ -86,7 +87,7 @@ export function assistantTranscript(message: ChatMessage, secrets: string[] = []
     const flushText = () => {
         const value = text.join('\n');
         if (value) {
-            const row: ToolTranscriptRecord = { ...metadata, id: recordId(message, 'text', textStart), role: 'assistant', text: value.slice(0, 16000), truncated: value.length > 16000 };
+            const row: ToolTranscriptRecord = { ...metadata, id: recordId(message, 'text', textStart), role: 'assistant', ...publicProse(value, secrets) };
             records.push(row); requests.set(row, textRequest);
         }
         text = [];

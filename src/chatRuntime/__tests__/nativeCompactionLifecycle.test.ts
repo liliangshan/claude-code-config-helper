@@ -46,7 +46,7 @@ test('工具调用 HTTP 空隙不能重启，整轮结束后保留会话应用�
     runtime.setRelayServer({ getActualPort: () => 23456 } as never);
     runtime.setChatViewHost({ postMessage: async (message: Record<string, unknown>) => { messages.push(message); return true; } } as never);
     lifecycle.configureCliLifecycle({
-        ensureRelayServerStarted: async () => 23456, syncClaudeCliModelSettingsSafely: async () => undefined,
+        ensureRelayServerStarted: async () => 23456,
         appendRestartNotice: async () => undefined, getActiveAssistantId: () => undefined, finishActiveAssistantMessage: async () => undefined,
         showChatToast: async () => undefined, clearHttpExpectation() {}, cancelPendingResend() {},
         handleParsedCliEvent: async () => undefined, notifyPermissionDeniedToUser() {}, logMcpInjection() {},
@@ -57,7 +57,7 @@ test('工具调用 HTTP 空隙不能重启，整轮结束后保留会话应用�
         assert.equal(starts, 1);
         route.noteCliTurn(1);
         route.setRelayRouteBusy('normal', true, 'probe');
-        route.setRelayRouteBusy('normal', false, 'tool gap');
+        route.setRelayRouteBusy('normal', false, 'probe');
         assert.equal(route.isAnyRouteBusy(), true);
         enabled = false;
         stub.values.claudeCodeConfigHelper['chat.autoCompact.enabled'] = false;
@@ -101,12 +101,56 @@ test('工具调用 HTTP 空隙不能重启，整轮结束后保留会话应用�
     }
 });
 
+/** A real adapter subscription serializes output around an asynchronous patch, without waiting for a permission decision. */
+test('main output queue preserves final ordering without holding a result behind a permission modal', async () => {
+    const old = { ...route.routes.normal }, calls: string[] = [];
+    const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+    let releasePatch!: () => void, releaseModal!: () => void;
+    const patch = new Promise<void>(resolve => { releasePatch = resolve; });
+    const modal = new Promise<void>(resolve => { releaseModal = resolve; });
+    route.routes.normal.process = { onChunk:()=>({dispose(){}}), onExit:()=>({dispose(){}}) } as never;
+    lifecycle.configureCliLifecycle({handleParsedCliEvent: async (event: import('../../chat/cli/cliAdapter').ParsedCliEvent) => {
+        if (event.type === 'segments') { calls.push('patch'); await patch; calls.push('applied'); }
+        if (event.type === 'tool/permissionRequest') { calls.push('ask'); await modal; calls.push('answered'); }
+        if (event.type === 'done') calls.push('result');
+    }} as never);
+    try {
+        lifecycle.rebuildNormalAdapter(); const adapter = route.routes.normal.adapter as any;
+        adapter.emitParsed({type:'segments',segments:[]});
+        adapter.emitParsed({type:'tool/permissionRequest',requestId:'fixture'});
+        adapter.emitParsed({type:'done',turnFinished:true});
+        await tick(); assert.deepEqual(calls,['patch']);
+        releasePatch(); await tick(); assert.deepEqual(calls,['patch','applied','ask','result']);
+        releaseModal(); await tick(); assert.equal(calls.at(-1),'answered');
+    } finally {releasePatch(); releaseModal();route.routes.normal.adapterSubscription?.dispose();route.routes.normal.adapter?.dispose();Object.assign(route.routes.normal,old);}
+});
+
+/** Deactivation must not drop the last process handle while exit is unconfirmed, even if a sibling close fails. */
+test('shutdown waits for every owned child and retains an unconfirmed handle', async () => {
+    const {closeRouteProcesses} = await import('../../activation/shutdown');
+    const oldNormal = route.routes.normal.process, oldFlow = route.routes.taskFlow.process;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const pending = {close: () => gate}, failed = {close: async () => {throw Error('stop failed');}};
+    route.routes.normal.process = pending as never; route.routes.taskFlow.process = failed as never;
+    try {
+        let settled = false;
+        const check = assert.rejects(closeRouteProcesses(), /未能确认/).then(() => { settled = true; });
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(settled, false); assert.equal(route.routes.normal.process, pending);
+        release(); await check;
+        assert.equal(route.routes.normal.process, undefined); assert.equal(route.routes.taskFlow.process, failed);
+    } finally {release(); route.routes.normal.process = oldNormal; route.routes.taskFlow.process = oldFlow;}
+});
+
 /** Reject expired clicks; only the owned process exit clears the active generation. */
 test('main stop keeps the running button until the owned process exits', async () => {
     const previous = { ...route.routes.normal };
     let stops = 0, done = false, release!: () => void, entered!: () => void;
     const stopping = new Promise<void>(resolve => { entered = resolve; });
     const exit = new Promise<void>(resolve => { release = resolve; });
+    // Install this test's own lifecycle callbacks rather than depending on a preceding test's setup.
+    lifecycle.configureCliLifecycle({clearHttpExpectation() {}, getActiveAssistantId: () => 'fixture-reply', finishActiveAssistantMessage: async () => {}} as never);
     route.routes.normal.process = { isRunning: () => true, stop: async () => { stops++; entered(); await exit; } } as never;
     try {
         route.noteCliTurn(1);

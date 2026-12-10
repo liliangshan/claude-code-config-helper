@@ -7,17 +7,16 @@
         var deferred = new Map();
         var sequence = 0;
         var menu = null;
-        var contextText = '';
-        var rightClickText = '';
-        /** Snapshot selected message text before a secondary-button press can collapse the DOM selection. */
+        var press = null;
+        /** Capture once per secondary gesture, never again in its compatibility mousedown. */
         function captureRightClick(event) {
-            rightClickText = '';
+            press = null;
             if (event.button !== 2 || editable(event.target) || !root || !root.contains(event.target)) return;
-            rightClickText = selectedText();
-            if (rightClickText) event.preventDefault();
+            var text = selectedText();
+            if (text) { press = { target: event.target, text: text }; event.preventDefault(); }
         }
-        document.addEventListener('pointerdown', captureRightClick, true);
-        document.addEventListener('mousedown', captureRightClick, true);
+        document.addEventListener(window.PointerEvent ? 'pointerdown' : 'mousedown', captureRightClick, true);
+        document.addEventListener('pointercancel', function () { press = null; }, true);
         /** Return only a live selection wholly inside the message list. */
         function selectedText() {
             var selection = window.getSelection();
@@ -46,7 +45,7 @@
         }
         /** Close our menu, without moving focus to the chat composer. */
         function closeMenu() {
-            if (menu) menu.remove(); menu = null; contextText = ''; flush();
+            if (menu) menu.remove(); menu = null; flush();
         }
         /** Render copy errors locally without claiming success or logging selected text. */
         function failed() {
@@ -76,14 +75,21 @@
             event.preventDefault(); void write(text).catch(failed);
         }, true);
         document.addEventListener('contextmenu', function (event) {
+            var captured = press;
+            press = null;
             if (editable(event.target) || !root || !root.contains(event.target)) return;
-            var text = selectedText() || rightClickText; rightClickText = ''; if (!text) return;
-            event.preventDefault(); event.stopPropagation(); closeMenu(); contextText = text;
+            var text = event.button === 2 && captured && captured.target === event.target ? captured.text : selectedText();
+            if (!text) { closeMenu(); return; }
+            event.preventDefault(); event.stopPropagation(); closeMenu();
             menu = document.createElement('div'); menu.className = 'chat-copy-menu'; menu.setAttribute('role', 'menu');
             var button = document.createElement('button'); button.type = 'button'; button.setAttribute('role', 'menuitem'); button.textContent = label('copy');
             button.addEventListener('mousedown', function (down) { down.preventDefault(); });
-            var copyText = text;
-            button.addEventListener('click', function () { void write(copyText).then(closeMenu).catch(failed); });
+            var owner = menu;
+            button.addEventListener('click', function () {
+                if (menu !== owner || button.disabled) return;
+                button.disabled = true;
+                void write(text).then(function () { if (menu === owner) closeMenu(); }, function () { if (menu === owner) failed(); });
+            });
             menu.appendChild(button); document.body.appendChild(menu);
             menu.style.left = Math.max(0, Math.min(event.clientX, window.innerWidth - menu.offsetWidth)) + 'px';
             menu.style.top = Math.max(0, Math.min(event.clientY, window.innerHeight - menu.offsetHeight)) + 'px';
@@ -93,7 +99,7 @@
             if (menu && !menu.contains(event.target)) closeMenu();
         });
         document.addEventListener('selectionchange', flush);
-        window.addEventListener('blur', closeMenu);
+        window.addEventListener('blur', function () { press = null; closeMenu(); });
         return {
             write: write,
             selectedText: selectedText,
@@ -110,7 +116,7 @@
                 return false;
             },
             /** Clear pending DOM callbacks when a different conversation replaces history. */
-            reset: function () { deferred.clear(); rightClickText = ''; closeMenu(); }
+            reset: function () { deferred.clear(); press = null; closeMenu(); }
         };
     };
 })();

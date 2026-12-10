@@ -233,17 +233,13 @@ export type WebviewMessage =
     | { type: 'updateUiLanguage'; payload: AppLanguage }
     | { type: 'updateTaskFlowBypassPermissions'; payload: boolean }
     | { type: 'setCurrentModel'; payload: CurrentModelSelection | null }
-    | {
-          type: 'saveProviders';
-          payload:
-              | ProviderConfigWithoutSecrets[]
-              | {
-                    providers: ProviderConfigWithoutSecrets[];
-                    providerApiKeys?: Record<string, string>;
-                };
-      }
-    /** Save the provider editor only; unlike bulk model edits this can trigger model discovery. */
-    | { type: 'saveProvider'; payload: { provider: ProviderConfigWithoutSecrets; apiKey?: string } }
+    | { type: 'setProviderEnabled'; payload: { providerId: string; enabled: boolean } }
+    | { type: 'setModelEnabled'; payload: { providerId: string; modelId: string; enabled: boolean } }
+    | { type: 'deleteProvider'; submissionId: string; payload: { providerId: string; expectedRevision: number } }
+    | { type: 'deleteModel'; payload: { providerId: string; modelId: string } }
+    | { type: 'saveModel'; submissionId: string; payload: { providerId: string; model: ModelConfig; create: boolean; original?: ModelConfig } }
+    /** Connection fields only; catalog edits never submit a provider-list snapshot. */
+    | { type: 'saveProvider'; submissionId?: string; payload: { provider: ProviderConfigWithoutSecrets; apiKey?: string; original?: Partial<ProviderConfigWithoutSecrets> } }
     | { type: 'fetchProviderModels'; payload: { providerId: string } }
     | { type: 'showInfo'; payload: { message: string } }
     | { type: 'openUrl'; payload: { url: string } };
@@ -258,6 +254,7 @@ export interface AdItem {
 
 /** 扩展宿主发给 Webview 的消息。 */
 export type ExtensionMessage =
+    | { type: 'config/saveReceipt'; submissionId: string; ok: boolean }
     | { type: 'state'; payload: ConfigViewState }
     | { type: 'providerFetch'; payload: { id:string; revision:number; phase:'loading'|'failed'|'updated'; saved:boolean; detail?:string; count?:number; at?:number } }
     | { type: 'toast'; payload: { level: ToastLevel; message: string } }

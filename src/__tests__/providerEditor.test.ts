@@ -8,6 +8,8 @@ import { installVscodeStub } from '../chat/__tests__/testUtils/vscodeStub';
 import type { ProviderConfigWithoutSecrets } from '../types';
 
 installVscodeStub({ values: {} });
+// Make the command API visible before the TypeScript namespace import captures stub keys.
+require('vscode').commands = { executeCommand: async () => undefined };
 const { ConfigManager } = require('../configManager') as typeof import('../configManager');
 const { ConfigWebviewController } = require('../views/configView') as typeof import('../views/configView');
 
@@ -93,4 +95,30 @@ test('normalization preserves explicit auth choices and supplies missing protoco
             for(const authMode of ['none','api_key','auth_token'] as const){await f.manager.saveProvider({...f.provider,apiType,authMode});assert.equal(f.manager.getProvider('fixture')?.authMode,authMode);}
         }
     } finally {f.manager.dispose();}
+});
+
+/** Exercise the real setting action, with reload replaced by a counter. */
+test('changed models reload only on opt-in after setup',async t=>{
+    const vscode=require('vscode'), setup=require('../setup/entry'); let enabled=false,completed=false,reloads=0;
+    const manager={getCurrentModel:()=>({providerId:'p',modelId:'old'}),setCurrentModel:async()=>{}};
+    const view=Object.assign(Object.create(ConfigWebviewController.prototype),{manager,postToast(){}});
+    t.mock.method(setup,'setupSnapshot',()=>({completed}));t.mock.method(vscode.workspace,'getConfiguration',()=>({get:()=>enabled}));
+    vscode.commands={executeCommand:async()=>{reloads++;}};
+    const change=(id:string)=>view.handleMessage({type:'setCurrentModel',payload:{providerId:'p',modelId:id}});
+    await change('new'); completed=true;await change('new');enabled=true;await change('old');assert.equal(reloads,0);
+    await change('new');assert.equal(reloads,1);
+});
+
+/** Portable configs cannot transport arbitrary header values or redirect an existing local credential. */
+test('portable export omits headers, restores locally held values only for their endpoint', async () => {
+    const a=fixture(),b=fixture();
+    try {
+        await a.manager.saveProvider({...a.provider,customHeaders:[{key:'X-Internal',value:'fixture-private-marker'}],baseUrl:'https://first.invalid/v1?q=fixture-private-marker'},'fixture-local-key');
+        const exported=a.manager.exportConfig();assert.doesNotMatch(JSON.stringify(exported),/fixture-private-marker|fixture-local-key/);
+        await b.manager.importConfig(exported);assert.equal(b.manager.getProvider('fixture')?.hasApiKey,false);
+        await a.manager.importConfig(exported);assert.equal(a.manager.getProvider('fixture')?.customHeaders[0].value,'fixture-private-marker');
+        assert.equal(a.manager.getProvider('fixture')?.hasApiKey,true);
+        exported.providers[0].baseUrl='https://other.invalid';await assert.rejects(a.manager.importConfig(exported),/导入未应用/);
+        assert.equal(a.manager.getProvider('fixture')?.baseUrl,'https://first.invalid/v1?q=fixture-private-marker');
+    } finally {a.manager.dispose();b.manager.dispose();}
 });

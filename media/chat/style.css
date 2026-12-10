@@ -247,7 +247,10 @@ select:focus-visible {
     border: 1px solid var(--lls-border, rgba(255, 255, 255, 0.12));
     border-radius: 8px;
     padding: 16px;
-    min-width: 280px;
+    box-sizing: border-box;
+    width: 280px;
+    max-width: calc(100% - 24px);
+    min-width: 0;
     background: var(--lls-bg-elevated, var(--vscode-editorWidget-background));
     color: var(--lls-fg, var(--vscode-foreground));
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
@@ -258,6 +261,7 @@ select:focus-visible {
 }
 
 .session-title-dialog__label {
+    display: block;
     font-size: var(--lls-font-sm);
     font-weight: 600;
     margin-bottom: 8px;
@@ -281,6 +285,7 @@ select:focus-visible {
 
 .session-title-dialog__actions {
     display: flex;
+    flex-wrap: wrap;
     justify-content: flex-end;
     gap: 8px;
     margin-top: 12px;
@@ -463,7 +468,7 @@ select:focus-visible {
     padding: var(--lls-space-1) var(--lls-space-3);
     border: 1px solid color-mix(in srgb, var(--lls-accent) 45%, transparent);
     border-radius: var(--lls-radius-pill);
-    color: var(--lls-accent);
+    color: var(--vscode-textLink-foreground, var(--lls-fg));
     font-size: var(--lls-font-sm);
     text-decoration: none;
     transition: background var(--lls-transition-fast), color var(--lls-transition-fast);
@@ -653,6 +658,10 @@ select:focus-visible {
 
 /* Claude 原生 TodoWrite footer 面板：独立于 CC 任务流 Todo 面板，可同时显示 */
 .claudeTodoPanel_07S1Yg {
+    display: flex;
+    flex-direction: column;
+    max-height: 40vh;
+    min-height: 0;
     width: 100%;
     margin-bottom: var(--lls-space-2);
     border: 1px solid var(--lls-border);
@@ -712,6 +721,9 @@ select:focus-visible {
 }
 
 .claudeTodoList_07S1Yg {
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -899,7 +911,7 @@ select:focus-visible {
 }
 
 .userMessageResendIcon_07S1Yg--send {
-    color: var(--lls-accent);
+    color: var(--vscode-textLink-foreground, var(--lls-fg));
 }
 
 /*
@@ -1118,7 +1130,7 @@ select:focus-visible {
     padding: 0 5px;
     border-radius: var(--lls-radius-pill);
     background: color-mix(in srgb, var(--lls-accent) 16%, transparent);
-    color: var(--lls-accent);
+    color: var(--vscode-textLink-foreground, var(--lls-fg));
     font-size: var(--lls-font-xs);
     font-weight: 700;
     line-height: 20px;
@@ -1578,7 +1590,7 @@ select:focus-visible {
     border: 1px solid color-mix(in srgb, var(--lls-accent) 34%, var(--lls-border));
     border-radius: var(--lls-radius-sm);
     background: color-mix(in srgb, var(--lls-accent) 10%, transparent);
-    color: var(--lls-accent);
+    color: var(--vscode-textLink-foreground, var(--lls-fg));
     text-decoration: none;
     font-family: var(--lls-mono);
     font-size: var(--lls-font-sm);
@@ -1600,7 +1612,7 @@ select:focus-visible {
 .toolFileLink_ZUQaOA:hover {
     background: color-mix(in srgb, var(--lls-accent) 18%, transparent);
     border-color: var(--lls-accent);
-    color: var(--lls-accent-hover);
+    color: var(--vscode-textLink-activeForeground, var(--lls-fg));
     text-decoration: underline;
 }
 
@@ -1988,8 +2000,28 @@ select:focus-visible {
     color: var(--lls-fg);
 }
 
+/* Share the space above the composer. Scroll only the lists, not the entire footer or its popovers. */
+.chat-input:has(.taskFlowTodoPanel_07S1Yg, .claudeTodoPanel_07S1Yg, .attachment-pill) {
+    display: flex;
+    flex-direction: column;
+    max-height: 75vh;
+}
+.chat-input > .composer-box,
+.chat-input > .composer-shortcut-bar,
+.taskFlowTodoHeader_07S1Yg,
+.claudeTodoHeader_07S1Yg,
+.context-panel__header { flex-shrink: 0; }
+/* When collapsed the intrinsic height is just the header. It must remain clickable
+   even while an expanded sibling is using the flexible list space. */
+.chat-input > [data-collapsed='true'] { flex-shrink: 0; }
+.taskFlowTodoList_07S1Yg, .claudeTodoList_07S1Yg { max-height: 40vh; }
+.chat-input > .context-panel { display: flex; flex-direction: column; min-height: 0; }
+
 /* 附件 chip */
 .attachment-bar {
+    max-height: 20vh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
@@ -2090,117 +2122,44 @@ select:focus-visible {
     box-shadow: 0 0 0 1px var(--lls-border-strong);
 }
 
-/*
- * 输入框运行中动画 —— "border beam / 彗星沿边框跑"。
- *
- * 实现思路完全对齐 VS Code 官方 Chat 输入框：
- *   - 容器保留灰色 border 作为底环；
- *   - `::before` 是一个圆锥渐变 (conic-gradient)，只有 ~40deg 角度范围内
- *     有亮蓝色，其余 360deg 为完全透明；
- *   - 通过 `-webkit-mask: content-box` + `mask-composite: exclude` 把
- *     conic 裁成只显示在 1px 边框宽度的"环"上；
- *   - 用 `@property --lls-input-anim-angle` 注册成 angle 类型，浏览器才能
- *     在 keyframes 之间平滑插值角度；
- *   - keyframes 仅修改 conic 的起始角 (`from var(--lls-input-anim-angle)`)，
- *     伪元素本身不旋转，所以视觉上就是"一颗彗星沿圆角矩形边框跑"，不会
- *     出现"中间一条线在转"的错觉；
- *   - `::after` 用同一思路 + `filter: blur()` 做光晕，跟着彗星头一起走。
- *
- * 停止时由 main.js 移除 .composer-box--running 类，伪元素自动隐藏。
- */
-@property --lls-input-anim-angle {
-    syntax: '<angle>';
-    inherits: false;
-    initial-value: 135deg;
+/* Keep the rounded border mask stationary. Only the prepainted beam rotates; neither the
+   gradient stops nor a blur filter need to be repainted for each animation frame. */
+.composer-running-ring { display: none; }
+
+.composer-box--running { overflow: visible; }
+
+.composer-box--running > .composer-running-ring {
+    display: block;
+    position: absolute;
+    inset: -1px;
+    padding: 1px;
+    border-radius: inherit;
+    overflow: hidden;
+    container-type: size;
+    mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    mask-composite: exclude;
+    pointer-events: none;
+}
+
+.composer-box--running > .composer-running-ring::before {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    /* Cover all four corners during rotation, including a tall multiline composer. */
+    width: calc(142cqmax + 4px);
+    aspect-ratio: 1;
+    background: conic-gradient(from 135deg, transparent 0deg,
+        color-mix(in srgb, var(--lls-info) 92%, transparent) 18deg,
+        color-mix(in srgb, var(--lls-info) 70%, transparent) 32deg,
+        color-mix(in srgb, var(--lls-info) 36%, transparent) 52deg, transparent 90deg);
+    translate: -50% -50%;
+    animation: lls-input-working-border-spin 2.2s linear infinite;
 }
 
 @keyframes lls-input-working-border-spin {
-    from { --lls-input-anim-angle: 135deg; }
-    to   { --lls-input-anim-angle: 495deg; }
-}
-
-.composer-box--running {
-    border-color: var(--lls-border);
-    box-shadow: none;
-    /* 彗星环依赖 ::before/::after 绝对定位到边框区，必须允许溢出在 1px 边外。 */
-    overflow: visible;
-}
-
-/* 运行中即使 focus 也保持彗星环显示：覆盖 :focus-within 的边框/阴影，
-   并去掉内部 textarea 的 focus 轮廓，避免视觉上盖掉边框动画。 */
-.composer-box--running:focus-within {
-    border-color: var(--lls-border);
-    box-shadow: none;
-}
-
-.composer-box--running textarea:focus,
-.composer-box--running textarea:focus-visible {
-    outline: none;
-}
-
-/* 彗星头：贴在边框上的细亮蓝色弧。 */
-.composer-box--running::before {
-    content: '';
-    position: absolute;
-    inset: -1px;
-    border-radius: inherit;
-    padding: 1px;
-    background: conic-gradient(
-        from var(--lls-input-anim-angle),
-        transparent 0deg,
-        color-mix(in srgb, var(--lls-info) 92%, transparent) 18deg,
-        color-mix(in srgb, var(--lls-info) 70%, transparent) 32deg,
-        color-mix(in srgb, var(--lls-info) 36%, transparent) 52deg,
-        transparent 90deg,
-        transparent 360deg
-    );
-    -webkit-mask:
-        linear-gradient(#000 0 0) content-box,
-        linear-gradient(#000 0 0);
-    mask:
-        linear-gradient(#000 0 0) content-box,
-        linear-gradient(#000 0 0);
-    -webkit-mask-composite: xor;
-    mask-composite: exclude;
-    pointer-events: none;
-    opacity: 1;
-    animation: lls-input-working-border-spin 2.2s linear infinite;
-    z-index: 2;
-}
-
-/* 彗星光晕：更宽 + 模糊，跟随彗星头一起走（共用同一角度变量）。 */
-.composer-box--running::after {
-    content: '';
-    position: absolute;
-    inset: -2px;
-    border-radius: inherit;
-    padding: 2px;
-    background: conic-gradient(
-        from var(--lls-input-anim-angle),
-        transparent 0deg,
-        color-mix(in srgb, var(--lls-info) 55%, transparent) 22deg,
-        color-mix(in srgb, var(--lls-info) 28%, transparent) 50deg,
-        transparent 90deg,
-        transparent 360deg
-    );
-    -webkit-mask:
-        linear-gradient(#000 0 0) content-box,
-        linear-gradient(#000 0 0);
-    mask:
-        linear-gradient(#000 0 0) content-box,
-        linear-gradient(#000 0 0);
-    -webkit-mask-composite: xor;
-    mask-composite: exclude;
-    filter: blur(1.5px);
-    pointer-events: none;
-    opacity: 1;
-    animation: lls-input-working-border-spin 2.2s linear infinite;
-    z-index: 1;
-}
-
-.composer-box--running > * {
-    position: relative;
-    z-index: 3;
+    from { transform: rotate(0turn); }
+    to { transform: rotate(1turn); }
 }
 
 /* 输入框下方快捷入口：由 main.js 动态插入，不写死在 index.html 中 */
@@ -2743,8 +2702,7 @@ select[data-role="permission-mode-select"]:disabled {
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .composer-box--running::before,
-    .composer-box--running::after {
+    .composer-box--running > .composer-running-ring::before {
         animation: none;
     }
 }
@@ -2752,15 +2710,15 @@ select[data-role="permission-mode-select"]:disabled {
 /* ---------------------------------------------------------------------------
  * 12. 高对比度主题适配（用户开启 VS Code 高对比度模式时）
  * --------------------------------------------------------------------------- */
-body.vscode-high-contrast .userMessage_07S1Yg,
-body.vscode-high-contrast .root_ZUQaOA,
-body.vscode-high-contrast .root_-a7MRw,
-body.vscode-high-contrast .composer-box,
-body.vscode-high-contrast .context-panel {
+:is(body.vscode-high-contrast, body.vscode-high-contrast-light) .userMessage_07S1Yg,
+:is(body.vscode-high-contrast, body.vscode-high-contrast-light) .root_ZUQaOA,
+:is(body.vscode-high-contrast, body.vscode-high-contrast-light) .root_-a7MRw,
+:is(body.vscode-high-contrast, body.vscode-high-contrast-light) .composer-box,
+:is(body.vscode-high-contrast, body.vscode-high-contrast-light) .context-panel {
     border-width: 2px;
 }
 
-body.vscode-high-contrast .send-button {
+:is(body.vscode-high-contrast, body.vscode-high-contrast-light) .send-button {
     border: 1px solid var(--lls-accent-fg);
 }
 
@@ -2872,7 +2830,7 @@ body.vscode-high-contrast .send-button {
     align-items: center;
     padding: 2px 8px;
     background: color-mix(in srgb, var(--lls-accent) 18%, transparent);
-    color: var(--lls-accent);
+    color: var(--vscode-textLink-foreground, var(--lls-fg));
     border-radius: var(--lls-radius-pill);
     font-size: var(--lls-font-xs);
     font-weight: 600;
@@ -2926,18 +2884,15 @@ body.vscode-high-contrast .send-button {
     box-shadow: 0 0 0 1px var(--lls-accent);
 }
 
-.ask-modal__option.is-selected::after {
-    content: '✓';
-    position: absolute;
-}
-
-.ask-modal__option {
-    position: relative;
+.ask-modal__option-label,
+.ask-modal__option-desc {
+    overflow-wrap: anywhere;
+    min-width: 0;
 }
 
 .ask-modal__option.is-selected .ask-modal__option-label::after {
     content: ' ✓';
-    color: var(--lls-accent);
+    color: var(--vscode-textLink-foreground, var(--lls-fg));
     font-weight: 700;
 }
 
@@ -3046,9 +3001,9 @@ body.vscode-high-contrast .send-button {
 }
 
 /* 高对比度主题下加粗边框 */
-body.vscode-high-contrast .ask-modal,
-body.vscode-high-contrast .ask-modal__option,
-body.vscode-high-contrast .ask-modal__custom-input {
+:is(body.vscode-high-contrast, body.vscode-high-contrast-light) .ask-modal,
+:is(body.vscode-high-contrast, body.vscode-high-contrast-light) .ask-modal__option,
+:is(body.vscode-high-contrast, body.vscode-high-contrast-light) .ask-modal__custom-input {
     border-width: 2px;
 }
 

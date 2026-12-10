@@ -28,7 +28,48 @@ test('existing CLI/model do not bypass missing explicit setup completion', () =>
     assert.equal(isSetupComplete(true, state, 'ssh:linux:x64'), false);
     assert.equal(isSetupComplete(true, state, state.environmentId), true);
     assert.equal(compareVersions('2.1.311', '2.1.302'), 1);
-    assert.throws(() => compareVersions('latest', '2.1.1'));
+    assert.equal(compareVersions('latest', '2.1.1'), undefined);
+});
+
+test('R18 update comparison distinguishes unordered versions from stable equality', () => {
+    for (const local of ['2.1.311-rc.1','9.0.0-beta.2','nightly','2.1','9007199254740993.0.0']) {
+        assert.equal(compareVersions('2.1.311',local),undefined);
+    }
+    assert.equal(compareVersions('2.1.311','2.1.311'),0);
+});
+
+/** Inert files and a fake download/verification boundary; never execute a pre-existing candidate. */
+test('R18 reuse matches verified release bytes and rejects a changed same-name binary',async t=>{
+    const root=await fs.mkdtemp(path.join(os.tmpdir(),'r18-reuse-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
+    const bytes=archive(); const release={version:'2.1.311',packageName:'@anthropic-ai/claude-code-darwin-arm64',url:'https://registry.npmjs.org/fixture.tgz',integrity:'sha512-'+createHash('sha512').update(bytes).digest('base64')};
+    let fetches=0,probes=0;const deps={download:async()=>{fetches++;return bytes;},verify:async()=>{probes++;return release.version;}};
+    const receipts=new Map<string,string>();const storage={get:(k:string)=>receipts.get(k),update:async(k:string,v:string)=>{receipts.set(k,v);}};
+    const install=()=>new CliInstaller(deps,storage).install(release,root,new AbortController().signal,()=>{});
+    const first=await install();const stat=await fs.stat(first);assert.equal(await install(),first);
+    assert.equal(fetches,1);assert.equal((await fs.stat(first)).ino,stat.ino);assert.equal(probes,1);
+    await fs.writeFile(first,'damaged fixture');await assert.rejects(install(),/existing.*(match|integrity|verification)/i);
+    assert.equal(fetches,1);assert.equal(probes,1);assert.equal(await fs.readFile(first,'utf8'),'damaged fixture');
+    assert.deepEqual(await fs.readdir(root),['claude-2.1.311']);
+});
+
+test('R18 unknown same-name files are compared with independently verified archive bytes, not executed or overwritten',async t=>{
+    const root=await fs.mkdtemp(path.join(os.tmpdir(),'r18-legacy-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
+    const bytes=archive(),version='2.1.311';const release={version,packageName:'@anthropic-ai/claude-code-darwin-arm64',url:'https://registry.npmjs.org/fixture.tgz',integrity:'sha512-'+createHash('sha512').update(bytes).digest('base64')};
+    const file=path.join(root,`claude-${version}`);await fs.writeFile(file,'unverified bytes',{mode:0o700});
+    let probes=0;const installer=new CliInstaller({download:async()=>bytes,verify:async candidate=>{
+        assert.notEqual(await fs.realpath(candidate),await fs.realpath(file));probes++;return version;
+    }});
+    await assert.rejects(installer.install(release,root,new AbortController().signal,()=>{}),/does not match.*different installation directory/i);
+    assert.equal(probes,1);assert.equal(await fs.readFile(file,'utf8'),'unverified bytes');
+    assert.deepEqual(await fs.readdir(root),[`claude-${version}`]);
+});
+
+test('R18 an occupied directory is not executed, downloaded over, or removed',async t=>{
+    const root=await fs.mkdtemp(path.join(os.tmpdir(),'r18-occupied-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
+    const file=path.join(root,'claude-2.1.311');await fs.mkdir(file);
+    const installer=new CliInstaller({download:async()=>assert.fail('unexpected download'),verify:async()=>assert.fail('unexpected probe')});
+    await assert.rejects(installer.install({version:'2.1.311',packageName:'@anthropic-ai/claude-code-darwin-arm64',url:'https://registry.npmjs.org/fixture.tgz',integrity:'unused'},root,new AbortController().signal,()=>{}),/different installation directory/i);
+    assert.equal((await fs.lstat(file)).isDirectory(),true);
 });
 
 test('platform mapping handles musl and rejects unknown architectures', () => {
@@ -62,7 +103,8 @@ test('installer promotes only verified payload and preserves external files on f
         const installed = await good.install(release, root, new AbortController().signal, () => {});
         assert.equal(installed, path.join(await fs.realpath(root), 'claude-2.1.311'));
         assert.equal(await fs.readFile(installed, 'utf8'), 'synthetic binary');
-        await assert.rejects(good.install(release, root, new AbortController().signal, () => {}), /already exists/);
+        assert.equal(await good.install(release, root, new AbortController().signal, () => {}), installed,
+            'Legacy installs without a receipt can be verified against the approved archive and reused');
         assert.equal(await fs.readFile(installed, 'utf8'), 'synthetic binary', 'Existing executable is never overwritten');
         const nextInstaller = new CliInstaller({ download: async () => bytes, verify: async () => '2.1.312' });
         const newer = await nextInstaller.install({ ...release, version: '2.1.312' }, root, new AbortController().signal, () => {});

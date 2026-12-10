@@ -97,6 +97,19 @@
     }
 }).forEach(([lang,labels])=>Object.assign(translations[lang],labels));
 
+    const draftLabels = {
+        en: ['Removal pending · not saved', 'Undo removal', 'Unavailable', 'Choose a provider and model', 'Save failed. Your input is still here; correct the issue and retry.'],
+        'zh-cn': ['待移除 · 尚未保存', '撤销移除', '不可用', '请选择提供商和模型', '保存失败。输入已保留，请处理提示的问题后重试。'],
+        'zh-tw': ['待移除 · 尚未儲存', '復原移除', '無法使用', '請選擇供應商和模型', '儲存失敗。輸入已保留，請處理提示的問題後再試。'],
+        ja: ['削除予定 · 未保存', '削除を取り消す', '利用不可', 'プロバイダーとモデルを選択', '保存できませんでした。入力は保持されています。問題を解決して再試行してください。'],
+        ko: ['삭제 예정 · 저장 전', '삭제 취소', '사용할 수 없음', '제공자 및 모델 선택', '저장하지 못했습니다. 입력은 유지됩니다. 문제를 해결한 후 다시 시도하세요.'],
+        fr: ['Suppression prévue · non enregistrée', 'Annuler la suppression', 'Indisponible', 'Choisissez un fournisseur et un modèle', 'Échec de l’enregistrement. Votre saisie est conservée. Corrigez le problème et réessayez.'],
+        de: ['Entfernung vorgemerkt · nicht gespeichert', 'Entfernen rückgängig machen', 'Nicht verfügbar', 'Anbieter und Modell auswählen', 'Speichern fehlgeschlagen. Die Eingaben bleiben erhalten. Beheben Sie das Problem und versuchen Sie es erneut.']
+    };
+    const draftKeys = ['keyPending','undoRemove','unavailable','chooseModel','saveFailed'];
+    keys.push(...draftKeys);
+    Object.entries(draftLabels).forEach(([lang, values]) => draftKeys.forEach((key, index) => { translations[lang][key] = values[index]; }));
+
     /** Install isolated image UI using the existing acquired VS Code API, never acquiring another instance. */
     window.createImageGenerationUi = function (post) {
         let language = 'en', state, draftRevision = 0, openingId = '', operationId = '', tasksId = '', scopeId = '', tasks = [];
@@ -137,15 +150,16 @@
         const reload = button('refresh', enableRow, load, 'image-picker__reload'); reload.textContent = '↻';
         const summary = document.createElement('div'); summary.className = 'image-picker__summary'; enableRow.after(summary);
         const lines = Array.from({length:3},()=>{const line=document.createElement('div');summary.append(line);return line;});
-        let localCheck = 'unchecked', checking = false, checkedDraft = 0, draftEdits = 0, taskReadFailed = false, imageOpenId = '';
+        let localCheck = 'unchecked', checkDetail = '', checking = false, checkedDraft = 0, draftEdits = 0, taskReadFailed = false, imageOpenId = '';
+        lines[1].setAttribute('role', 'status');
         /** Separate saved enablement, an explicit local check of this draft, and actual conversation history. */
         function renderHealth() {
             lines[0].textContent = t(!state ? 'notConfigured' : state.config.enabled ? 'toolsOn' : 'disabled');
-            lines[1].textContent = t('localCheck') + ': ' + t(localCheck);
+            lines[1].textContent = [t('localCheck') + ': ' + t(localCheck), checkDetail].filter(Boolean).join(' · ');
             lines[2].textContent = t('lastImageTask') + ': ' + t(taskReadFailed ? 'error' : tasksId ? 'readingTasks' : tasks[0]?.status || 'notVerified');
         }
         /** A check of an old draft says nothing about newly edited settings. */
-        function invalidateCheck(){ draftEdits++; localCheck='unchecked'; renderHealth(); }
+        function invalidateCheck(){ draftEdits++; localCheck='unchecked'; checkDetail=''; renderHealth(); }
         form.addEventListener('input',invalidateCheck);
         const connection = document.createElement('section'); connection.className = 'image-picker__connection'; body.append(connection);
         label('h3', 'source', connection, 'image-picker__section-title');
@@ -197,25 +211,44 @@
         function source() { return providerRadio.checked ? 'provider' : 'custom'; }
         /** Reflect explicit credential removal without erasing the stored key until save succeeds. */
         function updateKey() {
-            keyStatus.textContent = t(state?.hasApiKey && !deleteKey ? 'keySaved' : 'keyEmpty');
+            keyStatus.textContent = t(deleteKey ? 'keyPending' : state?.hasApiKey ? 'keySaved' : 'keyEmpty');
             removeKey.hidden = !state?.hasApiKey; removeKey.setAttribute('aria-pressed', String(deleteKey));
-            fields.apiKey.disabled = deleteKey || fields.noAuth.checked; fields.apiKey.placeholder = t(state?.hasApiKey && !deleteKey ? 'keySaved' : 'keyEmpty');
+            removeKey.textContent = t(deleteKey ? 'undoRemove' : 'deleteKey');
+            fields.apiKey.disabled = deleteKey || fields.noAuth.checked; fields.apiKey.placeholder = keyStatus.textContent;
         }
         /** Switch connection groups without discarding the unsaved form or sending a key. */
         function mode() {
             providerSection.hidden = source() !== 'provider'; providerSection.disabled = providerSection.hidden;
             customSection.hidden = source() !== 'custom'; customSection.disabled = customSection.hidden; updateKey();
         }
-        /** Populate the existing model dropdown safely; no separate “filter models” input is needed. */
+        /** Keep the exact selected ID, including unavailable IDs. Never let the browser choose the first replacement. */
+        function setOptions(select, choices, selected) {
+            const id = selected || '';
+            select.replaceChildren();
+            if (!id || !choices.some(choice => choice.value === id)) {
+                const placeholder = document.createElement('option');
+                placeholder.value = id;
+                placeholder.textContent = id ? t('unavailable') + ' · ' + id : t('chooseModel');
+                placeholder.disabled = true;
+                select.append(placeholder);
+            }
+            for (const choice of choices) {
+                const option = document.createElement('option');
+                option.value = choice.value; option.textContent = choice.label; select.append(option);
+            }
+            select.value = id;
+        }
+        /** Rebuild just the model list after a provider/catalog change; leave other draft controls untouched. */
         function modelOptions(selected) {
             const provider = state?.providers.find(item => item.id === fields.providerId.value);
-            const select = fields.providerModel; const previous = selected ?? select.value; select.replaceChildren();
-            for (const model of provider?.models || []) {
-                const item = document.createElement('option'); item.value = model.modelId;
-                item.textContent = model.displayName && model.displayName !== model.modelId ? model.displayName + ' · ' + model.modelId : model.modelId; select.append(item);
-            }
-            if (previous && [...select.options].some(item => item.value === previous)) select.value = previous;
+            setOptions(fields.providerModel, (provider?.models || []).map(model => ({ value: model.modelId,
+                label: model.displayName && model.displayName !== model.modelId ? model.displayName + ' · ' + model.modelId : model.modelId })), selected);
             providerSummary.textContent = provider?.baseUrl || '';
+        }
+        /** Populate the provider controls from the current catalog without changing draft identity. */
+        function providerOptions(providerId, modelId) {
+            setOptions(fields.providerId, state.providers.map(p => ({value:p.id, label:p.name})), providerId);
+            modelOptions(modelId);
         }
         /** Fill only an explicitly refreshed form so background broadcasts cannot replace unsaved inputs. */
         function fill() {
@@ -224,10 +257,7 @@
                 if (input.type === 'checkbox') input.checked = state.config[key]; else input.value = String(state.config[key] ?? '');
             }
             providerRadio.checked = state.config.source === 'provider'; customRadio.checked = !providerRadio.checked;
-            fields.providerId.replaceChildren();
-            for (const provider of state.providers) { const item = document.createElement('option'); item.value = provider.id; item.textContent = provider.name; fields.providerId.append(item); }
-            if (state.config.providerId) fields.providerId.value = state.config.providerId;
-            modelOptions(state.config.modelId);
+            providerOptions(state.config.providerId, state.config.source === 'provider' ? state.config.modelId : '');
             fields.customModel.value = state.config.modelId; fields.apiKey.value = ''; deleteKey = false; fields.noAuth.checked = state.config.authMode === 'none';
             candidates.replaceChildren();
             for (const model of new Set([state.config.modelId, ...state.providers.flatMap(provider => provider.models.map(item => item.modelId))].filter(Boolean))) {
@@ -235,6 +265,11 @@
             }
             feedback.textContent = state.error ? t('invalid') + ' · ' + state.error : '';
             mode(); save.disabled = false; check.disabled = false;
+        }
+        /** Show only the bounded diagnostic fields supplied by the host, as text rather than markup. */
+        function failureDetail(message) {
+            const detail = message.errorDetail;
+            return [message.error, detail?.stage, detail?.reason, detail?.message].filter(Boolean).join(' · ').slice(0, 500);
         }
         /** Request the latest revision, discarding a password only for an explicit refresh/open. */
         function load() {
@@ -245,18 +280,25 @@
         function loadTasks() { taskReadFailed=false; tasksId = crypto.randomUUID(); renderHealth(); post({ type: 'imageGeneration/tasksList', requestId: tasksId }); }
         /** Submit connection and four output capabilities only; GIF timing stays a per-request model choice. */
         function submit(checked) {
-            if (!state || !form.reportValidity()) return;
+            if (operationId || openingId || !dialog.open || !state || !form.reportValidity()) return;
             if (state.config.revision !== draftRevision) { feedback.textContent = t('conflict'); return; }
+            if (source() === 'provider' && (checked || fields.enabled.checked) &&
+                !state.providers.find(p => p.id === fields.providerId.value)?.models.some(m => m.modelId === fields.providerModel.value)) {
+                if (checked) { localCheck = 'invalid'; checkDetail = t('chooseModel'); feedback.textContent = ''; renderHealth(); }
+                else feedback.textContent = t('chooseModel');
+                fields.providerModel.focus(); return;
+            }
             const config = { enabled: fields.enabled.checked, supportsPng: fields.supportsPng.checked, supportsJpg: fields.supportsJpg.checked,
                 supportsGif: fields.supportsGif.checked, supportsSvg: fields.supportsSvg.checked, source: source(), providerId: fields.providerId.value,
                 modelId: source() === 'provider' ? fields.providerModel.value : fields.customModel.value.trim(),
                 baseUrl: fields.baseUrl.value.trim(), authMode: fields.noAuth.checked ? 'none' : 'bearer' };
             const keyAction = source() === 'provider' ? 'keep' : deleteKey ? 'delete' : fields.apiKey.value && !fields.noAuth.checked ? 'replace' : 'keep';
             checking=checked; checkedDraft=draftEdits;
-            operationId = crypto.randomUUID(); save.disabled = true; check.disabled = true; feedback.textContent = '';
+            operationId = crypto.randomUUID(); save.disabled = true; check.disabled = true; reload.disabled = true; feedback.textContent = '';
+            if (!checked) body.inert = true;
+            // Only an explicit save carries replacement input. Retries read the same live password field.
             post({ type: checked ? 'imageGeneration/configCheck' : 'imageGeneration/configSave', requestId: operationId,
                 input: { expectedRevision: draftRevision, config, keyAction, ...(!checked && keyAction === 'replace' ? { apiKey: fields.apiKey.value } : {}) } });
-            if (!checked) fields.apiKey.value = '';
         }
         /**
          * Render local tasks, bounded provider diagnostics and validated image actions as text only.
@@ -294,7 +336,11 @@
         chip.addEventListener('click', () => { document.querySelector('[data-role="model-picker"]')?.close(); load(); loadTasks(); if (!dialog.open) dialog.showModal(); });
         dialog.addEventListener('cancel', event => { event.preventDefault(); dialog.close(); });
         dialog.addEventListener('keydown', event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); dialog.close(); } });
-        dialog.addEventListener('close', () => { fields.apiKey.value = ''; openingId = ''; operationId = ''; chip.focus(); });
+        /** Clear unsaved inputs and outstanding UI request identities when this dialog is dismissed. */
+        dialog.addEventListener('close', () => {
+            form.reset(); fields.apiKey.value = ''; deleteKey = false; checking = false; body.inert = false; reload.disabled = false;
+            openingId = ''; operationId = ''; feedback.textContent = ''; invalidateCheck(); chip.focus();
+        });
         updateChip(); mode(); renderTasks(); renderHealth(); load();
         return {
             /** Apply all seven locales, including tooltips for compact close/reload icons. */
@@ -308,21 +354,27 @@
             receive(message) {
                 if (message.type === 'imageGeneration/state') {
                     if (state && !message.state.error && message.state.config.revision < state.config.revision) return;
-                    if(state && state.config.revision !== message.state.config.revision)invalidateCheck();
+                    const catalogChanged = state && JSON.stringify(state.providers) !== JSON.stringify(message.state.providers);
+                    if (state && (state.config.revision !== message.state.config.revision || (source() === 'provider' && catalogChanged))) invalidateCheck();
                     state = message.state; updateChip(); renderHealth();
-                    if (message.requestId === openingId) { fill(); openingId = ''; }
-                    else if (dialog.open && draftRevision !== state.config.revision) feedback.textContent = t('conflict');
+                    if (openingId && message.requestId === openingId) { fill(); openingId = ''; }
+                    else if (dialog.open) {
+                        if (catalogChanged) providerOptions(fields.providerId.value, fields.providerModel.value);
+                        if (draftRevision !== state.config.revision) feedback.textContent = t('conflict');
+                    }
                 } else if (message.type === 'imageGeneration/saveResult') {
                     if (tasksId && message.requestId === tasksId && !message.ok) { tasksId=''; taskReadFailed=true; renderHealth(); return; }
                     if (imageOpenId && message.requestId === imageOpenId) { imageOpenId=''; if(!message.ok && dialog.open) feedback.textContent=t('error')+' · '+message.error; return; }
                     if (!operationId || message.requestId !== operationId) return;
-                    save.disabled = false; check.disabled = false; operationId = '';
-                    if(checking){
-                        localCheck=checkedDraft!==draftEdits?'unchecked':message.ok?'checked':'invalid'; renderHealth();
-                        feedback.textContent=message.ok?'':String(message.error || ''); return;
+                    save.disabled = false; check.disabled = false; reload.disabled = false; operationId = ''; body.inert = false;
+                    if (checking) {
+                        const current = checkedDraft === draftEdits;
+                        localCheck = !current ? 'unchecked' : message.ok ? 'checked' : 'invalid';
+                        checkDetail = current && !message.ok ? failureDetail(message) : '';
+                        renderHealth(); return;
                     }
-                    if (message.ok && !message.checked) dialog.close();
-                    else feedback.textContent = message.ok ? t('checked') : t(message.error === 'IMAGE_CONFIG_CONFLICT' ? 'conflict' : 'error') + ' · ' + message.error + (message.errorDetail ? ' · ' + [message.errorDetail.stage, message.errorDetail.reason, message.errorDetail.message].filter(Boolean).join(' · ').slice(0, 500) : '');
+                    if (message.ok) dialog.close();
+                    else feedback.textContent = [t(message.error === 'IMAGE_CONFIG_CONFLICT' ? 'conflict' : 'saveFailed'), failureDetail(message)].filter(Boolean).join(' · ');
                 } else if (message.type === 'imageGeneration/taskUpdate') {
                     if (message.requestId === tasksId) { scopeId = message.scopeId; tasksId = ''; }
                     else if (message.requestId || !scopeId || message.scopeId !== scopeId) return;

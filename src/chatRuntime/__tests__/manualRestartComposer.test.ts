@@ -17,6 +17,7 @@ test('main CLI restart notices never create a pending reply or clear a replaceme
             const frames: ExtensionToWebview[] = [];
             const originalRoute = { ...route.routes.normal }, previousSession = { ...session.chatSessionState };
             let starts = 0;
+            const stopOrder: string[] = [];
             const activeAtStart = ['interrupted', 'cli-stop-error', 'new-turn'].includes(outcome);
             const initial: ChatMessage = { id: 'reply-before-restart', role: 'assistant', segments: [{kind:'markdown',text:'original'}], createdAt:1, pending:activeAtStart };
             Object.assign(session.chatSessionState, { messages:[initial], activeAssistantMessageId:activeAtStart ? initial.id : undefined });
@@ -25,6 +26,7 @@ test('main CLI restart notices never create a pending reply or clear a replaceme
             route.routes.normal.sessionId = 'test-session';
             route.routes.normal.process = {
                 stop:async()=>{
+                    stopOrder.push('cli');
                     if (outcome === 'cli-stop-error') throw Error(outcome);
                     if (outcome === 'new-turn') {
                         route.noteCliTurn(1);
@@ -35,12 +37,12 @@ test('main CLI restart notices never create a pending reply or clear a replaceme
                 start:async()=>{starts++; if (outcome === 'cli-start-error') throw Error(outcome);},
                 onChunk:()=>({dispose(){}}),onExit:()=>({dispose(){}})
             } as never;
-            runtime.setRelayServer({getActualPort:()=>12345,stop:async()=>{if(outcome==='relay-stop-error')throw Error(outcome);}} as never);
+            runtime.setRelayServer({getActualPort:()=>12345,stop:async()=>{stopOrder.push('relay');if(outcome==='relay-stop-error')throw Error(outcome);}} as never);
             runtime.setChatViewHost({ postMessage:async(m:ExtensionToWebview)=>{frames.push(m);return true;} } as never);
             lifecycle.configureCliLifecycle({
                 appendRestartNotice:session.appendRestartNotice,getActiveAssistantId:()=>session.chatSessionState.activeAssistantMessageId,
                 finishActiveAssistantMessage:session.finishActiveAssistantMessage,ensureRelayServerStarted:async()=>{if(outcome==='relay-start-error')throw Error(outcome);return 12345;},
-                syncClaudeCliModelSettingsSafely:async()=>{},cancelPendingResend(){},clearHttpExpectation(){},showChatToast:async()=>{},
+                cancelPendingResend(){},clearHttpExpectation(){},showChatToast:async()=>{},
                 notifyPermissionDeniedToUser(){},logMcpInjection(){},handleParsedCliEvent:async()=>{}
             });
             try {
@@ -56,6 +58,7 @@ test('main CLI restart notices never create a pending reply or clear a replaceme
                 assert.equal(notices.at(-1)?.segments[0].kind,succeeded?'markdown':'error');
                 assert.deepEqual(initial.segments,[{kind:'markdown',text:'original'}]);
                 const live=outcome==='cli-stop-error'||outcome==='new-turn';
+                assert.deepEqual(stopOrder,live?['cli']:['cli','relay']);
                 assert.equal(route.isAnyRouteBusy(),live);
                 assert.equal(session.chatSessionState.activeAssistantMessageId,live?(outcome==='new-turn'?'replacement':initial.id):undefined);
                 assert.ok(!frames.some(m=>m.type==='message/patch'&&(m.pending||m.id==='replacement')));

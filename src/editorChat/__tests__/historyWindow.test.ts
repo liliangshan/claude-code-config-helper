@@ -90,7 +90,10 @@ test('restoration prepares once in the background, never saves an unchanged hist
 
 test('cancel or close during background preparation never starts a stale CLI', async t => {
     for (const close of [false, true]) {
-        const value = data('/fixture', 1); let release!: () => void, cli = 0;
+        // Final shutdown checkpoints wakeups even with an in-memory conversation store.
+        const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'editor-preparation-'));
+        t.after(() => fs.rm(cwd, {recursive:true, force:true}));
+        const value = data(cwd, 1); let release!: () => void, cli = 0;
         const gate = new Promise<void>(resolve => { release = resolve; });
         const runtime = new EditorChatRuntime(value, { save: async () => {}, release: async () => {} } as any,
             { webview: { postMessage: async () => true } }, { getResolvedUiLanguage: () => 'en', listProviders: () => [] } as any, async () => {}, async () => {});
@@ -107,7 +110,9 @@ test('cancel or close during background preparation never starts a stale CLI', a
 });
 
 test('failed initialization exposes a usable view and retries once without duplicating CLI preparation', async t => {
-    const value = data('/fixture', 1); let attempts = 0;
+    const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'editor-init-retry-'));
+    t.after(() => fs.rm(cwd, {recursive:true, force:true}));
+    const value = data(cwd, 1); let attempts = 0;
     const posted: any[] = [];
     const runtime = new EditorChatRuntime(value, { save: async () => {}, release: async () => {} } as any,
         { webview: { postMessage: async (message: any) => { posted.push(message.message); return true; } } },
@@ -143,4 +148,25 @@ test('saved left selection avoids history-list reads and open returns before bac
         await left.attach({ webview: { postMessage: async (message: any) => { posted.push(message.message); return true; } } });
         assert.equal(posted.find(item => item.type === 'session/init').messages.length, 10);
     } finally { release(); await left.shutdown(); await fs.rm(cwd, { recursive: true, force: true }); }
+});
+
+/** A settings repair after failed init must start a live listener before any new CLI preparation. */
+test('failed initialization then model/select prepares on the replacement listener, not the disposed one', async t => {
+    const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'editor-listener-repair-'));
+    t.after(() => fs.rm(cwd, {recursive:true, force:true}));
+    const value=data(cwd,0), provider={id:'p',enabled:true,models:[{modelId:'valid',enabled:true}]};
+    const manager={getResolvedUiLanguage:()=> 'en',getProvider:()=>provider,listProviders:()=>[provider],getProviderModel:()=>provider.models[0],isModelEnabled:()=>true};
+    const runtime=new EditorChatRuntime(value,{save:async()=>{},release:async()=>{}} as never,{webview:{postMessage:async()=>true}},manager as never,async()=>{},async()=>{});
+    const owned=runtime as any; let live=0, starts=0; const seen:number[]=[];
+    t.mock.method(ChatCliConfigService.prototype,'getConfig',()=>({cliPath:'/fixture',cliEnv:{},cliArgs:[]}) as never);
+    t.mock.method(require('../../chat/cli/nativeCompactionProbe'),'probeCliVersion',async()=> '2.1.303');
+    t.mock.method(owned.service,'restore',async()=>{});
+    t.mock.method(owned.relay,'start',async()=>{live=++starts;});
+    t.mock.method(owned.relay,'dispose',()=>{live=0;});
+    t.mock.method(owned,'ensureCli',async()=>{seen.push(live);if(value.settings.normalModel!=='p/valid')throw Error('invalid model');});
+    try {
+        await assert.rejects(runtime.start(),/invalid model/); await new Promise<void>(r=>setImmediate(r));
+        await runtime.receive({type:'model/select',providerId:'p',modelId:'valid'}); await runtime.start();
+        assert.deepEqual(seen,[1,2]);assert.equal(live,2);
+    } finally {await runtime.close();}
 });

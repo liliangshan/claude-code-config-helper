@@ -1,10 +1,4 @@
-/**
- * @file DebugRecorder 落盘开关与追加写行为回归测试（B5）。
- *
- * 覆盖：开关关闭时完全不落盘、开启后同一 messages 重复请求只追加一行、
- * image block 被替换为体积占位。
- */
-
+/** @file Opt-in metadata-only diagnostic writers, tested against a temporary workspace. */
 import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
@@ -25,19 +19,13 @@ const { DebugRecorder } = require('../debugRecorder') as typeof import('../debug
 /** 调试目录路径。 */
 const DEBUG_DIR = path.join(WORKSPACE_ROOT, '.LLSOAI');
 
-/** 聊天记录根目录路径。 */
-const CHAT_DIR = path.join(DEBUG_DIR, 'chat');
-
-/** 错误快照根目录路径。 */
-const ERROR_DIR = path.join(DEBUG_DIR, 'error');
-
 /**
  * 构造一条最小可用的转发快照。
  *
  * @param body 请求体文本。
- * @returns DebugRecorder.record 可接受的 entry。
+ * @returns DebugRecorder.recordChatSnapshot 可接受的 entry。
  */
-function makeEntry(body: string): Parameters<InstanceType<typeof DebugRecorder>['record']>[0] {
+function makeEntry(body: string): Parameters<InstanceType<typeof DebugRecorder>['recordChatSnapshot']>[0] {
     return {
         providerId: 'p1',
         modelId: 'm1',
@@ -53,101 +41,34 @@ function makeEntry(body: string): Parameters<InstanceType<typeof DebugRecorder>[
     };
 }
 
-/**
- * 列出聊天日期子目录下的 jsonl 文件。
- *
- * @returns 相对聊天根目录的文件路径数组；目录不存在时为空数组。
- */
-async function listJsonl(): Promise<string[]> {
-    try {
-        const dates = await fs.readdir(CHAT_DIR);
-        return (await Promise.all(dates.map(async (date) =>
-            (await fs.readdir(path.join(CHAT_DIR, date)))
-                .filter((name) => name.endsWith('.jsonl'))
-                .map((name) => path.join(date, name))
-        ))).flat();
-    } catch {
-        return [];
-    }
-}
+const marker = 'private-fixture-content';
 
-test('开关关闭时 record() 完全不落盘', async () => {
-    const recorder = new DebugRecorder(() => false);
-    await recorder.record(makeEntry(JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] })));
-    assert.deepEqual(await listJsonl(), []);
-});
-
-test('开关开启时同一 messages 重复写只追加一行', async () => {
-    const recorder = new DebugRecorder(() => true);
-    const body = JSON.stringify({ messages: [{ role: 'user', content: '重复内容' }] });
-    await recorder.record(makeEntry(body));
-    await recorder.record(makeEntry(body));
-    await recorder.record(makeEntry(body));
-
-    const files = await listJsonl();
-    assert.equal(files.length, 1);
-    assert.match(files[0], /^\d{4}-\d{2}-\d{2}[/\\]\d{4}-\d{2}-\d{2}\.jsonl$/);
-    assert.deepEqual(await fs.readdir(DEBUG_DIR), ['chat']);
-    const text = await fs.readFile(path.join(CHAT_DIR, files[0]), 'utf-8');
-    const lines = text.split('\n').filter((line) => line.trim());
-    assert.equal(lines.length, 1);
-    assert.equal((JSON.parse(lines[0]) as { message: { content: string } }).message.content, '重复内容');
-});
-
-test('image block 被替换为体积占位，不写入 base64 原文', async () => {
-    const recorder = new DebugRecorder(() => true);
-    const base64 = 'A'.repeat(64);
-    await recorder.record(makeEntry(JSON.stringify({
-        messages: [{
-            role: 'user',
-            content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: base64 } }]
-        }]
-    })));
-
-    const files = await listJsonl();
-    const text = await fs.readFile(path.join(CHAT_DIR, files[0]), 'utf-8');
-    assert.equal(text.includes(base64), false);
-    assert.equal(text.includes('"omitted":true'), true);
-    assert.equal(text.includes(`"bytes":${base64.length}`), true);
-});
-
-test('recordUpstreamError: 连写 25 次后目录内最多保留 20 个快照，且请求体已瘦身', async () => {
-    // 错误快照不受开关控制，这里显式用关闭态构造以验证这一点。
-    const recorder = new DebugRecorder(() => false);
-    const bigBody = JSON.stringify({
-        model: 'm1',
-        system: 'sys',
-        tools: [{ name: 'Read' }, { name: 'Write' }],
-        messages: Array.from({ length: 10 }, (_, i) => ({ role: 'user', content: `msg-${i}` }))
-    });
-    // 跨日期的历史错误也应计入全局 20 个上限。
-    const oldDir = path.join(ERROR_DIR, '2000-01-01');
-    await fs.mkdir(oldDir, { recursive: true });
-    await fs.writeFile(path.join(oldDir, 'error-400-1-old.json'), '{}');
-    const unrelatedFile = path.join(oldDir, 'keep.txt');
-    await fs.writeFile(unrelatedFile, 'keep');
-    for (let i = 0; i < 25; i += 1) {
-        await recorder.recordUpstreamError(400, bigBody, 'upstream error');
-    }
-
-    const dates = await fs.readdir(ERROR_DIR);
-    const names = (await Promise.all(dates.map(async (date) =>
-        (await fs.readdir(path.join(ERROR_DIR, date)))
-            .filter((name) => name.startsWith('error-'))
-            .map((name) => path.join(date, name))
-    ))).flat();
-    assert.equal(names.length, 20);
-    assert.ok(names.every((name) => /^\d{4}-\d{2}-\d{2}[/\\]error-400-/.test(name)));
-    assert.equal(await fs.readFile(unrelatedFile, 'utf-8'), 'keep');
-    assert.deepEqual((await fs.readdir(DEBUG_DIR)).sort(), ['chat', 'error']);
-
-    const snapshot = JSON.parse(await fs.readFile(path.join(ERROR_DIR, names[0]), 'utf-8')) as {
-        request: { model: string; tools: string[]; messages: unknown[] };
+/** Exercise actual writers against a private temporary workspace, not recorder call counts. */
+test('opt-in snapshots contain routing metadata only; disabled writes do not create or overwrite files', async () => {
+    let enabled = false;
+    const recorder = new DebugRecorder(() => enabled);
+    const entry = { ...makeEntry(marker), requestId: 'host-request', sessionId: marker, upstreamUrl: `https://example.test/?q=${marker}`,
+        requestHeaders: { 'x-custom': marker }, upstreamRequestHeaders: { 'x-custom': marker }, responseHeaders: { 'set-cookie': marker },
+        responseBody: marker, upstreamResponseBody: marker, upstreamRequestBody: marker, error: marker };
+    const write = async () => {
+        await recorder.recordChatSnapshot(entry);
+        await recorder.recordCompactRequest('normal', 'anthropic', 'host-request');
+        await recorder.recordUpstreamError(400, marker, marker);
+        await recorder.recordToolJsonError({protocol:'responses',providerId:marker,modelId:marker,startedAt:1,endedAt:2,reason:marker,
+            httpComplete:true,readableEnded:true,destroyed:false,upstreamResponseBytes:42, diagnosticCount:1, warningCount:0});
     };
-    assert.equal(snapshot.request.model, 'm1');
-    assert.deepEqual(snapshot.request.tools, ['Read', 'Write']);
-    // 只保留最后 2 条 messages。
-    assert.equal(snapshot.request.messages.length, 2);
-
-    await fs.rm(WORKSPACE_ROOT, { recursive: true, force: true });
+    await write(); await assert.rejects(fs.stat(DEBUG_DIR), { code: 'ENOENT' });
+    enabled = true; await write();
+    const files = (await fs.readdir(DEBUG_DIR, {recursive:true})).filter(name=>name.endsWith('.json')).sort();
+    assert.equal(files.length, 4);
+    for (const name of files) {
+        const file = path.join(DEBUG_DIR, name);
+        assert.ok(!name.includes(marker) && !(await fs.readFile(file,'utf8')).includes(marker));
+        if (name.includes('session-')) assert.equal(JSON.parse(await fs.readFile(file,'utf8')).requestId, 'host-request');
+        await fs.writeFile(file, 'sentinel');
+    }
+    enabled = false; await write();
+    assert.deepEqual((await fs.readdir(DEBUG_DIR,{recursive:true})).filter(name=>name.endsWith('.json')).sort(), files);
+    for (const name of files) assert.equal(await fs.readFile(path.join(DEBUG_DIR,name),'utf8'),'sentinel');
+    await fs.rm(WORKSPACE_ROOT,{recursive:true,force:true});
 });

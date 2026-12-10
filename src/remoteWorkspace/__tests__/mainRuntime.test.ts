@@ -20,7 +20,7 @@ test("main remote command stays in main and retains exact result provenance", as
   routes.normal.adapter = { sendUserMessage:async (text:string) => { sent.push(text); } } as any;
   t.mock.method(lifecycle,"ensureChatCliStarted",async()=>{});
   session.configureChatSession({getModelLabelForRoute:()=>"model"});
-  messaging.configureChatMessaging({openBuiltInChat:async()=>{},switchChatRoute:async()=>{},armHttpExpectation(){},clearHttpExpectation(){},cancelPendingResend(){},showChatToast:async()=>{},formatLogPreview:text=>text});
+  messaging.configureChatMessaging({openBuiltInChat:async()=>{},switchChatRoute:async()=>{},armHttpExpectation(){},clearHttpExpectation(){},cancelPendingResend(){},showChatToast:async()=>{}});
   try {
     await mainRemoteRuntime.sendRemote("only main", "main-command");
     assert.deepEqual(sent,["only main"]);
@@ -110,6 +110,37 @@ test('main AskUserQuestion returns answers through the original CLI and rejects 
   } finally {pendingAskUserRequests.clear();clearQuestions(pendingAskUserRequests);routes.normal.adapter=previous;}
 });
 
+/** A failed webview post can be recovered on ready; stale desktop/fallback actions cannot answer a reused CLI request ID. */
+test('undelivered main question survives ready and keeps exactly one original answer', async () => {
+  const handlers = await import('../../chatRuntime/cliEventHandlers');
+  const route = await import('../../chatRuntime/routeState');
+  const runtime = await import('../../runtime');
+  const window = require('vscode').window;
+  const previousHost = runtime.getChatViewHost(), previousAdapter = routes.normal.adapter, previousPrompt = window.showInformationMessage;
+  const frames: any[] = [], replies: any[] = [], decisions: Array<(value:string)=>void> = [];
+  let delivered = false;
+  window.showInformationMessage = () => new Promise(resolve => decisions.push(resolve));
+  runtime.setChatViewHost({postMessage:async (m:unknown)=>{frames.push(m);return delivered;}} as never);
+  const adapter = () => ({respondToToolPermission:(id:string,r:any)=>replies.push([id,r.behavior]),
+    respondToToolPermissionConfirmed:async(id:string,r:any)=>{replies.push([id,r.behavior]);}});
+  const ask = {type:'tool/permissionRequest' as const,rawRequest:{},requestId:'same-cli-id',toolName:'AskUserQuestion',input:{questions:[{question:'Choose?',options:[{label:'A'}]}]}};
+  const local = (requestId:string) => handlers.handleAskUserAnswers({type:'askUser/answers',route:'normal',requestId,answers:{'Choose?':'A'}});
+  try {
+    routes.normal.adapter=adapter() as never;
+    await handlers.handleToolPermissionRequest(ask,'normal'); const stale=frames.at(-1).requestId;
+    assert.equal(decisions.length,1); assert.equal(replies.length,0);
+    route.clearMainQuestions(); routes.normal.adapter=adapter() as never;
+    await handlers.handleToolPermissionRequest(ask,'normal'); const id=frames.at(-1).requestId;
+    assert.notEqual(stale,id); delivered=true; await handlers.replayMainQuestions(); assert.equal(frames.at(-1).requestId,id);
+    decisions[0]('拒绝本次提问');local(stale);await Promise.resolve();assert.equal(replies.length,0);
+    await mainRemoteRuntime.answerRemoteQuestion!(mainRemoteRuntime.remoteQuestions!()[0].id,[{selected:[0]}]);
+    decisions[1]('拒绝本次提问');local(id);await Promise.resolve();assert.deepEqual(replies,[['same-cli-id','allow']]);
+    await handlers.handleToolPermissionRequest({...ask,input:undefined},'normal');assert.deepEqual(replies.at(-1),['same-cli-id','deny']);
+    delivered=false;await handlers.handleToolPermissionRequest(ask,'normal');decisions[2]('拒绝本次提问');await Promise.resolve();
+    assert.equal(route.pendingAskUserRequests.size,0);assert.deepEqual(replies.at(-1),['same-cli-id','deny']);
+  } finally {route.clearMainQuestions();routes.normal.adapter=previousAdapter;runtime.setChatViewHost(previousHost);window.showInformationMessage=previousPrompt;}
+});
+
 /** Unexpected process exit is unknown rather than a fabricated success or retry. */
 test("main remote interruption preserves uncertainty", async t => {
   const previous = { ...session.chatSessionState };
@@ -149,7 +180,7 @@ test('main streamed remote reply survives tool and usage message splits', async 
   routes.normal.sessionId = 'stream-session';
   routes.normal.adapter = { sendUserMessage: async () => {} } as any;
   session.configureChatSession({ getModelLabelForRoute: () => 'fixture' });
-  messaging.configureChatMessaging({ openBuiltInChat: async () => {}, switchChatRoute: async () => {}, armHttpExpectation() {}, clearHttpExpectation() {}, cancelPendingResend() {}, showChatToast: async () => {}, formatLogPreview: text => text });
+  messaging.configureChatMessaging({ openBuiltInChat: async () => {}, switchChatRoute: async () => {}, armHttpExpectation() {}, clearHttpExpectation() {}, cancelPendingResend() {}, showChatToast: async () => {} });
   t.mock.method(lifecycle, 'ensureChatCliStarted', async () => {});
   /** Deliver genuine serialized stdout through the production parser and main-chat event handler. */
   const feed = async (record: Record<string, unknown>) => {
@@ -172,9 +203,10 @@ test('main streamed remote reply survives tool and usage message splits', async 
     assert.equal(outcome?.finalReply, 'ACTUAL_FINAL_REPLY');
     assert.match(outcome?.text || '', /ACTUAL_FINAL_REPLY/);
     const messages = session.chatSessionState.messages.filter(message => message.role === 'assistant');
-    assert.ok(messages.length >= 3, 'tool, final prose and usage are separate production messages');
+    assert.equal(messages.length, 1, 'API message boundaries must not create an orphan usage bubble');
     assert.ok(messages.every(message => message.remoteCommandId === 'stream-command'));
-    assert.equal(messages.at(-1)?.segments.every(segment => segment.kind === 'usage'), true);
+    assert.ok(messages[0].segments.some(segment => segment.kind === 'usage'));
+    assert.equal(messages[0].pending,false);assert.equal(session.chatSessionState.activeAssistantMessageId,undefined);
     assert.equal(mainOutputCommandId(), undefined, 'terminal evidence releases current-send ownership');
     await journal.put({ id: 'stream-command', hash: 'fixture', path: pathToFileURL(directory).href, chatArea: 'main', conversationId: 'main', target: 'main:stream-context', targetVersion: 1, status: 'running', seq: 1 });
     await owned.publish();
@@ -217,7 +249,7 @@ test('local main notification does not treat HTTP gaps, pending questions or bac
     observeMainRemoteEvent({ type: 'backgroundTasks/snapshot', sessionId: 'local-mail-session', tasks: [{ taskId: 'local-background' }] } as any);
     observeMainRemoteEvent({ type: 'done', turnFinished: true, turnResult: { isError: false } });
     assert.deepEqual(mainRemoteRuntime.runCompletions?.(), []);
-    pendingAskUserRequests.set('local-question', { route: 'normal', input: {} });
+    pendingAskUserRequests.set('local-question', { route: 'normal', input: {}, viewId:'local-test', adapter:routes.normal.adapter!,epoch:session.chatSessionState.remoteTargetEpoch });
     observeMainRemoteEvent({ type: 'backgroundTasks/update', taskId: 'local-background', patch: { status: 'completed' }, sessionId: 'local-mail-session' } as any);
     assert.deepEqual(mainRemoteRuntime.runCompletions?.(), []);
     session.chatSessionState.messages.push({ id: 'usage-tail', role: 'assistant', createdAt: 3, segments: [{ kind: 'usage', usage: { inputTokens: 5, outputTokens: 5 } }] });

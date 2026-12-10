@@ -20,10 +20,12 @@ import * as https from 'https';
 import { URL } from 'url';
 
 import { Logger } from '../../logger';
-import { applyExtensionUserAgent } from '../../userAgent';
+import { buildAnthropicForwardHeaders } from '../anthropicHeaders';
 import type { ProviderConfig } from '../../types';
 import { convertAnthropicToOpenAIResponses } from '../converters/anthropicToOpenAIResponses';
 import { convertResponsesJsonToAnthropic } from '../converters/openAIResponsesToAnthropic';
+import { joinUpstreamUrl } from '../upstreamUrl';
+import { relayDiagnosticSecrets, safeRelayDiagnostic } from '../failureDiagnostics';
 import { buildOpenAIForwardHeaders } from '../openAIHeaders';
 
 /** 压缩任务的固定 system prompt。 */
@@ -124,7 +126,7 @@ export class CompactionClient {
         } catch (err) {
             return {
                 ok: false,
-                error: `provider.baseUrl 不合法：${err instanceof Error ? err.message : String(err)}`
+                error: '摘要请求未发送：上游地址格式无效'
             };
         }
 
@@ -137,17 +139,13 @@ export class CompactionClient {
             messages: compactMessages
         });
 
-        const headers: Record<string, string> = {
-            'content-type': 'application/json; charset=utf-8',
-            'content-length': String(Buffer.byteLength(body, 'utf-8')),
-            'anthropic-version': '2023-06-01'
-        };
-        this.applyAuth(headers, provider);
+        const headers = buildAnthropicForwardHeaders(provider);
+        headers['content-length'] = String(Buffer.byteLength(body, 'utf-8'));
 
         try {
             const result = await this.doRequest(upstreamUrl, headers, body);
             if (result.status >= 400) {
-                return { ok: false, error: `上游返回 HTTP ${result.status}：${this.truncate(result.body)}` };
+                return { ok: false, error: `摘要请求失败：上游返回 HTTP ${result.status}` };
             }
             const summaryText = this.extractText(result.body);
             if (!summaryText || summaryText.length < MIN_VALID_LENGTH) {
@@ -155,7 +153,7 @@ export class CompactionClient {
             }
             return { ok: true, summaryText, wrapped: `<summ>${summaryText}</summ>` };
         } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
+            const message = safeRelayDiagnostic(err instanceof Error ? err.message : String(err), relayDiagnosticSecrets({ provider }));
             Logger.warn(`[tokenBudget.compactor] 压缩请求失败：${message}`);
             return { ok: false, error: message };
         }
@@ -178,7 +176,7 @@ export class CompactionClient {
         } catch (err) {
             return {
                 ok: false,
-                error: `provider.baseUrl 不合法：${err instanceof Error ? err.message : String(err)}`
+                error: '摘要请求未发送：上游地址格式无效'
             };
         }
         const compactMessages = [this.buildSingleUserContextMessage(messages)];
@@ -197,7 +195,7 @@ export class CompactionClient {
         try {
             const result = await this.doRequest(upstreamUrl, headers, body);
             if (result.status >= 400) {
-                return { ok: false, error: `上游返回 HTTP ${result.status}：${this.truncate(result.body)}` };
+                return { ok: false, error: `摘要请求失败：上游返回 HTTP ${result.status}` };
             }
             const summaryText = this.extractOpenAIChatText(result.body);
             if (!summaryText || summaryText.length < MIN_VALID_LENGTH) {
@@ -205,7 +203,7 @@ export class CompactionClient {
             }
             return { ok: true, summaryText, wrapped: `<summ>${summaryText}</summ>` };
         } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
+            const message = safeRelayDiagnostic(err instanceof Error ? err.message : String(err), relayDiagnosticSecrets({ provider }));
             Logger.warn(`[tokenBudget.compactor] OpenAI 压缩请求失败：${message}`);
             return { ok: false, error: message };
         }
@@ -225,7 +223,7 @@ export class CompactionClient {
         } catch (err) {
             return {
                 ok: false,
-                error: `provider.baseUrl 不合法：${err instanceof Error ? err.message : String(err)}`
+                error: '摘要请求未发送：上游地址格式无效'
             };
         }
         const anthropicBody = {
@@ -243,7 +241,7 @@ export class CompactionClient {
         try {
             const result = await this.doRequest(upstreamUrl, headers, body);
             if (result.status >= 400) {
-                return { ok: false, error: `上游返回 HTTP ${result.status}：${this.truncate(result.body)}` };
+                return { ok: false, error: `摘要请求失败：上游返回 HTTP ${result.status}` };
             }
             const summaryText = this.extractOpenAIResponsesText(result.body);
             if (!summaryText || summaryText.length < MIN_VALID_LENGTH) {
@@ -251,7 +249,7 @@ export class CompactionClient {
             }
             return { ok: true, summaryText, wrapped: `<summ>${summaryText}</summ>` };
         } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
+            const message = safeRelayDiagnostic(err instanceof Error ? err.message : String(err), relayDiagnosticSecrets({ provider }));
             Logger.warn(`[tokenBudget.compactor] OpenAI Responses 压缩请求失败：${message}`);
             return { ok: false, error: message };
         }
@@ -286,39 +284,11 @@ export class CompactionClient {
      * @returns 最终请求 URL。
      */
     private buildUrl(baseUrl: string): URL {
-        const trimmed = (baseUrl || '').trim();
-        if (!trimmed) throw new Error('provider.baseUrl 为空');
-        const url = new URL(trimmed);
-        if (url.pathname.endsWith('/messages')) return url;
-        const base = url.pathname.replace(/\/+$/, '');
-        url.pathname = `${base}/messages`;
-        return url;
+        return joinUpstreamUrl(baseUrl, '/messages');
     }
 
     /**
-     * 按 provider.authMode 注入鉴权请求头。
-     *
-     * @param headers  待修改的请求头。
-     * @param provider provider 完整配置。
-     */
-    private applyAuth(headers: Record<string, string>, provider: ProviderConfig): void {
-        const apiKey = (provider.apiKey || '').trim();
-        if (!apiKey) return;
-        switch (provider.authMode) {
-            case 'api_key':
-                headers['x-api-key'] = apiKey;
-                break;
-            case 'auth_token':
-                headers['authorization'] = `Bearer ${apiKey}`;
-                break;
-            case 'none':
-            default:
-                break;
-        }
-    }
-
-    /**
-     * 真正发起一次 HTTP 请求并聚合响应体，发送前统一补齐扩展 UA。
+     * 使用协议建头器准备的头发起一次 HTTP 请求并聚合响应体。
      *
      * @param url     上游 URL。
      * @param headers 请求头。
@@ -330,7 +300,6 @@ export class CompactionClient {
         headers: Record<string, string>,
         body: string
     ): Promise<{ status: number; body: string }> {
-        applyExtensionUserAgent(headers);
         return new Promise((resolve, reject) => {
             const transport = url.protocol === 'http:' ? http : https;
             const options: http.RequestOptions = {
@@ -398,13 +367,7 @@ export class CompactionClient {
      * @returns 最终请求 URL。
      */
     private buildOpenAIChatUrl(baseUrl: string): URL {
-        const trimmed = (baseUrl || '').trim();
-        if (!trimmed) throw new Error('provider.baseUrl 为空');
-        const url = new URL(trimmed);
-        if (url.pathname.endsWith('/chat/completions')) return url;
-        const base = url.pathname.replace(/\/+$/, '');
-        url.pathname = `${base}/chat/completions`;
-        return url;
+        return joinUpstreamUrl(baseUrl, '/chat/completions');
     }
 
     /**
@@ -535,13 +498,7 @@ export class CompactionClient {
      * @returns 最终请求 URL。
      */
     private buildOpenAIResponsesUrl(baseUrl: string): URL {
-        const trimmed = (baseUrl || '').trim();
-        if (!trimmed) throw new Error('provider.baseUrl 为空');
-        const url = new URL(trimmed);
-        if (url.pathname.endsWith('/responses')) return url;
-        const base = url.pathname.replace(/\/+$/, '');
-        url.pathname = `${base}/responses`;
-        return url;
+        return joinUpstreamUrl(baseUrl, '/responses');
     }
 
     /**
@@ -563,14 +520,4 @@ export class CompactionClient {
         }
     }
 
-    /**
-     * 截断长字符串用于错误日志，避免日志暴涨。
-     *
-     * @param text 原字符串。
-     * @returns 截断后字符串（最多 300 字符）。
-     */
-    private truncate(text: string): string {
-        if (text.length <= 300) return text;
-        return `${text.slice(0, 300)}...（截断）`;
-    }
 }

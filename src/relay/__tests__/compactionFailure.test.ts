@@ -32,7 +32,7 @@ const constructors = [
 ];
 
 for (const [index, makeAdapter] of constructors.entries()) {
-    for (const scenario of ['http429', 'http503', 'inline-json', 'sse-error', 'disconnect', 'truncated', 'empty-summary', 'missing-terminal', 'first-byte-timeout', 'stream-idle-timeout'] as const) {
+    for (const scenario of ['http429', 'http503', 'inline-json', 'sse-error', 'disconnect', 'truncated', 'empty-summary', 'missing-terminal', 'first-byte-timeout', 'stream-idle-timeout','json-idle','http-error-idle','http-error-abort'] as const) {
         test(`dedicated compaction adapter ${index}: ${scenario} returns one non-retryable error`, { timeout: 10000 }, async () => {
             const timeouts = require('../upstreamTimeouts');
             const original = { first: timeouts.UPSTREAM_FIRST_BYTE_TIMEOUT_MS, idle: timeouts.UPSTREAM_STREAM_IDLE_TIMEOUT_MS };
@@ -41,6 +41,10 @@ for (const [index, makeAdapter] of constructors.entries()) {
             let requests = 0, automaticContinues = 0; const reports: RelayRequestOutcome[] = [];
             const upstream = http.createServer((req, res) => {
                 req.resume(); requests++;
+                if (scenario === 'json-idle' || scenario === 'http-error-idle' || scenario === 'http-error-abort') {
+                    res.writeHead(scenario === 'json-idle' ? 200 : 503, {'content-type':'application/json'});
+                    res.write('{'); if (scenario === 'http-error-abort') setImmediate(()=>res.destroy()); return;
+                }
                 if (scenario === 'disconnect') { res.destroy(); return; }
                 if (scenario === 'http429' || scenario === 'http503') {
                     res.writeHead(scenario === 'http429' ? 429 : 503, { 'content-type': 'application/json', 'retry-after': '300', 'x-should-retry': 'true' });
@@ -171,6 +175,14 @@ test('main and independent routes fail dedicated compaction once while ordinary 
         assert.deepEqual(models, ['summary', 'main', 'summary', 'main']);
         assert.equal(reports.filter(report => report.retryable === false).length, 4);
         assert.equal(reports.filter(report => !report.context?.compactCommandTriggered && report.upstreamStatus === 503).length, 2);
+        // Turning off the dedicated model must bypass (not clear) the previous session latch.
+        stub.inspect = { claudeCodeConfigHelper: { 'chat.compactionMode.project.enabled': {workspaceValue:false} } };
+        independent.updateRequestSettings({compactionModel:'',cacheTtl:'default',reasoningEffort:'auto',subagentsEnabled:false});
+        for (const url of [mainUrl, `${independent.url}/v1/messages`]) {
+            const native = await fetch(url,{method:'POST',body:JSON.stringify({messages:[{role:'user',content:'/compact'}],metadata:{session_id:'main-session'}})});
+            await native.arrayBuffer(); assert.equal(native.status,503); // real fixture upstream, not the local 400
+        }
+        assert.deepEqual(models.slice(4),['main','main']);
     } finally {
         independent.dispose(); service.dispose(); await close(main); await close(upstream);
         await new Promise<void>(resolve => setImmediate(resolve)); await fs.rm(cwd, { recursive: true, force: true });
@@ -260,3 +272,68 @@ test('failure guard prevents repeated and concurrent upstream attempts, isolates
     guard.reset('s'); release(); await pending;
     assert.equal(guard.hasFailed('s'), false, 'Old in-flight errors cannot relatch a newly submitted turn');
 });
+
+/** Exercise raw and converted terminals together; no real provider or CLI is involved. */
+const frame = (payload: unknown) => `data: ${JSON.stringify(payload)}\r\n\r\n`;
+const chatFrame = (content: string, reason: string | null) => frame({choices:[{index:0,delta:{content},finish_reason:reason}]});
+const textOutput = [{type:'message',role:'assistant',content:[{type:'output_text',text:'summary fixture'}]}];
+const responsesPartial = {status:'incomplete',incomplete_details:{reason:'content_filter'},output:textOutput};
+const cases: [string,number,boolean,string,boolean][] = [
+    ['Chat stop without DONE',1,true,chatFrame('summary fixture','stop'),true],
+    ['Chat finish frame at EOF',1,true,chatFrame('summary fixture',null)+chatFrame('','stop').trimEnd(),true],
+    ['Anthropic message_stop at EOF',0,true,frame({type:'content_block_delta',index:0,delta:{type:'text_delta',text:'summary fixture'}})+frame({type:'message_delta',delta:{stop_reason:'end_turn'}})+frame({type:'message_stop'}).trimEnd(),true],
+    ['Responses completion at EOF',2,true,frame({type:'response.completed',response:{status:'completed',output:textOutput}}).trimEnd(),true],
+    ['Responses incomplete JSON with text',2,false,JSON.stringify(responsesPartial),false],
+    ['Responses incomplete stream with text',2,true,frame({type:'response.output_text.delta',output_index:0,content_index:0,delta:'partial'})+frame({type:'response.incomplete',response:responsesPartial})+'data: [DONE]\n\n',false],
+    ['Responses DONE without completed',2,true,frame({type:'response.output_text.delta',output_index:0,content_index:0,delta:'partial'})+'data: [DONE]\n\n',false],
+    ['Chat length then DONE',1,true,chatFrame('partial','length')+'data: [DONE]\n\n',false],
+    ['Chat content filter JSON',1,false,JSON.stringify({choices:[{message:{content:''},finish_reason:'content_filter'}]}),false],
+    ['Anthropic tool only',0,false,JSON.stringify({type:'message',stop_reason:'tool_use',content:[{type:'tool_use',name:'fixture',id:'call',input:{}}]}),false],
+    ['Anthropic text with max_tokens',0,false,JSON.stringify({type:'message',stop_reason:'max_tokens',content:[{type:'text',text:'partial'}]}),false]
+];
+for (const [name,index,stream,wire,valid] of cases) test('R14 '+name, {timeout:5000}, async()=>{
+    let sends=0;const upstream=http.createServer((req,res)=>{req.resume();sends++;res.setHeader('content-type',stream?'text/event-stream':'application/json');res.end(wire);});
+    const port=await listen(upstream),adapter=constructors[index](), guard=new CompactionFailureGuard();
+    const relay=http.createServer((req,res)=>{req.resume();const outcome=new RequestOutcomeReporter();const body={stream,messages:[{role:'user',content:'/compact'}]};
+        void guard.forward('sid',res,outcome,()=>forwardDedicatedCompaction(adapter,{req,res,outcome,modelId:'fixture',compactCommandTriggered:true,rawBody:JSON.stringify(body),parsedBody:body,
+            provider:{id:'p',apiType:adapter.apiType,baseUrl:`http://127.0.0.1:${port}`,authMode:'none',models:[]} as never}));});
+    try {const url=`http://127.0.0.1:${await listen(relay)}`;for(let i=0;i<(valid?1:2);i++){
+        const r=await fetch(url,{method:'POST'});const body=await r.text();assert.equal(r.status,valid?200:400);
+        if(valid)assert.match(body,/summary fixture/);else {assert.equal(r.headers.get('x-should-retry'),'false');assert.equal(JSON.parse(body).error.code,'dedicated_compaction_failed');}
+    }assert.equal(sends,1);assert.equal(guard.hasFailed('sid'),!valid);} finally {await close(relay);await close(upstream);}
+});
+
+/** Hold the second request at dispatch; a third waiter must recheck ownership after the first success. */
+test('R14 three waiters serialize and a failed second request blocks the third',async()=>{
+    const guard=new CompactionFailureGuard();const response=()=>new http.ServerResponse({method:'POST'} as http.IncomingMessage);
+    let first!:()=>void,second!:()=>void,sends=0,active=0,peak=0;
+    const gate1=new Promise<void>(r=>{first=r;}), gate2=new Promise<void>(r=>{second=r;});
+    const jobs=[0,1,2].map(i=>{const res=response(), outcome=new RequestOutcomeReporter();return guard.forward('s',res,outcome,async()=>{
+        sends++;peak=Math.max(peak,++active);await (i===0?gate1:gate2);active--;if(i===1)writeCompactionFailure(res,'fixture',outcome);
+    });});
+    first();await new Promise<void>(r=>setImmediate(r));second();await Promise.all(jobs);
+    assert.equal(peak,1);assert.equal(sends,2);assert.equal(guard.hasFailed('s'),true);
+});
+
+test('R14 missing SID never becomes a shared failure latch',async()=>{
+    const guard=new CompactionFailureGuard(),res=new http.ServerResponse({method:'POST'} as http.IncomingMessage), outcome=new RequestOutcomeReporter();
+    await guard.forward('',res,outcome,async()=>writeCompactionFailure(res,'fixture',outcome));
+    assert.equal(outcome.snapshot().retryable,false);assert.equal(guard.hasFailed(''),false);
+    guard.fail('');assert.equal(guard.hasFailed(''),false);guard.fail('owner');assert.equal(guard.hasFailed('owner'),true);
+});
+
+/** An ordinary (non-compaction) client must see one error and no synthetic success terminal before it. */
+for (const [index,makeAdapter] of constructors.entries()) {
+    if (index===0) continue;
+    test(`ordinary stream ${index}: idle timeouts do not manufacture end_turn`,{timeout:5000},async()=>{
+        const timeouts=require('../upstreamTimeouts'),previous=timeouts.UPSTREAM_STREAM_IDLE_TIMEOUT_MS;
+        timeouts.UPSTREAM_STREAM_IDLE_TIMEOUT_MS=100;
+        const upstream=http.createServer((req,res)=>{req.resume();res.writeHead(200,{'content-type':'text/event-stream'});
+            res.write('data: '+JSON.stringify(index===1?{choices:[{index:0,delta:{content:'fixture'},finish_reason:null}]}:{type:'response.output_text.delta',output_index:0,content_index:0,delta:'fixture'})+'\n\n');});
+        const port=await listen(upstream),adapter=makeAdapter(),payload={messages:[{role:'user',content:'fixture'}],stream:true};
+        const relay=http.createServer((req,res)=>{req.resume();void adapter.handle({req,res,modelId:'fixture',parsedBody:payload,rawBody:JSON.stringify(payload),provider:{id:'p',apiType:adapter.apiType,baseUrl:`http://127.0.0.1:${port}`,authMode:'none',models:[]}}).catch(()=>res.end());});
+        try { const response=await fetch(`http://127.0.0.1:${await listen(relay)}`,{method:'POST',body:'{}'});const output=await response.text();
+            assert.match(output,/fixture/);assert.equal(output.split('event: error').length,2);assert.doesNotMatch(output,/event: message_stop|"stop_reason":"end_turn"/);
+        } finally {timeouts.UPSTREAM_STREAM_IDLE_TIMEOUT_MS=previous;await close(relay);await close(upstream);}
+    });
+}

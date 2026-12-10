@@ -3,6 +3,23 @@
 import { Logger } from '../logger';
 import { sanitizeCookies, type BrowserSessionSnapshot } from './sessionStore';
 
+/** Read only the committed top-level origin, from Playwright, not the page's title or content. */
+export const NAVIGATION_ORIGIN_SCRIPT = 'return new URL(page.url()).origin;';
+
+/** Parse the tool result for the origin probe; never use a URL printed in the page snapshot. */
+export function parseNavigationOrigin(result: string): string | undefined {
+    if (!result.trimStart().startsWith('Result:')) return undefined;
+    const raw = extractResultLiteral(result);
+    if (raw === undefined) return;
+    try {
+        const value: unknown = JSON.parse(raw);
+        if (typeof value !== 'string') return;
+        const url = new URL(value);
+        if ((url.protocol === 'http:' || url.protocol === 'https:') && url.origin === value) return value;
+    } catch { /* Missing/invalid origin: do not widen the requested-origin guard. */ }
+    return undefined;
+}
+
 /** 导出脚本在页面状态未落定时返回的跳过标记。 */
 export const SKIP_MARKER = 'not-complete';
 
@@ -13,22 +30,18 @@ export const SKIP_MARKER = 'not-complete';
  * context.storageState() / context.cookies() 均不可用。
  */
 export const EXPORT_SCRIPT = `
-const ready = await page.evaluate(() => document.readyState);
-if (ready !== 'complete') {
-    return JSON.stringify({ skip: '${SKIP_MARKER}' });
-}
+const url = page.url();
+if (!/^https?:/.test(url)) return JSON.stringify({ skip: '${SKIP_MARKER}' });
+const storage = await page.evaluate(() => document.readyState === 'complete' ? {
+    url: location.href, local: Object.entries(localStorage), session: Object.entries(sessionStorage)
+} : null);
+if (!storage || storage.url !== url) return JSON.stringify({ skip: '${SKIP_MARKER}' });
 const cdp = await page.context().newCDPSession(page);
-const cookies = (await cdp.send('Network.getAllCookies')).cookies;
-const storage = await page.evaluate(() => ({
-    local: Object.entries(localStorage),
-    session: Object.entries(sessionStorage)
-}));
-return JSON.stringify({
-    url: page.url(),
-    cookies,
-    localStorage: storage.local,
-    sessionStorage: storage.session
-});
+try {
+    const cookies = (await cdp.send('Network.getCookies', { urls: [url] })).cookies;
+    if (page.url() !== url) return JSON.stringify({ skip: '${SKIP_MARKER}' });
+    return JSON.stringify({ url, cookies, localStorage: storage.local, sessionStorage: storage.session });
+} finally { await cdp.detach(); }
 `.trim();
 
 /**
@@ -38,19 +51,26 @@ return JSON.stringify({
  * 否则站点接口会抢跑在凭证生效之前（导航由调用方在注入完成后单独发起）。
  */
 export function buildImportScript(snapshot: BrowserSessionSnapshot): string {
-    const cookies = JSON.stringify(snapshot.cookies);
+    const target = new URL(snapshot.origin);
+    const domainMatches = (domain: string) => domain === target.hostname || (domain.startsWith('.') && (target.hostname === domain.slice(1) || target.hostname.endsWith(domain)));
+    // Older snapshots may contain unrelated context cookies. Keep the original cookie attributes and scopes.
+    const cookies = JSON.stringify(snapshot.cookies.filter(cookie => domainMatches(cookie.domain.toLowerCase()) && (!cookie.secure || target.protocol === 'https:')));
     const local = JSON.stringify(snapshot.localStorage);
     const session = JSON.stringify(snapshot.sessionStorage);
     return `
-const cdp = await page.context().newCDPSession(page);
+const origin = ${JSON.stringify(target.origin)};
 const cookies = ${cookies};
 if (cookies.length > 0) {
-    await cdp.send('Network.setCookies', { cookies });
+    const cdp = await page.context().newCDPSession(page);
+    try { await cdp.send('Network.setCookies', { cookies }); } finally { await cdp.detach(); }
 }
-await page.evaluate((data) => {
-    for (const [k, v] of data.local) { localStorage.setItem(k, v); }
-    for (const [k, v] of data.session) { sessionStorage.setItem(k, v); }
-}, { local: ${local}, session: ${session} });
+if (new URL(page.url()).origin === origin) {
+    await page.evaluate((data) => {
+        if (location.origin !== data.origin) return;
+        for (const [k, v] of data.local) localStorage.setItem(k, v);
+        for (const [k, v] of data.session) sessionStorage.setItem(k, v);
+    }, { origin, local: ${local}, session: ${session} });
+}
 return JSON.stringify({ restored: cookies.length });
 `.trim();
 }

@@ -1,5 +1,7 @@
 /** @file VS Code 診斷資料整理純函式。 */
 
+import { posix, win32 } from 'node:path';
+
 /** VS Code 診斷嚴重性。 */
 export type RawDiagSeverity = 'error' | 'warning' | 'information' | 'hint';
 
@@ -42,10 +44,13 @@ export interface GetErrorsOptions {
     /** 指定要保留的絕對或工作區相對檔案路徑。 */
     filePaths?: readonly string[];
     /** 工作區根目錄，用於相對路徑過濾。 */
-    workspaceRoot?: string;
+    workspaceRoots?: readonly string[];
     /** 最大回傳診斷數。 */
     limit?: number;
 }
+
+/** Raised only for a caller-correctable file filter; never contains paths or provider errors. */
+export class DiagnosticFilterError extends Error {}
 
 /** 預設最大回傳診斷數。 */
 const DEFAULT_DIAGNOSTIC_LIMIT = 10;
@@ -73,18 +78,23 @@ export function emptyErrorResult(): GetErrorsResult {
 /** 依過濾、排序與截斷規則整理 VS Code 診斷結果。 */
 export function buildGetErrorsResult(rawDiagnostics: readonly RawDiag[], options: GetErrorsOptions = {}): GetErrorsResult {
     const limit = Number.isFinite(options.limit) && Number(options.limit) > 0 ? Math.floor(Number(options.limit)) : DEFAULT_DIAGNOSTIC_LIMIT;
-    const filters = normalizeFileFilters(options.filePaths, options.workspaceRoot);
+    const roots = options.workspaceRoots ?? [];
+    const { filters, relative } = normalizeFileFilters(options.filePaths, roots);
     const filtered = filters.size > 0
-        ? rawDiagnostics.filter((diag) => filters.has(normalizePath(diag.filePath)) || filters.has(normalizeWorkspacePath(diag.filePath, options.workspaceRoot)))
+        ? rawDiagnostics.filter(diag => filters.has(normalizePath(diag.filePath)))
         : [...rawDiagnostics];
     const sorted = filtered.sort(compareDiagnostics);
     const diagnostics = sorted.slice(0, limit);
     const errors = filtered.filter((diag) => diag.severity === 'error').length;
     const warnings = filtered.filter((diag) => diag.severity === 'warning').length;
     const truncated = filtered.length > diagnostics.length;
-    if (filtered.length === 0) return emptyErrorResult();
+    const scope = relative && roots.length > 1 ? ' Relative filters apply to all workspace folders; use an absolute path to select one folder.' : '';
+    if (filtered.length === 0) {
+        const result = emptyErrorResult();
+        return { ...result, summary: result.summary + scope };
+    }
     return {
-        summary: buildSummary(filtered.length, errors, warnings, truncated, diagnostics.length),
+        summary: buildSummary(filtered.length, errors, warnings, truncated, diagnostics.length) + scope,
         truncated,
         total: filtered.length,
         errors,
@@ -108,28 +118,29 @@ function compareDiagnostics(a: RawDiag, b: RawDiag): number {
         || a.message.localeCompare(b.message);
 }
 
-/** 正規化檔案過濾集合。 */
-function normalizeFileFilters(filePaths: readonly string[] | undefined, workspaceRoot: string | undefined): Set<string> {
+/** Expand a relative filter against every open folder; absolute filters always name exactly one file. */
+function normalizeFileFilters(filePaths: readonly string[] | undefined, roots: readonly string[]): { filters: Set<string>; relative: boolean } {
     const filters = new Set<string>();
+    let relative = false;
     for (const filePath of filePaths ?? []) {
-        const trimmed = filePath.trim();
-        if (!trimmed) continue;
-        filters.add(normalizePath(trimmed));
-        if (workspaceRoot) filters.add(normalizeWorkspacePath(trimmed, workspaceRoot));
+        const input = filePath.trim();
+        if (!input) continue;
+        const key = normalizePath(input);
+        if (key.startsWith('/') || /^[a-z]:\//.test(key)) filters.add(key);
+        else {
+            if (!roots.length) throw new DiagnosticFilterError('Relative file filters require an open workspace folder; use an absolute path.');
+            relative = true;
+            for (const root of roots) filters.add(normalizePath(`${root.replace(/[\\/]+$/, '')}/${key}`));
+        }
     }
-    return filters;
+    return { filters, relative };
 }
 
-/** 正規化路徑分隔符與末尾斜線。 */
+/** Normalize dot segments and separators, preserving UNC prefixes and filename case. Only drive letters fold. */
 function normalizePath(filePath: string): string {
-    return filePath.replace(/\\/g, '/').replace(/\/+$/, '');
-}
-
-/** 正規化為工作區相對路徑。 */
-function normalizeWorkspacePath(filePath: string, workspaceRoot: string | undefined): string {
-    if (!workspaceRoot) return normalizePath(filePath);
-    const normalizedFile = normalizePath(filePath);
-    const normalizedRoot = normalizePath(workspaceRoot);
-    if (normalizedFile === normalizedRoot) return '';
-    return normalizedFile.startsWith(`${normalizedRoot}/`) ? normalizedFile.slice(normalizedRoot.length + 1) : normalizedFile;
+    const slash = filePath.replace(/\\/g, '/');
+    const normalized = /^(?:[a-z]:\/|\/\/[^/])/i.test(slash)
+        ? win32.normalize(slash).replace(/\\/g, '/').replace(/^[A-Z](?=:)/, drive => drive.toLowerCase())
+        : posix.normalize(slash);
+    return normalized.replace(/\/+$/, '') || '/';
 }

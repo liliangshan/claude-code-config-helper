@@ -8,6 +8,7 @@ import {
   randomUUID,
   timingSafeEqual,
 } from "node:crypto";
+import { OwnedFileLock } from "../sharedFiles/ownedFileLock";
 import { normalizeBytes } from "../sharedFiles/upload";
 
 export const SCREEN = "mcp__llsccaiBrowser__browser_screenshot";
@@ -35,13 +36,12 @@ async function locked<T>(dir: string, fn: () => Promise<T>): Promise<T> {
   const task = previous
     .catch(() => {})
     .then(async () => {
-      const lock = path.join(dir, ".lock");
-      const fd = await fs.open(lock, "wx", 0o600);
+      const lock = new OwnedFileLock(path.join(dir, ".lock"));
+      await lock.acquire();
       try {
         return await fn();
       } finally {
-        await fd.close();
-        await fs.unlink(lock);
+        await lock.release();
       }
     });
   queues.set(dir, task);
@@ -137,25 +137,40 @@ function oldest() {
 }
 /** Own one grant-scoped, authenticated local file list; caller rechecks the grant across async boundaries. */
 export class ArtifactIndex {
-  private readonly dir: string;
-  /** Derive a non-user-controlled directory name and sign records with a key outside the project. */
+  private root?: string;
+  private readonly scopeDirectory: string;
+  /** Directory-specific retention marker, not authorization. Callers must still validate grants for every index operation. */
+  static needsCleanup(canonicalRoot: string, grant: string): boolean {
+    const dir = path.join(canonicalRoot, '.LLSOAI', 'artifacts', ArtifactIndex.scopeName(grant));
+    return cleanupDay.get(dir) !== oldest();
+  }
+  /** Derive the same private directory name for the maintenance hint and the signed index. */
+  private static scopeName(grant: string): string {
+    return createHash('sha256').update(grant).digest('hex');
+  }
+  /** Bind the spelling of the authorized root. Resolve it before any I/O and keep all descendants symlink-free. */
   constructor(
-    private root: string,
+    private readonly rootAlias: string,
     private grant: string,
     private key: string,
     private check: () => void,
+    private readonly authorizedRoot?: string,
   ) {
-    this.dir = path.join(
-      root,
-      ".LLSOAI",
-      "artifacts",
-      createHash("sha256").update(grant).digest("hex"),
-    );
+    this.scopeDirectory = ArtifactIndex.scopeName(grant);
   }
+  /** Recheck the alias, not just the canonical path, so changing its target cannot move an existing grant. */
+  private async bindRoot(): Promise<string> {
+    this.check();
+    const root = await fs.realpath(this.rootAlias);
+    this.check();
+    if ((this.authorizedRoot !== undefined && root !== this.authorizedRoot) || (this.root !== undefined && root !== this.root)) throw Error("STALE_TARGET");
+    return this.root ??= root;
+  }
+  /** Only accessed after bindRoot; queues and retention use the same canonical directory for either spelling. */
+  private get dir(): string { return path.join(this.root!, ".LLSOAI", "artifacts", this.scopeDirectory); }
   /** Create private directory components one at a time; never traverse a preexisting symlink. */
   private async directory() {
-    this.check();
-    let parent = this.root;
+    let parent = await this.bindRoot();
     for (const part of [
       ".LLSOAI",
       "artifacts",
@@ -259,11 +274,14 @@ export class ArtifactIndex {
         updatedAt: Date.now(),
       };
       if (row.kind === "md") {
-        row.name = markdownPath(
-          this.root,
-          (e.input as { file_path?: unknown })?.file_path,
-        );
-        const file = path.join(this.root, row.name);
+        const root = await this.bindRoot();
+        const input = (e.input as { file_path?: unknown })?.file_path;
+        // Accept absolute paths under the originally bound spelling as well as its canonical spelling.
+        // Map only that root prefix; never realpath an arbitrary input to bypass the child-link policy.
+        const fromAlias = typeof input === 'string' && path.isAbsolute(input) ? path.relative(this.rootAlias, input) : undefined;
+        const insideAlias = fromAlias !== undefined && !path.isAbsolute(fromAlias) && fromAlias !== '..' && !fromAlias.startsWith('..' + path.sep);
+        row.name = markdownPath(root, insideAlias ? fromAlias : input);
+        const file = path.join(root, row.name);
         if (
           (await fs.realpath(file)) !== file ||
           !(await fs.lstat(file)).isFile()
@@ -320,6 +338,7 @@ export class ArtifactIndex {
   }
   /** Run local screenshot retention at most once per Beijing day, without loading the file list on heartbeats. */
   async cleanup() {
+    await this.bindRoot();
     if (cleanupDay.get(this.dir) !== oldest()) {
       await this.directory();
       await locked(this.dir, async () => {
@@ -342,9 +361,10 @@ export class ArtifactIndex {
     const r = (await this.rows()).find((r) => r.id === id && r.kind === kind);
     if (!r || (kind === "screen" && r.updatedAt < oldest()))
       throw Error("NOT_FOUND");
+    const root = await this.bindRoot();
     const bytes = await readRegular(
       kind === "md"
-        ? path.join(this.root, markdownPath(this.root, r.name))
+        ? path.join(root, markdownPath(root, r.name))
         : path.join(this.dir, "screenshots", r.id + ".jpg"),
       kind === "md" ? 1 << 20 : 2 << 20,
     );

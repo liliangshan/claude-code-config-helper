@@ -50,6 +50,7 @@
                 <div class="attachment-bar" data-role="attachments"></div>
             </div>
             <div class="composer-box">
+                <span class="composer-running-ring" aria-hidden="true"></span>
                 <textarea data-role="composer" rows="1" data-i18n-placeholder="composerPlaceholder" placeholder="Ask, edit, or agent…"></textarea>
                 <div class="composer-toolbar">
                     <div class="composer-toolbar__left">
@@ -77,7 +78,7 @@
                         <span class="token-meter-wrap" data-role="token-meter-wrap" hidden>
                             <button type="button" class="token-meter" data-role="token-meter" aria-haspopup="dialog" aria-expanded="false" aria-live="polite"></button>
                             <div class="token-meter-popover" data-role="token-meter-popover" role="dialog" aria-hidden="true">
-                                <div class="token-meter-popover__title" data-i18n="contextWindowTitle">上下文窗口</div>
+                                <div class="token-meter-popover__title" data-i18n="contextWindowTitle">Context window</div>
                                 <div class="token-meter-popover__row">
                                     <span class="token-meter-popover__used" data-role="token-meter-used">0/0</span>
                                     <span class="token-meter-popover__pct" data-role="token-meter-pct">0%</span>
@@ -88,9 +89,9 @@
                                 </div>
                                 <div class="token-meter-popover__legend">
                                     <span class="token-meter-popover__legend-swatch"></span>
-                                    <span data-i18n="contextWindowReserved">保留用于响应</span>
+                                    <span data-i18n="contextWindowReserved">Reserved for response</span>
                                 </div>
-                                <button type="button" class="token-meter-popover__action" data-role="token-meter-compact" data-i18n="contextWindowCompact">压缩对话</button>
+                                <button type="button" class="token-meter-popover__action" data-role="token-meter-compact" data-i18n="contextWindowCompact">Compact conversation</button>
                             </div>
                         </span>
                     </div>

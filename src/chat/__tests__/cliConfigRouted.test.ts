@@ -69,6 +69,7 @@ test('getRoutedConfigsWithRelayEnv: normal 绑定 path-based BASE_URL 与 relay 
     assert.equal(normal.cliEnv.ANTHROPIC_BASE_URL, 'http://127.0.0.1:12345/normal');
     assert.ok(normal.mcpServers?.[VSCODE_MCP_SERVER_NAME]);
     assert.equal(normal.mcpServers?.[VSCODE_MCP_SERVER_NAME]?.env?.LLS_VSCODE_TOOL_RELAY_PORT, '12345');
+    assert.equal(normal.mcpServers?.[VSCODE_MCP_SERVER_NAME]?.env?.ELECTRON_RUN_AS_NODE, '1');
 });
 
 test('getRoutedConfigsWithRelayEnv: 配置了 contextLength 时注入 CLAUDE_CODE_MAX_CONTEXT_TOKENS', async () => {

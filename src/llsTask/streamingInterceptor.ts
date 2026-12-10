@@ -99,8 +99,15 @@ export class LlsTaskStreamingInterceptor {
      */
     public feed(chunk: string): string {
         this.buffer += chunk;
-        const events = this.drainCompleteEvents();
-        return events.map((event) => this.handleEvent(event)).join('');
+        const out: string[] = [];
+        const boundary = /\r?\n\r?\n/g;
+        let start = 0, match: RegExpExecArray | null;
+        while ((match = boundary.exec(this.buffer))) {
+            out.push(this.handleEvent(this.buffer.slice(start, match.index), match[0]));
+            start = boundary.lastIndex;
+        }
+        this.buffer = this.buffer.slice(start);
+        return out.join('');
     }
 
     /**
@@ -130,28 +137,15 @@ export class LlsTaskStreamingInterceptor {
     }
 
     /**
-     * 从缓冲区取出完整 SSE event 文本。
-     *
-     * @returns 完整 event 文本列表。
-     */
-    private drainCompleteEvents(): string[] {
-        const events: string[] = [];
-        while (true) {
-            const marker = this.buffer.indexOf('\n\n');
-            if (marker < 0) break;
-            events.push(this.buffer.slice(0, marker));
-            this.buffer = this.buffer.slice(marker + 2);
-        }
-        return events;
-    }
-
-    /**
      * 处理单个 Anthropic SSE event。
      *
      * @param rawEvent 原始 event 文本。
+     * @param delimiter Original frame terminator for non-data frames.
      * @returns 改写后 event 文本。
      */
-    private handleEvent(rawEvent: string): string {
+    private handleEvent(rawEvent: string, delimiter = '\n\n'): string {
+        // Heartbeats, retry/id-only frames and empty frames carry no data; do not synthesize a data event.
+        if (!/^data(?::|$)/m.test(rawEvent)) return rawEvent + delimiter;
         const record = parseSseEvent(rawEvent);
         if (!record.data || record.data === '[DONE]') return formatSseEvent(record);
         let payload: unknown;

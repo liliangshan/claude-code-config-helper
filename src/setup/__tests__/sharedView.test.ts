@@ -56,6 +56,10 @@ test('one settings view loads wizard for missing global state and switches in pl
         settings.resolveWebviewView(view as any);
         assert.ok(view.webview.html.includes('setup.js')); assert.equal(setup.needsWizard(), true); assert.equal(opened, 0);
         assert.equal(setup.completed(), false);
+        // Rejected actions still return their own receipt after the visible error snapshot.
+        incoming.fire({type:'settings',requestId:41}); await new Promise(resolve=>setImmediate(resolve));
+        assert.ok(posted.some(item=>item.type==='setup' && item.error));
+        assert.deepEqual(posted.at(-1),{type:'setup/actionDone',requestId:41});
         await assert.rejects((setup as any).receive({ type: 'settings' }), /Complete setup/);
         (setup as any).state.lastStep = 3;
         (setup as any).state.cli = { path: '/synthetic/claude', version: '2.1.311', source: 'external', verifiedAt: Date.now() };

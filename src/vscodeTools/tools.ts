@@ -21,7 +21,7 @@ export const VSCODE_TOOL_SCHEMAS: readonly McpToolSchema<VscodeToolName>[] = [
             properties: {
                 filePaths: {
                     type: 'array',
-                    description: 'Optional file paths to filter diagnostics by absolute path or workspace-relative path.',
+                    description: 'Optional absolute or workspace-relative paths. Relative paths match in every open workspace folder; use an absolute path to select only one.',
                     items: { type: 'string' }
                 }
             },

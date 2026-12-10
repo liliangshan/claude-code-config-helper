@@ -42,28 +42,10 @@ export async function cleanupLegacyRelaySettingsSafely(): Promise<void> {
     const writer = getSettingsWriter();
     if (!manager || !writer) return;
     try {
-        await writer.cleanupLegacyRelaySettings(manager.getCurrentModel());
+        await writer.cleanupLegacyRelaySettings();
     } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         Logger.error(`清理历史 Relay settings.json 失败：${message}`);
-    }
-}
-
-/**
- * 把当前模型同步写入 Claude CLI 全局 settings。
- *
- * 该文件位于用户目录 `~/.claude/settings.json`，是原生 Claude CLI 的配置入口。
- * 写入失败只记录日志，不阻断 Chat CLI 的启动流程。
- */
-export async function syncClaudeCliModelSettingsSafely(): Promise<void> {
-    const manager = getConfigManager();
-    const writer = getSettingsWriter();
-    if (!manager || !writer) return;
-    try {
-        await writer.applyClaudeCliModel(manager.getCurrentModel());
-    } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        Logger.error(`同步 Claude CLI settings.json 模型失败：${message}`);
     }
 }
 

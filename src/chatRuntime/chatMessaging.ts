@@ -13,6 +13,7 @@ import * as vscode from 'vscode';
 import { fileURLToPath } from 'node:url';
 import * as path from 'path';
 import * as os from 'os';
+import { realpath } from 'node:fs/promises';
 
 import type { ChatComposerAttachment, ChatRoute, ChatSegment, WebviewToExtension } from '../chat/protocol';
 import { Logger } from '../logger';
@@ -20,9 +21,10 @@ import { trackConversationSend } from '../remoteWorkspace/activity';
 import { mainRemoteToken, hasMainRemoteToken, bindMainOutputCommand } from '../remoteWorkspace/mainToken';
 import { readClipboardImage } from './clipboardImages';
 import { getChatViewHost } from '../runtime';
-import { ensureChatCliStarted } from './cliLifecycle';
-import { beginRecoveryTurn, bindRecoveryAdapter } from './selfHealing';
+import { ensureChatCliStarted, stopMainCliTurn } from './cliLifecycle';
+import { beginRecoveryTurn, bindRecoveryAdapter, getInitialAdapterSession } from './selfHealing';
 import type { RecoveryContext } from './requestRecovery';
+import type { CliWriteObserver } from '../chat/cli/types';
 import { randomUUID } from 'node:crypto';
 /** 为适配器实例分配稳定身份，重建后自动隔离。 */
 const recoveryAdapterIds = new WeakMap<object, string>();
@@ -40,7 +42,7 @@ import {
 import { CLAUDE_COMPACT_COMMAND } from '../relay/tokenBudget/service';
 import { mainCompactionFailures } from '../relay/compactionFailure';
 import { getSessionIdForRoute, noteCliTurn } from './routeState';
-import { cancelRouteProcess, chatCliCancelState, chatRouteState, getStreamAdapterForRoute, hiddenCliResponseTurnsByRoute, isRouteBusy } from './routeState';
+import { mainComposerRunID, chatCliCancelState, chatRouteState, getStreamAdapterForRoute, hiddenCliResponseTurnsByRoute } from './routeState';
 import type { UpstreamTimeoutKind } from '../relay/upstreamTimeouts';
 
 /** chatMessaging 需要但仍留在 extension.ts 的协作函数集合。 */
@@ -57,8 +59,6 @@ export interface ChatMessagingDeps {
     cancelPendingResend: (reason: string) => void;
     /** 向 Webview 推送轻提示。 */
     showChatToast: (level: 'info' | 'success' | 'warn' | 'error', text: string) => Promise<void>;
-    /** 截断日志文本，避免超长内容写入输出面板。 */
-    formatLogPreview: (text: string, limit?: number) => string;
 }
 
 /** 已注入的协作函数集合，未装配前访问会抛错。 */
@@ -91,11 +91,19 @@ const UPSTREAM_TIMEOUT_CONTINUE_PROMPT = 'Continue';
 const messagingState: {
     /** 最近一次有效的 Chat 当前编辑器上下文，焦点进入 Webview 时用于保留默认文件。 */
     lastEditorAttachment?: ChatComposerAttachment;
-    /** 当前编辑器/选区刷新版本号，用于丢弃乱序完成的过期异步结果。 */
-    editorSelectionVersion: number;
     /** 上一次触发自动 Continue 的时间戳，用于冷却判断。 */
     lastUpstreamTimeoutContinueAt: number;
-} = { editorSelectionVersion: 0, lastUpstreamTimeoutContinueAt: 0 };
+} = { lastUpstreamTimeoutContinueAt: 0 };
+
+/** Last submitted default per host (including an explicit clear); invalidate only its own failed attempt. */
+const editorDeliveries = new WeakMap<NonNullable<ReturnType<typeof getChatViewHost>>, {attachment?: ChatComposerAttachment}>();
+
+/** Compare the fields sent by buildEditorAttachment, not transient cursor columns on an empty selection. */
+function sameEditorAttachment(a?: ChatComposerAttachment, b?: ChatComposerAttachment): boolean {
+    return a === b || (!!a && !!b && a.path === b.path && a.name === b.name && a.startLine === b.startLine
+        && a.endLine === b.endLine && a.startColumn === b.startColumn && a.endColumn === b.endColumn
+        && a.selectedText === b.selectedText);
+}
 
 /**
  * 打开 VS Code 文件选择器并把选中文件以 @path 形式填充到输入框。
@@ -204,35 +212,30 @@ export function sanitizeUploadFileName(name: string, mime: string): string {
  *
  * 逻辑参考 Claude Code：优先使用 activeTextEditor；当焦点进入 Webview 导致 activeTextEditor 为空、
  * 但仍有可见编辑器时，保留上一次上下文，避免默认文件被误清空。
+ * @param options 事件刷新只发变化；若合并期间焦点进入 Webview，仍可读取刚才的可见编辑器。
+ *                不传参数时强制重发，供页面 ready 或会话恢复使用。
  */
-export async function postActiveEditorAttachmentToChat(): Promise<void> {
-    const editor = vscode.window.activeTextEditor;
-    const uri = editor?.document.uri;
-    const version = ++messagingState.editorSelectionVersion;
-    if (!editor) {
-        if (vscode.window.visibleTextEditors.length > 0 && messagingState.lastEditorAttachment) {
-            await getChatViewHost()?.postMessage({ type: 'composer/defaultAttachment', attachment: messagingState.lastEditorAttachment });
-            return;
-        }
-        messagingState.lastEditorAttachment = undefined;
-        await getChatViewHost()?.postMessage({ type: 'composer/defaultAttachment' });
-        return;
+export async function postActiveEditorAttachmentToChat(options: {onlyIfChanged?: boolean; previousEditor?: vscode.TextEditor} = {}): Promise<void> {
+    const active = vscode.window.activeTextEditor;
+    const previous = options.previousEditor;
+    const editor = active?.document.uri.scheme === 'file' ? active
+        : previous && vscode.window.visibleTextEditors.includes(previous) ? previous : undefined;
+    if (editor?.document.uri.scheme === 'file') messagingState.lastEditorAttachment = buildEditorAttachment(editor);
+    else if (!vscode.window.visibleTextEditors.length) messagingState.lastEditorAttachment = undefined;
+
+    const attachment = messagingState.lastEditorAttachment;
+    const host = getChatViewHost();
+    if (!host) return;
+    const last = editorDeliveries.get(host);
+    if (options.onlyIfChanged && last && sameEditorAttachment(last.attachment, attachment)) return;
+    const attempt = {attachment};
+    editorDeliveries.set(host, attempt);
+    let delivered = false;
+    try {
+        delivered = await host.postMessage({type:'composer/defaultAttachment', attachment});
+    } finally {
+        if (!delivered && editorDeliveries.get(host) === attempt) editorDeliveries.delete(host);
     }
-    if (!uri || uri.scheme === 'comment' || uri.scheme === 'output' || uri.scheme !== 'file') {
-        if (messagingState.lastEditorAttachment && vscode.window.visibleTextEditors.length > 0) {
-            await getChatViewHost()?.postMessage({ type: 'composer/defaultAttachment', attachment: messagingState.lastEditorAttachment });
-            return;
-        }
-        messagingState.lastEditorAttachment = undefined;
-        await getChatViewHost()?.postMessage({ type: 'composer/defaultAttachment' });
-        return;
-    }
-    const attachment = buildEditorAttachment(editor);
-    if (version !== messagingState.editorSelectionVersion) {
-        return;
-    }
-    messagingState.lastEditorAttachment = attachment;
-    await getChatViewHost()?.postMessage({ type: 'composer/defaultAttachment', attachment });
 }
 
 /**
@@ -437,26 +440,35 @@ export async function resolveWorkspaceFileUri(filePath: string, cwd?: string, ma
     if (!filePath || /^(?:javascript|command|data):/i.test(filePath)) {
         throw new Error('拒绝打开不安全的文件路径');
     }
-    const localPath = /^file:\/\//i.test(filePath) ? fileURLToPath(filePath) : markdown ? decodeURIComponent(filePath) : filePath;
+    // Preserve literal percent signs, but decode valid URI escapes exactly once (including encoded traversal before containment checks).
+    const encoded = filePath.replace(/%(?![0-9a-f]{2})/gi, '%25');
+    let localPath: string;
+    try { localPath = /^file:\/\//i.test(filePath) ? fileURLToPath(encoded) : markdown ? decodeURIComponent(encoded) : filePath; }
+    catch { throw new Error('文件链接编码无效，未打开文件'); }
+    if (localPath.includes('\0')) throw new Error('文件路径无效');
     const normalizedInput = localPath.replace(/\\/g, path.sep);
     const folders = vscode.workspace.workspaceFolders;
-    const candidates = buildWorkspaceFileCandidates(cwd ? path.resolve(cwd, normalizedInput) : normalizedInput, folders);
+    const candidates = buildWorkspaceFileCandidates(normalizedInput, folders);
     if (!folders || folders.length === 0) {
         throw new Error('当前没有 workspace，无法校验文件引用');
     }
-    for (const folder of folders) {
-        const root = folder.uri.fsPath;
-        for (const inputCandidate of candidates) {
-            const candidate = path.isAbsolute(inputCandidate)
-                ? inputCandidate
-                : path.resolve(root, inputCandidate);
+    for (const inputCandidate of candidates) {
+        for (const folder of folders) {
+            const root = folder.uri.fsPath;
+            const candidate = path.resolve(cwd || root, inputCandidate);
             if (!isPathInside(candidate, root)) continue;
             const uri = vscode.Uri.joinPath(folder.uri, ...path.relative(root, candidate).split(path.sep));
             try {
                 const stat = await vscode.workspace.fs.stat(uri);
-                if (stat.type === vscode.FileType.File) return uri;
+                if (!(stat.type & vscode.FileType.File)) continue;
+                // On the filesystem served by this host, check the resolved file too (including symlinked parents).
+                if (uri.scheme === 'file' || (uri.scheme === 'vscode-remote' && vscode.env.remoteName)) {
+                    const [actual, actualRoot] = await Promise.all([realpath(uri.fsPath), realpath(root)]);
+                    if (!isPathInside(actual, actualRoot)) continue;
+                }
+                return uri;
             } catch {
-                // 尝试下一个 workspace folder。
+                // Try the remaining workspace-owned candidates; never fall back to an unchecked URI.
             }
         }
     }
@@ -510,7 +522,7 @@ export function buildWorkspaceFileCandidates(
  */
 export function isPathInside(target: string, root: string): boolean {
     const relative = path.relative(root, target);
-    return relative === '' || (!!relative && !relative.startsWith('..') && !path.isAbsolute(relative));
+    return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
 /** 发送前等待在途压缩的单轮等待时长；每轮到期后重新检查在途状态再决定是否继续等。 */
@@ -545,7 +557,7 @@ async function waitForCompactionBeforeSend(text: string, hidden: boolean, signal
     let result: 'success' | 'failed' | 'timeout' | 'skipped' = 'timeout';
     while (Date.now() - startedAt < SEND_WAIT_COMPACTION_MAX_MS) {
         signal?.throwIfAborted();
-        result = await service.waitForCompactionSettled(sessionId, SEND_WAIT_COMPACTION_ROUND_MS);
+        result = await service.waitForCompactionSettled(sessionId, SEND_WAIT_COMPACTION_ROUND_MS, signal);
         if (result !== 'timeout') break;
         if (!service.isCompactionInFlight(sessionId)) { result = 'skipped'; break; }
         Logger.info(`[compact] 压缩仍在进行，继续等待：session=${sessionId}, elapsed=${Math.round((Date.now() - startedAt) / 1000)}s`);
@@ -558,19 +570,19 @@ async function waitForCompactionBeforeSend(text: string, hidden: boolean, signal
  * 通过 stream-json CLI 适配器发送用户消息。
  *
  * taskFlow 路由复用 normal CLI 进程（仅模型不同），因此适配器与隐藏回合计数
- * 统一挂在 normal 一路；`forceRoute: 'taskFlow'` 是任务流唯一入口。
+ * 统一挂在 normal 一路；forceRoute 指定本次发送的逻辑路由。只有可见发送才同步切换界面。
  * 显式新提交解除本会话的压缩失败锁；CLI 内部重试不会经过此入口。
  *
  * @param text 用户输入文本。
  * @param options 可选路由、恢复身份及自动通知的投递前守卫；守卫失败不创建新回合。
  */
-export async function sendUserMessageToCli(text: string, options: { composerInput?: string; hidden?: boolean; suppressResponse?: boolean; forceRoute?: ChatRoute; recovery?: Readonly<RecoveryContext>; signal?: AbortSignal; beforeSend?: () => Promise<void>; isTargetCurrent?: () => boolean; remoteCommandId?: string } = {}): Promise<void> {
+export async function sendUserMessageToCli(text: string, options: { observe?: CliWriteObserver; composerInput?: string; hidden?: boolean; suppressResponse?: boolean; forceRoute?: ChatRoute; recovery?: Readonly<RecoveryContext>; signal?: AbortSignal; beforeSend?: () => Promise<void>; isTargetCurrent?: () => boolean; remoteCommandId?: string } = {}): Promise<void> {
     const release = trackConversationSend(mainRemoteToken);
     try { await sendUserMessageToCliOwned(text, options); } finally { release(); }
 }
 
 /** Run the local send workflow and bind this send's output identity across message_stop-created assistant messages. */
-async function sendUserMessageToCliOwned(text: string, options: { composerInput?: string; hidden?: boolean; suppressResponse?: boolean; forceRoute?: ChatRoute; recovery?: Readonly<RecoveryContext>; signal?: AbortSignal; beforeSend?: () => Promise<void>; isTargetCurrent?: () => boolean; remoteCommandId?: string }): Promise<void> {
+async function sendUserMessageToCliOwned(text: string, options: { observe?: CliWriteObserver; composerInput?: string; hidden?: boolean; suppressResponse?: boolean; forceRoute?: ChatRoute; recovery?: Readonly<RecoveryContext>; signal?: AbortSignal; beforeSend?: () => Promise<void>; isTargetCurrent?: () => boolean; remoteCommandId?: string }): Promise<void> {
     if ((await import('../setup/gate')).isCliUpdateInProgress()) throw new Error('CLI update in progress');
     // 压缩在途时先等它结束再发：任务流续推、自愈重发、超时 Continue 都走这里，
     // 若不拦截，新请求会与压缩摘要请求并发，压缩结果也可能被新一轮覆盖。
@@ -590,15 +602,15 @@ async function sendUserMessageToCliOwned(text: string, options: { composerInput?
     const outgoingText = text;
     // taskFlow 复用 normal CLI，进程与适配器均挂在 normal 路由下。
     const cliRoute: ChatRoute = 'normal';
-    if (options.forceRoute) {
+    const hidden = options.hidden === true;
+    if (options.forceRoute && !hidden) {
         await requireDeps().switchChatRoute(options.forceRoute, 'force-route');
     }
 
-    const hidden = options.hidden === true;
     const suppressResponse = options.suppressResponse === true;
     if (suppressResponse) hiddenCliResponseTurnsByRoute[cliRoute] += 1;
 
-    Logger.info(outgoingText.startsWith('[image-generation-result]\n') ? `图片结果通知(${route})：length=${outgoingText.length}` : `用户发送内容(${route}, hidden=${hidden})：${requireDeps().formatLogPreview(outgoingText)}`);
+    Logger.info(`Chat 输入已准备(${route}, hidden=${hidden})：length=${outgoingText.length}`);
 
     if (!hidden) {
         const assistantMessage = await createActiveAssistantMessage(route);
@@ -618,7 +630,8 @@ async function sendUserMessageToCliOwned(text: string, options: { composerInput?
         if (!options.recovery && text.trim() !== CLAUDE_COMPACT_COMMAND) {
             let cliInstanceId = recoveryAdapterIds.get(adapter);
             if (!cliInstanceId) { cliInstanceId = randomUUID(); recoveryAdapterIds.set(adapter, cliInstanceId); }
-            const identity = beginRecoveryTurn({ sessionId: getSessionIdForRoute(cliRoute), cliInstanceId, route, originalPrompt: outgoingText, deliveryState: 'unknown' });
+            // The displayed route can retain the previous process's SID while a replacement adapter awaits init.
+            const identity = beginRecoveryTurn({ sessionId: getInitialAdapterSession(adapter) ?? '', cliInstanceId, route, originalPrompt: outgoingText, deliveryState: 'unknown' });
             bindRecoveryAdapter(adapter, identity);
         } else if (options.recovery) bindRecoveryAdapter(adapter, options.recovery);
         noteCliTurn(1, options.composerInput);
@@ -627,7 +640,7 @@ async function sendUserMessageToCliOwned(text: string, options: { composerInput?
                 mainCompactionFailures.reset(getSessionIdForRoute(cliRoute));
                 mainCompactionFailures.reset('');
             }
-            await adapter.sendUserMessage(outgoingText);
+            await adapter.sendUserMessage(outgoingText, options.observe);
         } catch (error) {
             noteCliTurn(-1, '', false);
             throw error;
@@ -658,7 +671,7 @@ export async function submitRecoveryMessage(context: Readonly<RecoveryContext>, 
  */
 export async function appendUserMessageAndSend(
     text: string,
-    options: { forceRoute?: ChatRoute; isTargetCurrent?: () => boolean } = {}
+    options: { forceRoute?: ChatRoute; isTargetCurrent?: () => boolean; observe?: CliWriteObserver } = {}
 ): Promise<void> {
     await requireDeps().openBuiltInChat();
     if (options.isTargetCurrent && !options.isTargetCurrent()) return;
@@ -669,16 +682,12 @@ export async function appendUserMessageAndSend(
  * 向 CLI 发送内部消息，不在内置 Chat 中追加用户气泡。
  *
  * @param text 内部消息文本。
+ * @param route 本次投递的逻辑目标；省略时取调用瞬间的路由，不改变界面选择。
+ * @returns 本次发送完成；启动或写入失败时向调用方传递错误，不重发。
  */
 export async function sendHiddenUserMessageToCli(text: string, route: ChatRoute = chatRouteState.active): Promise<void> {
-    const previousRoute = chatRouteState.active;
-    chatRouteState.active = route;
-    try {
-        await ensureChatCliStarted();
-        await sendUserMessageToCli(text, { hidden: true });
-    } finally {
-        chatRouteState.active = previousRoute;
-    }
+    await ensureChatCliStarted();
+    await sendUserMessageToCli(text, { hidden: true, forceRoute: route });
 }
 
 /**
@@ -748,16 +757,17 @@ export async function handleUserResend(id: string, editedText?: string): Promise
 
     Logger.info(`处理 user/resend：id=${id}, index=${index}, totalBefore=${chatSessionState.messages.length}, promptLength=${promptText.length}`);
 
-    // 仅中断正在执行的请求；空闲 CLI 不发 SIGINT，避免重发时把常驻进程打退出。
-    chatCliCancelState.requested = true;
+    // A signal alone does not make it safe to truncate the old reply or send again.
+    const runId = mainComposerRunID(), epoch = chatSessionState.remoteTargetEpoch;
+    const stillSelected = () => chatSessionState.messages[index] === target && chatSessionState.remoteTargetEpoch === epoch;
     requireDeps().clearHttpExpectation('user_resend');
     requireDeps().cancelPendingResend('user_resend');
-    if (isRouteBusy('normal')) {
-        cancelRouteProcess('normal');
+    if (runId) {
+        const remote = await import('../remoteWorkspace/mainRuntime');
+        await stopMainCliTurn(() => stillSelected() && mainComposerRunID() === runId,
+            () => { chatCliCancelState.requested = true; }, () => remote.interruptMainRemote(true));
     }
-    if (isRouteBusy('taskFlow')) {
-        cancelRouteProcess('taskFlow');
-    }
+    if (!stillSelected() || mainComposerRunID()) throw new Error('会话已改变，本次未重发');
 
     // 截断：连同目标 user 消息一起删除。
     chatSessionState.messages = chatSessionState.messages.slice(0, index);

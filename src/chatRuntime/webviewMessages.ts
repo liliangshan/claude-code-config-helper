@@ -15,7 +15,7 @@ import * as path from 'path';
 import { randomUUID } from 'node:crypto';
 import { notifyRemoteChange } from '../remoteWorkspace/registry';
 import { mainRemoteRuntime, mainSessionId, mainRemoteWorkspaceRoot, interruptMainRemote } from '../remoteWorkspace/mainRuntime';
-import { promises as fs } from 'fs';
+import { listNativeHistory } from './nativeHistoryList';
 
 import { receiveImageMessage, resetImageIdentity } from '../imageTools/entry';
 import type { ImageWebviewRequest } from '../imageTools/types';
@@ -66,7 +66,7 @@ import {
     importChatClipboardImages,
     sendUserMessageToCli
 } from './chatMessaging';
-import { handleAskUserAnswers } from './cliEventHandlers';
+import { handleAskUserAnswers, replayMainQuestions } from './cliEventHandlers';
 import {
     findModelDisplayName,
     handleModelsApplyPair,
@@ -76,7 +76,7 @@ import {
     saveTaskFlowModelSelection,
     selectChatModel
 } from './modelSelection';
-import { cancelRouteProcess, chatCliCancelState, chatRouteState, chatSessionRouteById, mainComposerRunID, routes } from './routeState';
+import { chatCliCancelState, chatRouteState, chatSessionRouteById, mainComposerRunID, routes } from './routeState';
 
 /** webviewMessages 需要但仍留在 extension.ts 的协作函数集合。 */
 export interface WebviewMessagesDeps {
@@ -227,6 +227,7 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
                 cliPath: getChatCliConfigService()!.getConfig().cliPath ?? ''
             });
             await getChatViewHost()?.postMessage({ type: 'chat/running', running: !!mainComposerRunID() });
+            await replayMainQuestions();
             const titleCwd = getChatCliConfigService()?.getConfig().cwd;
             const titleSessionId = routes.normal.sessionId || (titleCwd ? await getChatCliSessionStore()?.readSessionId(titleCwd, 'normal') : '');
             if (titleCwd && titleSessionId) await pushSessionTitleToWebview(titleCwd, titleSessionId);
@@ -330,7 +331,7 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
             return;
         case 'user/cancel': {
             const runId = mainComposerRunID();
-            if (runId && routes.normal.process?.isRunning()) {
+            if (runId) {
                 const target = mainRemoteRuntime.remoteTarget();
                 await mainRemoteRuntime.stopRemote!(() => mainComposerRunID() === runId && mainRemoteRuntime.remoteTarget() === target);
                 return;
@@ -342,7 +343,7 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
             requireDeps().cancelPendingResend('user_cancel');
             requireDeps().cancelAutoContinue('user_cancel');
             getTokenBudgetServiceRef()?.releaseCliCompactions(currentChatCliSessionIdSync(), 'user cancelled');
-            cancelRouteProcess('normal');
+            // Queued sends have already been aborted. No admitted turn exists to signal or mark stopped.
             await appendAssistantSegments([{ kind: 'markdown', text: '\n（已请求取消当前输出）\n' }], true);
             return;
         }
@@ -459,15 +460,15 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
         case 'tokenBudget/compactNow': {
             const sessionId = currentChatCliSessionIdSync();
             Logger.info(`[tokenBudget] 收到 Chat 压缩会话请求：sessionId=${sessionId || '(none)'}`);
-            const started = sessionId ? getTokenBudgetServiceRef()?.compactNow(sessionId) : false;
+            const started = sessionId ? await getTokenBudgetServiceRef()?.compactNow(sessionId, () => currentChatCliSessionIdSync() === sessionId) : false;
             Logger.info(`[tokenBudget] Chat 压缩会话请求处理结果：started=${started ? 'true' : 'false'}`);
-            if (!started) {
+            if (!started && currentChatCliSessionIdSync() === sessionId) {
                 await getChatViewHost()?.postMessage({
                     type: 'compaction/failed',
                     sessionId: sessionId ?? '',
                     error: '当前上下文暂时无法压缩：请先发送至少一轮消息，或等待当前响应结束。'
                 });
-                await showChatToast('warn', '当前上下文暂时无法压缩：请先发送至少一轮消息，或等待当前响应结束。');
+                if (currentChatCliSessionIdSync() === sessionId) await showChatToast('warn', '当前上下文暂时无法压缩：请先发送至少一轮消息，或等待当前响应结束。');
             }
             return;
         }
@@ -479,70 +480,13 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
             }
             return;
         case 'sessions/list': {
-            try {
-                const cwd = getChatCliConfigService()?.getConfig().cwd
-                    ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
-                    ?? process.cwd();
-                const historyConfig = getChatCliConfigService()?.getConfig();
-                const projectDir = resolveClaudeProjectDir(cwd, historyConfig?.cliEnv.CLAUDE_CONFIG_DIR);
-                const BUF_SIZE = 65536;
-                const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-                let entries: string[];
-                try { entries = await fs.readdir(projectDir); } catch { entries = []; }
-                const items: SessionListItem[] = [];
-                await Promise.all(entries.map(async (name) => {
-                    if (!name.endsWith('.jsonl')) return;
-                    const sid = name.slice(0, -6);
-                    if (!UUID_RE.test(sid)) return;
-                    const fp = path.join(projectDir, name);
-                    try {
-                        const fh = await fs.open(fp, 'r');
-                        try {
-                            const st = await fh.stat();
-                            const buf = Buffer.allocUnsafe(BUF_SIZE);
-                            const r1 = await fh.read(buf, 0, BUF_SIZE, 0);
-                            if (r1.bytesRead === 0) return;
-                            const head = buf.toString('utf8', 0, r1.bytesRead);
-                            const firstLine = head.slice(0, head.indexOf('\n'));
-                            if (firstLine.includes('"isSidechain":true')) return;
-                            let tail = head;
-                            const tailStart = Math.max(0, st.size - BUF_SIZE);
-                            if (tailStart > 0) {
-                                const r2 = await fh.read(buf, 0, BUF_SIZE, tailStart);
-                                tail = buf.toString('utf8', 0, r2.bytesRead);
-                            }
-                            const extract = (text: string, field: string): string | undefined => {
-                                const m = text.match(new RegExp(`"${field}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`));
-                                return m ? m[1].replace(/\\n/g, ' ').replace(/\\"/g, '"').trim() : undefined;
-                            };
-                            const extractFirstUserText = (text: string): string | undefined => {
-                                const userIdx = text.indexOf('"role":"user"');
-                                if (userIdx < 0) return undefined;
-                                const m = text.slice(userIdx).match(/"text"\s*:\s*"((?:[^"\\]|\\.)*)"/);
-                                return m ? m[1].replace(/\\n/g, ' ').replace(/\\"/g, '"').trim() : undefined;
-                            };
-                            const summary =
-                                extract(tail, 'customTitle') ?? extract(head, 'customTitle') ??
-                                extract(tail, 'aiTitle') ?? extract(head, 'aiTitle') ??
-                                extract(tail, 'lastPrompt') ?? extract(tail, 'summary') ??
-                                extract(head, 'summary') ??
-                                extractFirstUserText(head);
-                            if (!summary) return;
-                            const gitBranchM = (tail.length > head.length ? tail : head + tail)
-                                .match(/"gitBranch"\s*:\s*"((?:[^"\\]|\\.)*)"/);
-                            items.push({
-                                sessionId: sid,
-                                summary,
-                                gitBranch: gitBranchM?.[1],
-                                lastModified: st.mtime.getTime(),
-                                fileSize: st.size,
-                            });
-                        } finally { await fh.close(); }
-                    } catch { /* skip */ }
-                }));
-                items.sort((a, b) => b.lastModified - a.lastModified);
-                await getChatViewHost()?.postMessage({ type: 'sessions/list/result', sessions: items });
-            } catch { /* ignore */ }
+            const config = getChatCliConfigService()?.getConfig();
+            const cwd = config?.cwd ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd();
+            const directory = resolveClaudeProjectDir(cwd, config?.cliEnv?.CLAUDE_CONFIG_DIR);
+            let sessions: SessionListItem[];
+            try { sessions = await listNativeHistory(directory, 'sidebar'); }
+            catch { sessions = []; } // Preserve the sidebar's empty-list receipt on directory-level failure.
+            await getChatViewHost()?.postMessage({ type: 'sessions/list/result', sessions });
             return;
         }
         default:
@@ -674,7 +618,7 @@ export async function postModelsSnapshot(): Promise<void> {
             });
             compactionModels.push({
                 ...baseOption,
-                selected: currentCompaction.enabled && currentCompaction.modelId === model.modelId
+                selected: currentCompaction.enabled && currentCompaction.modelId === `${provider.id}/${model.modelId}`
             });
         }
     }

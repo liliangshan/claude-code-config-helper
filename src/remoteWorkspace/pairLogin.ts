@@ -1,7 +1,7 @@
 /** @file Ephemeral QR panel for a bound VS Code workspace. Only a nonce-authorized local script and inline PNG are allowed. */
-import { randomBytes } from "node:crypto";
+import { createWebviewNonce } from "../views/webviewNonce";
 import * as vscode from "vscode";
-import { remoteRequest, type Account } from "./client";
+import { remoteRequest, temporaryStatus, type Account } from "./client";
 import type { RemoteRouteKey } from "./routes";
 
 const words: Record<string, string[]> = {
@@ -63,6 +63,7 @@ export async function showPairLogin(
   route: RemoteRouteKey,
   language: string,
   current: () => boolean,
+  onPanel?: (panel: vscode.WebviewPanel) => void,
 ): Promise<void> {
   const l = pairLabels(language),
     base = `computers/${encodeURIComponent(account.computer.id)}/pair/`;
@@ -83,33 +84,39 @@ export async function showPairLogin(
     busy = false;
   const cancel = (id: string) =>
     id ? call("cancel", { ticket: id }).catch(() => {}) : Promise.resolve();
-  const end = new Promise<void>((resolve) =>
-    panel.onDidDispose(() => {
-      disposed = true;
-      generation++;
-      clearTimeout(timer);
-      void cancel(ticket);
-      resolve();
-    }),
-  );
-  /** Close the QR on consumption, expiry or account changes; never initiate a login from a poll. */
+  let failures = 0;
+  panel.onDidDispose(() => {
+    disposed = true;
+    generation++;
+    clearTimeout(timer);
+    void cancel(ticket);
+  });
+  onPanel?.(panel);
+  /** Retry only a read of this ticket, with bounded backoff and the original deadline. */
   const poll = async (id: string, gen: number): Promise<void> => {
     if (disposed || gen !== generation) return;
     try {
-      if (!current() || Date.now() >= expires) throw new Error("PAIR_EXPIRED");
-      const v = await call<{ opened: boolean }>("status", { ticket: id });
+      if (!current()) throw new Error('UNAUTHORIZED');
+      if (Date.now() >= expires) throw new Error('PAIR_EXPIRED');
+      const v = await call<{ opened: boolean }>('status', { ticket: id });
       if (disposed || gen !== generation) return;
-      if (v.opened) {
+      if (!current() || v.opened === true) { panel.dispose(); return; }
+      if (v.opened !== false) throw new Error('INVALID_RESPONSE');
+      failures = 0;
+    } catch (error) {
+      if (disposed || gen !== generation) return;
+      const status = (error as {statusCode?:number})?.statusCode;
+      const code = error instanceof Error ? error.message : '';
+      const expired = Date.now() >= expires || (status === 410 && code === 'PAIR_EXPIRED');
+      const transient = temporaryStatus(status) || code === 'REMOTE_TRANSPORT_ERROR' || code === 'REMOTE_TIMEOUT';
+      if (!current() || expired || !transient || ++failures > 3) {
         panel.dispose();
+        const reason = !current() || status === 401 || status === 403 ? 'UNAUTHORIZED' : expired ? 'PAIR_EXPIRED' : 'PAIR_STATUS_UNAVAILABLE';
+        void vscode.window.showWarningMessage(`${l[0]} · ${reason}`);
         return;
       }
-      timer = setTimeout(() => void poll(id, gen), 1500);
-    } catch {
-      if (!disposed && gen === generation) {
-        panel.dispose();
-        void vscode.window.showWarningMessage(l[0] + " · PAIR_EXPIRED");
-      }
     }
+    timer = setTimeout(() => void poll(id, gen), Math.max(0, Math.min(expires-Date.now(), 1500 * 2 ** failures)));
   };
   /** Rotate the secret and render only validated digits, PNG bytes and fixed UI strings; countdown runs locally. */
   const issue = async () => {
@@ -119,8 +126,9 @@ export async function showPairLogin(
     clearTimeout(timer);
     try {
       if (!current()) throw new Error("UNAUTHORIZED");
-      await cancel(ticket);
-      ticket = "";
+      const previous = ticket; ticket = '';
+      await cancel(previous);
+      if (disposed || gen !== generation || !current()) return;
       const v = await call<{
         ticket: string;
         image: string;
@@ -139,9 +147,10 @@ export async function showPairLogin(
         !Number.isSafeInteger(v.expiresAt)
       )
         throw new Error("INVALID_RESPONSE");
+      failures = 0;
       ticket = v.ticket;
       expires = v.expiresAt;
-      const nonce = randomBytes(18).toString("hex");
+      const nonce = createWebviewNonce();
       panel.webview.html = `<!DOCTYPE html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'"><style nonce="${nonce}">body{font:16px system-ui;text-align:center;padding:2rem}img{width:min(70vw,256px)}b{font-size:24px;letter-spacing:3px}button{margin:6px;padding:8px}</style><h2>${l[0]}</h2><img alt="QR" src="data:image/png;base64,${v.image}"><p role="note">${l[3]}</p><p id="clock"></p><button id="refresh">${l[1]}</button><button id="close">${l[2]}</button><script nonce="${nonce}">const api=acquireVsCodeApi();function tick(){document.getElementById('clock').textContent=Math.max(0,Math.ceil((${expires}-Date.now())/1000))+' s'}tick();setInterval(tick,500);document.getElementById('refresh').onclick=()=>api.postMessage('refresh');document.getElementById('close').onclick=()=>api.postMessage('close')</script>`;
       timer = setTimeout(() => void poll(ticket, gen), 1000);
     } finally {
@@ -153,9 +162,9 @@ export async function showPairLogin(
     else if (v === "refresh") void issue().catch(() => panel.dispose());
   });
   try {
-    await issue();
-    await end;
-  } finally {
+    await issue(); // Polling belongs to the panel, not the office mutation admission.
+  } catch (error) {
     if (!disposed) panel.dispose();
+    throw error;
   }
 }

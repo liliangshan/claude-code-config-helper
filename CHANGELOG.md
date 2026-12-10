@@ -2,6 +2,52 @@
 
 All notable changes to this extension are documented in this file.
 
+## [3.2.117] - 2026-12-10
+
+### Added
+
+- A new command, "Recover Damaged Image Settings", rebuilds a damaged image configuration after confirmation. It backs up the damaged file first, keeps stored keys, and does not overwrite a configuration that another window has already repaired.
+
+### Fixed
+
+- An invalid data frame from an OpenAI-compatible provider no longer ends a chat turn as a successful empty reply. The turn now reports a single error and settles usage once.
+- A Responses turn that ends with `[DONE]` while a local tool is still pending is no longer treated as complete. The tool is not run and no follow-up is scheduled.
+- Compaction requests no longer carry ordinary chat rules, workflow tools or the idle watchdog. A dedicated compaction that returns a truncated or filtered summary is reported as failed instead of succeeding.
+- Token accounting no longer adds the previous turn's input to a turn that reports zero input, and budget counters written by several windows are merged instead of overwriting each other.
+- Requests with an invalid message structure, or that become empty after conversion, are rejected locally with a 400 instead of being sent to the provider.
+- Renaming a session appends a title record instead of rewriting the history file, so messages the CLI appended are kept. Long files and escaped titles are read correctly.
+- History lists share a bounded number of file handles, and one unreadable session file no longer fails the whole list.
+- The first response of a main chat turn stays with the right session even when it arrives before the session ID. A late or duplicate completion no longer clears the busy state of another request.
+- A hidden send, such as one waiting on compaction, no longer switches the route you selected.
+- An independent chat that failed to close keeps its session slot until the original process is confirmed stopped.
+- Task snapshots and scheduled wake-ups are claimed under a file lock. Two windows no longer overwrite each other or deliver the same wake-up twice, and delivery receipts distinguish not delivered, delivered and unknown.
+- Setup commands, the wizard and the chat picker no longer run competing operations at the same time. An empty window can save a machine-level CLI path but no longer writes project settings.
+- Update checks ignore pre-release versions, and reinstalling the same CLI release reuses the verified file instead of downloading it again.
+- Install, image and artifact locks are recovered only when the original process is confirmed gone. CLI archive extraction no longer blocks the editor.
+- In a multi-root workspace, a missing folder no longer blocks valid remote bindings, and one damaged image task file no longer hides the others. Image delivery retries no longer re-read and re-encode images while the chat is busy.
+- QR sign-in retries only the original ticket. The same SSH or WSL host can reuse its verified device binding, and account forms keep the entered password when the two entries differ.
+- Error details without an error code are shown as written instead of being replaced by a translated message.
+- Credentials in published remote workspace text are removed in raw, JSON-escaped and URL-encoded form before any length limit is applied. A late unbind receipt from a previous account no longer removes the current account's binding for the same directory.
+- Provider deletion lists the affected models and keys, focuses Cancel by default, and rejects a confirmation whose model list has changed.
+- Provider, model and image settings dialogs keep drafts on failure, support Escape and Enter without double submission, and return focus to their entry. The setup wizard no longer loses an open draft when a background refresh arrives.
+- Switching tabs in shared settings no longer rebuilds the prompt fields or loses drafts.
+- Long todo and attachment lists scroll inside the composer instead of pushing the send button out of view. Copying two different selections in a row now copies both.
+- Moving the cursor within a line no longer resends the active editor attachment, and rapid selection changes send only the final selection.
+- The running indicator on the composer no longer repaints the whole border on every frame.
+- Markdown links with nested brackets or escaped parentheses, and thinking blocks replaced mid-reply, render correctly. A compaction failure from a previous session is no longer reported to the session you switched to.
+- After a redirect, the browser session snapshot is saved under the final page's origin. The new site can be restored later without writing the previous site's data into it.
+- Rate-limit and server error responses from a provider are no longer returned with the provider's raw text. The status, error type and a redacted validation message for HTTP 400 are kept, and an idle stream timeout is recorded as a timeout rather than a cancellation.
+- Missing translations for Traditional Chinese, Japanese, Korean, French and German are now complete in the extension manifest, shared settings, notices, tool permission prompts and the French and German model editor.
+- Webview content security nonces are generated with a cryptographically secure random source.
+- The session title dialog now has a label for its input and fits narrow windows. Question labels and the composer border are easier to see in dark and high-contrast themes.
+
+### Changed
+
+- `chat.cliEnv` is now a machine-level setting. Existing workspace-level values are not migrated and no longer take effect.
+- The relay forwards only `Accept`, `Accept-Language`, `Content-Type`, `User-Agent`, `X-Request-ID` and `anthropic-beta` from the CLI. Other inbound headers are no longer sent to the provider; configure private gateway fields as provider custom headers.
+- Seven commands that only opened settings (new provider, refresh providers, set or clear current model, import and export configuration, external chat input test) are hidden from the Command Palette. They remain available from the configuration and shared settings panels.
+- Configuration export suggests a file in the current workspace, or your home folder, instead of the system root.
+
 ## [3.2.116] - 2026-12-04
 
 ### Added

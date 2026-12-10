@@ -6,7 +6,7 @@
  * 对上层（webview 消息分发）的调用通过 {@link configureChatSession} 注入。
  */
 import { randomUUID } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { constants as fsFlags, createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import * as fs from 'fs/promises';
 import * as os from 'os';
@@ -338,45 +338,78 @@ export function resolveClaudeProjectDir(cwd: string, configDir?: string): string
     return path.join(directory, 'projects', encodedCwd);
 }
 
-/**
- * 从 JSONL 会话文件中提取会话标题。
- *
- * 优先级：customTitle > aiTitle > lastPrompt > summary。
- * 仅读取文件首尾各 64KB，避免大文件全量读入。
- *
- * @param jsonlPath JSONL 会话文件绝对路径。
- * @returns 会话标题；未找到时返回空字符串。
+/** Yield whole JSONL lines, newest first, from a fixed snapshot end. Split on LF bytes before decoding UTF-8.
+ * @param fh Caller-owned read handle; memory scales with a block plus the longest line, not the transcript.
+ * @param end File size when opened; concurrent appends belong to the next read.
  */
+async function* reverseHistoryLines(fh: fs.FileHandle, end: number): AsyncGenerator<Buffer> {
+    const fragments: Buffer[] = [];
+    while (end > 0) {
+        const start = Math.max(0, end - 65536);
+        const block = Buffer.allocUnsafe(end - start);
+        let filled = 0;
+        while (filled < block.length) {
+            const { bytesRead } = await fh.read(block, filled, block.length - filled, start + filled);
+            if (!bytesRead) throw new Error('History changed during title read');
+            filled += bytesRead;
+        }
+        let right = block.length;
+        while (right > 0) {
+            const lf = block.lastIndexOf(10, right - 1);
+            const piece = block.subarray(lf + 1, right);
+            if (lf < 0) { fragments.push(piece); break; }
+            if (fragments.length) {
+                fragments.push(piece);
+                yield Buffer.concat(fragments.reverse());
+                fragments.length = 0;
+            } else if (piece.length) yield piece;
+            right = lf;
+        }
+        end = start;
+    }
+    if (fragments.length) yield Buffer.concat(fragments.reverse());
+}
+
+/** Resolve the most recent valid metadata per rank; an empty custom-title clears earlier custom names.
+ * @param fh Open history handle, also usable by the session list without opening a second descriptor.
+ * @param size Snapshot end in bytes.
+ * @param untitled Optional picker fallback, only for a history with at least one readable JSON object.
+ * @returns Display title, or empty for an empty or entirely damaged history.
+ */
+export async function readSessionTitle(fh: fs.FileHandle, size: number, untitled = ''): Promise<string> {
+    let hasRecord = false, customCleared = false, ai = '', prompt = '', summary = '';
+    for await (const line of reverseHistoryLines(fh, size)) {
+        let record: Record<string, unknown>;
+        try { record = JSON.parse(line.toString('utf8').trim()); } catch { continue; }
+        if (!record || typeof record !== 'object' || Array.isArray(record)) continue;
+        hasRecord = true;
+        if ('message' in record) continue;
+        // Older untyped metadata is supported too. Never infer metadata from a nested message/tool field.
+        const field = (type: string, key: string): string | undefined => {
+            const value = record[key];
+            return (record.type === type || record.type === undefined) && typeof value === 'string'
+                ? value.replace(/[\r\n]+/g, ' ').trim() : undefined;
+        };
+        if (!customCleared) {
+            const custom = field('custom-title', 'customTitle');
+            if (custom) return custom;
+            if (custom === '') customCleared = true;
+        }
+        ai ||= field('ai-title', 'aiTitle') ?? '';
+        if (customCleared && ai) break;
+        prompt ||= field('last-prompt', 'lastPrompt') ?? '';
+        summary ||= field('summary', 'summary') ?? '';
+    }
+    return ai || prompt || summary || (hasRecord ? untitled : '');
+}
+
+/** Read a native history title without changing it. Missing or unreadable optional history has no title. */
 export async function extractSessionTitle(jsonlPath: string): Promise<string> {
-    const BUF_SIZE = 65536;
     try {
         const fh = await fs.open(jsonlPath, 'r');
-        try {
-            const st = await fh.stat();
-            const buf = Buffer.allocUnsafe(BUF_SIZE);
-            const r1 = await fh.read(buf, 0, BUF_SIZE, 0);
-            if (r1.bytesRead === 0) return '';
-            const head = buf.toString('utf8', 0, r1.bytesRead);
-            let tail = head;
-            const tailStart = Math.max(0, st.size - BUF_SIZE);
-            if (tailStart > 0) {
-                const r2 = await fh.read(buf, 0, BUF_SIZE, tailStart);
-                tail = buf.toString('utf8', 0, r2.bytesRead);
-            }
-            const extract = (text: string, field: string): string | undefined => {
-                const m = text.match(new RegExp(`"${field}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`));
-                return m ? m[1].replace(/\\n/g, ' ').replace(/\\"/g, '"').trim() : undefined;
-            };
-            return (
-                extract(tail, 'customTitle') ?? extract(head, 'customTitle') ??
-                extract(tail, 'aiTitle') ?? extract(head, 'aiTitle') ??
-                extract(tail, 'lastPrompt') ?? extract(tail, 'summary') ??
-                extract(head, 'summary') ?? ''
-            );
-        } finally { await fh.close(); }
-    } catch {
-        return '';
-    }
+        try { return await readSessionTitle(fh, (await fh.stat()).size); }
+        finally { await fh.close(); }
+    } catch { return ''; }
 }
 
 /**
@@ -402,10 +435,8 @@ export async function pushSessionTitleToWebview(cwd: string, sessionId: string):
 /**
  * 把用户内联编辑的会话标题写回 JSONL，并刷新 Webview 顶部标题。
  *
- * 标题以独立的 `{type:"custom-title", customTitle, sessionId}` 元记录持久化：
- * 文件中已存在该记录时原地替换，否则追加到文件末尾。`customTitle` 在
- * extractSessionTitle 中优先级最高，因此写回后会立即成为展示标题。传入空标题
- * 表示清除自定义标题：删除已有 custom-title 记录，回退到自动派生标题。
+ * 每次改名只向原文件追加一行 custom-title，不改写历史消息或旧标题记录。
+ * 空标题是清除标记：旧自定义标题不再生效，展示回退到自动标题。
  *
  * @param cwd 工作区目录，用于推导 projectKey。
  * @param sessionId 目标会话 ID。
@@ -415,33 +446,23 @@ export async function writeSessionCustomTitle(cwd: string, sessionId: string, ti
     if (!sessionId) return;
     const config = getChatCliConfigService()?.getConfig();
     const jsonlPath = path.join(resolveClaudeProjectDir(cwd, config?.cliEnv?.CLAUDE_CONFIG_DIR), `${sessionId}.jsonl`);
-    let raw: string;
     try {
-        raw = await fs.readFile(jsonlPath, 'utf8');
-    } catch (e) {
-        Logger.warn('[session/set-title] 读取会话文件失败：' + (e instanceof Error ? e.message : String(e)));
-        return;
-    }
-    const trimmedTitle = (title || '').trim();
-    const eol = raw.includes('\r\n') ? '\r\n' : '\n';
-    const lines = raw.split(/\r?\n/);
-    // 过滤掉已有 custom-title 记录，稍后按需重新追加，确保最终只保留一条。
-    const kept: string[] = [];
-    for (const line of lines) {
-        if (!line.trim()) { kept.push(line); continue; }
-        let isCustomTitle = false;
-        try { isCustomTitle = (JSON.parse(line) as { type?: string }).type === 'custom-title'; } catch { isCustomTitle = false; }
-        if (!isCustomTitle) kept.push(line);
-    }
-    // 去掉尾部空行，避免重复追加后留下多余空白。
-    while (kept.length > 0 && kept[kept.length - 1].trim() === '') kept.pop();
-    if (trimmedTitle) {
-        kept.push(JSON.stringify({ type: 'custom-title', customTitle: trimmedTitle, sessionId }));
-    }
-    try {
-        await fs.writeFile(jsonlPath, kept.join(eol) + eol, 'utf8');
-    } catch (e) {
-        Logger.warn('[session/set-title] 写回会话文件失败：' + (e instanceof Error ? e.message : String(e)));
+        // Do not use 'a+': renaming a missing session must not create a title-only transcript.
+        const fh = await fs.open(jsonlPath, fsFlags.O_RDWR | fsFlags.O_APPEND);
+        try {
+            const { size } = await fh.stat();
+            const tail = Buffer.alloc(Math.min(size, 2));
+            if (tail.length) await fh.read(tail, 0, tail.length, size - tail.length);
+            const eol = tail.equals(Buffer.from('\r\n')) ? '\r\n' : '\n';
+            const separator = size && tail[tail.length - 1] !== 10 ? '\n' : '';
+            const record = { type: 'custom-title', customTitle: (title || '').trim(), sessionId };
+            // One append write; keep even a malformed unterminated last line entirely intact.
+            const entry = Buffer.from(separator + JSON.stringify(record) + eol);
+            const { bytesWritten } = await fh.write(entry);
+            if (bytesWritten !== entry.length) throw new Error('Incomplete title append');
+        } finally { await fh.close(); }
+    } catch {
+        Logger.warn('[session/set-title] 无法向已有会话追加标题记录');
         return;
     }
     await pushSessionTitleToWebview(cwd, sessionId);

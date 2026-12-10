@@ -180,7 +180,7 @@ test('diagnostics: 依嚴重性、路徑與位置排序並建立 summary', () =>
         { filePath: '/workspace/a.ts', severity: 'error', message: 'err early', line: 1, character: 2 },
         { filePath: '/workspace/c.ts', severity: 'information', message: 'info', line: 1, character: 1 }
     ];
-    const result = buildGetErrorsResult(raw, { workspaceRoot: '/workspace' });
+    const result = buildGetErrorsResult(raw, { workspaceRoots: ['/workspace'] });
 
     assert.equal(result.summary, 'Found 4 VS Code diagnostics (2 errors, 1 warning).');
     assert.equal(result.total, 4);
@@ -198,13 +198,47 @@ test('diagnostics: 支援工作區相對路徑過濾並截斷 10 條', () => {
         character: 1
     }));
     raw.push({ filePath: '/workspace/src/b.ts', severity: 'error', message: 'other', line: 1, character: 1 });
-    const result = buildGetErrorsResult(raw, { filePaths: ['src/a.ts'], workspaceRoot: '/workspace' });
+    const result = buildGetErrorsResult(raw, { filePaths: ['src/a.ts'], workspaceRoots: ['/workspace'] });
 
     assert.equal(result.total, 12);
     assert.equal(result.diagnostics.length, 10);
     assert.equal(result.truncated, true);
     assert.equal(result.summary, 'Found 12 VS Code diagnostics (6 errors, 6 warnings). Showing first 10.');
     assert.equal(result.diagnostics.some((diag) => diag.filePath.endsWith('b.ts')), false);
+});
+
+test('diagnostics: relative filters span all roots, while absolute filters keep their folder and case', () => {
+    const workspaceRoots = ['/repo/first', 'C:\\repo\\second'];
+    const paths = ['/repo/first/src/a.ts', 'c:/repo/second/src/a.ts', 'C:/repo/second/src/A.ts', 'C:/repo/second/src/only.ts'];
+    const raw = paths.map(filePath => ({ filePath, severity: 'error' as const, message: 'fixture', line: 1, character: 1 }));
+    const select = (filter: string) => buildGetErrorsResult(raw, { filePaths: [filter], workspaceRoots });
+    assert.deepEqual(select('./src/a.ts').diagnostics.map(d => d.filePath).sort(), paths.slice(0, 2).sort());
+    assert.match(select('./src/a.ts').summary, /all workspace folders/);
+    assert.deepEqual(select('C:\\repo\\second\\src\\a.ts').diagnostics.map(d => d.filePath), [paths[1]]);
+    assert.deepEqual(select('./src/only.ts').diagnostics.map(d => d.filePath), [paths[3]]);
+    assert.equal(select('src/missing.ts').total, 0);
+});
+
+test('diagnostics host: second-root results, true zero and unreadable diagnostics stay distinct', async () => {
+    const api = require('vscode');
+    const original = Object.getOwnPropertyDescriptor(api.workspace, 'workspaceFolders')!;
+    const languages = api.languages, severity = api.DiagnosticSeverity;
+    Object.defineProperty(api.workspace, 'workspaceFolders', { configurable: true, value: ['/one', '/two'].map(fsPath => ({uri:{fsPath}})) });
+    api.DiagnosticSeverity = { Error: 0 };
+    api.languages = { getDiagnostics: () => [[{fsPath:'/two/only.ts'}, [{ severity:0, message:'fixture', range:{start:{line:0,character:0}} }]]] };
+    try {
+        const { DiagnosticsHost } = require('../../vscodeTools/diagnosticsHost') as typeof import('../../vscodeTools/diagnosticsHost');
+        const host = new DiagnosticsHost();
+        const run = (file: string) => host.execute('get_errors', {filePaths:[file]});
+        const second = await run('./only.ts'); assert.ok(!second.isError); assert.equal(JSON.parse(second.content[0].text).total, 1);
+        const zero = await run('missing.ts'); assert.ok(!zero.isError); assert.equal(JSON.parse(zero.content[0].text).total, 0);
+        api.languages.getDiagnostics = () => { throw Error('private provider detail'); };
+        const failed = await run('only.ts'); assert.equal(failed.isError, true);
+        assert.deepEqual(JSON.parse(failed.content[0].text), {summary:'Could not read VS Code diagnostics.'});
+    } finally {
+        Object.defineProperty(api.workspace, 'workspaceFolders', original);
+        api.languages = languages; api.DiagnosticSeverity = severity;
+    }
 });
 
 test('vscodeMcpServer: tools/list 暴露 get_errors schema', async () => {

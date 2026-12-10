@@ -2,6 +2,7 @@
 
 import * as fs from 'fs/promises';
 import * as vscode from 'vscode';
+import { createWebviewNonce } from '../views/webviewNonce';
 
 import { postChatAd } from './topAd';
 import { cancelOfficeDialog } from '../remoteWorkspace/officeDialog';
@@ -63,6 +64,9 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
     /** 按消息 ID 合并的流式 patch 队列。 */
     private readonly patchQueue = new Map<string, Extract<ExtensionToWebview, { type: 'message/patch' }>>();
 
+    /** Destination captured at enqueue, so a delayed patch cannot follow a recreated Webview. */
+    private patchTarget?: vscode.Webview;
+
     /** patch 队列刷新定时器。 */
     private patchFlushTimer: NodeJS.Timeout | undefined;
 
@@ -98,7 +102,7 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
         this.releaseOfficeGuide?.();
         this.releaseOfficeGuide = undefined;
         if (!await (await import('../setup/gate')).requireSetup()) {
-            const nonce = this.createNonce();
+            const nonce = createWebviewNonce();
             webviewView.webview.options = { enableScripts: true };
             webviewView.webview.html = `<html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'"></head><body><p>请先完成安装配置 / Complete setup first</p><button id="setup">打开引导 / Open setup</button><script nonce="${nonce}">const api=acquireVsCodeApi();document.getElementById('setup').onclick=()=>api.postMessage({type:'setup/open'});</script></body></html>`;
             this.pendingSetupMessages = webviewView.webview.onDidReceiveMessage(message => { if (message?.type === 'setup/open') void vscode.commands.executeCommand('claudeRouter.setup.open'); });
@@ -126,6 +130,7 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
         this.imageSubscription = attachImageView('main', {
             scope: () => imageScope(getChatCliConfigService()?.getConfig().cwd ?? '', 'main', routes.normal.sessionId || chatSessionState.sessionId, this.sessionTitle.title || 'Chat'),
             post: message => { void this.postMessage(message); },
+            readyForResult: () => !this.imageResultSending && !this.imageDeliveryBusy(),
             delivered: (scope, task) => this.imageReceipts.has(scope, task),
             complete: (scope, task) => this.appendImageResult(scope, task)
         });
@@ -302,9 +307,15 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
         const webview = this.target?.webview;
         if (!webview) return false;
         if (message.type === 'message/patch') {
+            // Recreating the view does not transfer the previous renderer's incremental patches.
+            if (this.patchTarget !== webview) this.patchQueue.clear();
+            this.patchTarget = webview;
             this.enqueuePatchMessage(message);
             return true;
         }
+        // Preserve the last patch before a boundary. In particular, truncation may retain some of the patched rows.
+        if (message.type === 'session/init' || message.type === 'messages/truncate' || message.type === 'message/append'
+            || (message.type === 'chat/running' && !message.running)) this.flushPatchQueue();
         try {
             // React 前端监听 message 事件并仅处理 type === "from-extension" 的消息
             // 参考实现：window.addEventListener("message", (G) => { if (G.data.type === "from-extension") ... })
@@ -390,8 +401,9 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
     private flushPatchQueue(): void {
         if (this.patchFlushTimer) clearTimeout(this.patchFlushTimer);
         this.patchFlushTimer = undefined;
-        const webview = this.target?.webview;
-        if (!webview || this.patchQueue.size === 0) {
+        const webview = this.patchTarget;
+        this.patchTarget = undefined;
+        if (!webview || this.target?.webview !== webview || this.patchQueue.size === 0) {
             this.patchQueue.clear();
             return;
         }
@@ -407,10 +419,7 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
     /**
      * Load shared chat layout, visual polish, visible-thinking disclosures and selection-safe clipboard assets.
      *
-     * HTML 模板基于参考实现的模板结构，加载：
-     * - style.css：参考实现 CSS（已替换图标）
-     * - bridge.js：协议桥接脚本，使 React 前端与扩展协议兼容
-     * - main.js：参考实现 React 应用捆绑包
+     * main.js consumes the host's from-extension envelopes directly.
      *
      * @param webview 当前 Panel 的 Webview 实例。
      * @returns 可赋给 webview.html 的完整 HTML。
@@ -419,11 +428,10 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
         const mediaRoot = vscode.Uri.joinPath(this.context.extensionUri, 'media', 'chat');
         const htmlUri = vscode.Uri.joinPath(mediaRoot, 'index.html');
         const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'style.css'));
-        const bridgeUri = webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'bridge.js'));
         const cacheSolutionScriptUri = webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'cacheSolution.js'));
         const clipboardUri = webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'clipboard.js'));
         const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'main.js'));
-        const nonce = this.createNonce();
+        const nonce = createWebviewNonce();
         const html = await fs.readFile(htmlUri.fsPath, 'utf8');
         return html
             .replace('<body>', '<body class="sidebar-chat">')
@@ -438,24 +446,9 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
             .replace(/{{permissionStyleUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'permissionPicker.css'))))
             .replace(/{{permissionScriptUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'permissionPicker.js'))))
             .replace(/{{styleUri}}/g, String(styleUri))
-            .replace(/{{bridgeUri}}/g, String(bridgeUri))
             .replace(/{{cacheSolutionScriptUri}}/g, String(cacheSolutionScriptUri))
             .replace(/{{clipboardUri}}/g, String(clipboardUri))
             .replace(/{{markdownLinksUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'markdownLinks.js'))))
             .replace(/{{scriptUri}}/g, String(scriptUri));
-    }
-
-    /**
-     * 生成 CSP nonce。
-     *
-     * @returns 32 字符随机 nonce 字符串。
-     */
-    private createNonce(): string {
-        const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-        let text = '';
-        for (let index = 0; index < 32; index += 1) {
-            text += alphabet.charAt(Math.floor(Math.random() * alphabet.length));
-        }
-        return text;
     }
 }

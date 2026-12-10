@@ -24,6 +24,8 @@ class Control {
     setAttribute(key:string,val:string) {this.attrs[key]=val;}
     /** No advanced sections start expanded. */
     querySelector() {return null;}
+    /** Return wizard action controls for the in-flight submission lock. */
+    querySelectorAll(selector:string) {return this.all().filter(c=>selector.split(',').includes(c.tag));}
     /** Flatten live DOM descendants. */
     all():Control[] {return [this,...this.children.flatMap(c=>c.all())];}
     /** Register keyboard/cancel events without a real window. */
@@ -59,8 +61,10 @@ test('both titles and descriptions localize; advanced settings are retained and 
     }
     assert.equal(translations.size,7);render('en','plan');assert.equal(trigger().textContent,'Use existing permission settings');
     let menu=open();assert.equal(menu.children.length,2);assert.ok(menu.children.every(x=>x.attrs['aria-pressed']==='false'));
-    menu.listeners.get('cancel')!({preventDefault(){}});finish();assert.deepEqual(JSON.parse(JSON.stringify(posted.at(-1))),{type:'finish'});
+    menu.listeners.get('cancel')!({preventDefault(){}});finish();assert.deepEqual(JSON.parse(JSON.stringify(posted.at(-1))),{type:'finish',requestId:1});
+    receive({data:{type:'setup/actionDone',requestId:1}});
     render('en','plan');open().children[1].onclick!();render('en','plan');assert.equal(trigger().textContent,'Full access');finish();
-    assert.deepEqual(JSON.parse(JSON.stringify(posted.at(-1))),{type:'finish',permissionMode:'bypassPermissions',previousPermissionMode:'plan'});
+    assert.deepEqual(JSON.parse(JSON.stringify(posted.at(-1))),{type:'finish',permissionMode:'bypassPermissions',previousPermissionMode:'plan',requestId:2});
+    receive({data:{type:'setup/actionDone',requestId:2}});
     render('en','dontAsk');finish();assert.deepEqual(posted.map(m=>m.type),['ready','finish','finish','finish']);assert.ok(!('permissionMode' in posted.at(-1)));
 });

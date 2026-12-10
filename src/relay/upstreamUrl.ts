@@ -7,7 +7,6 @@
 
 import { URL } from 'url';
 
-import { Logger } from '../logger';
 
 /**
  * 安全拼接 provider.baseUrl 与目标上游路径。
@@ -35,7 +34,7 @@ export function joinUpstreamUrl(baseUrl: string, path: string): URL {
     const normalizedPath = path.replace(/\/+$/, '') || '/';
     const pathname = url.pathname.replace(/\/+$/, '') || '';
     if (pathname === normalizedPath || pathname.endsWith(normalizedPath)) {
-        Logger.warn(`[Relay] baseUrl 已包含目标路径 ${normalizedPath}，将按原路径转发：${url.toString()}`);
+        url.pathname = pathname; // Preserve query parameters in transport, never log their values.
         return url;
     }
     url.pathname = `${pathname}${normalizedPath}`;

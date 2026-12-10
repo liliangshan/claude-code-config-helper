@@ -35,6 +35,8 @@ const { createRelayRouter, parseLocalCliPath } = require('../router') as typeof 
 type RelayUpstreamRequestInfo = import('../router').RelayUpstreamRequestInfo;
 type UpstreamAdapter = import('../router').UpstreamAdapter;
 /** 模拟工作区配置实时变化，不重新创建真实 CLI。 */
+const { DebugRecorder } = require('../debugRecorder') as typeof import('../debugRecorder');
+let debugEnabled = false;
 let selectedEffort: 'auto' | 'low' | 'medium' | 'high' | 'xhigh' = 'auto';
 type ProviderConfig = import('../../types').ProviderConfig;
 type LlsTaskService = import('../../llsTask/service').LlsTaskService;
@@ -69,7 +71,7 @@ function buildProvider(): ProviderConfig {
 async function requestRouter(
     path: string,
     onStart: (info: RelayUpstreamRequestInfo) => void,
-    body: Record<string, unknown> = { model: 'p/same-model', messages: [] },
+    body: Record<string, unknown> = { model: 'p/same-model', messages: [{role:'user',content:'fixture'}] },
     onHandle?: () => void,
     llsTaskService?: LlsTaskService
 ): Promise<{ status: number; body: string; contentType: string }> {
@@ -80,7 +82,9 @@ async function requestRouter(
             onHandle?.();
             ctx.res.statusCode = 200;
             ctx.res.setHeader('content-type', 'application/json');
-            ctx.res.end(JSON.stringify({ ok: true, reasoningEffort: ctx.reasoningEffort, content: [{ type: 'text', text: 'Synthetic summary' }] }));
+            const message = { ok: true, type: 'message', stop_reason: 'end_turn', reasoningEffort: ctx.reasoningEffort, content: [{ type: 'text', text: 'Synthetic summary' }] };
+            ctx.outcome?.json(message);
+            ctx.res.end(JSON.stringify(message));
         }
     };
     const router = createRelayRouter({
@@ -92,6 +96,7 @@ async function requestRouter(
             getProviderWithSecret: async () => provider
         } as never,
         adapters: [adapter],
+        debugRecorder: new DebugRecorder(() => debugEnabled),
         llsTaskService,
         onUpstreamRequestStart: onStart
     });
@@ -234,6 +239,10 @@ const tests: TestCase[] = [
     {
         name: '/compact 请求应使用压缩专用模型而不是请求体模型',
         run: async () => {
+            const off = await requestRouter('/v1/messages', () => {}, { model:'p/same-model', messages:[{role:'user',content:'/compact'}] });
+            assert.equal(off.status, 200);
+            await assert.rejects(fs.stat(path.join(WORKSPACE_ROOT,'.LLSOAI')), {code:'ENOENT'});
+            debugEnabled = true;
             const starts: RelayUpstreamRequestInfo[] = [];
             const result = await requestRouter('/v1/messages', (info) => starts.push(info), {
                 model: 'p/same-model',
@@ -267,7 +276,29 @@ const tests: TestCase[] = [
             assert.strictEqual(files.length, 1);
             assert.match(files[0], /^compact-request-.*\.json$/);
             const snapshot = JSON.parse(await fs.readFile(path.join(dateDir, files[0]), 'utf8'));
-            assert.strictEqual(snapshot.parsedBody.messages[0].content, '/compact');
+            assert.deepEqual(Object.keys(snapshot).sort(), ['timestamp','route','apiType','requestId'].sort());
+            assert.ok(starts[0].usageContext);
+            assert.equal(snapshot.requestId, starts[0].usageContext.requestId);
+            debugEnabled = false;
+        }
+    },
+    {
+        name: 'L07 活跃任务流本身不触发本地摘要，普通压缩仍只转发一次',
+        run: async () => {
+            // Use the real in-memory service with no store. Do not arm the dormant marker.
+            const { LlsTaskService } = await import('../../llsTask/service');
+            const service = new LlsTaskService({ getResolvedUiLanguage: () => 'en' } as never);
+            try {
+                assert.ok(service.createWorkflow({ title: 'Fixture', tasks: [{ id: 'a', title: 'First', status: 'pending' }] }).ok);
+                assert.ok(service.hasActiveWorkflow());
+                let forwarded = 0;
+                const result = await requestRouter('/v1/messages', () => {}, {
+                    model: 'p/same-model', messages: [{ role: 'user', content: '/compact' }]
+                }, () => { forwarded++; }, service);
+                assert.strictEqual(forwarded, 1);
+                assert.strictEqual(result.status, 200);
+                assert.strictEqual(JSON.parse(result.body).ok, true);
+            } finally { service.dispose(); }
         }
     },
     {

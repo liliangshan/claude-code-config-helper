@@ -47,7 +47,9 @@
 .image-picker .image-picker__note { margin-top: 18px; padding: 12px 14px; border: 1px solid var(--vscode-widget-border, #3a3a3a); border-radius: 8px; background: color-mix(in srgb, var(--vscode-editor-background, #1e1e1e) 60%, transparent); }
 .image-picker .image-picker__note > p:first-child { margin-bottom: 9px; font-size: 11px; color: var(--vscode-descriptionForeground, #aaa); }
 .image-picker .image-picker__note code { display: block; margin-top: 3px; font: 11px/1.5 var(--vscode-editor-font-family, monospace); overflow-wrap: anywhere; color: var(--vscode-textLink-foreground, #75beff); }
-.image-picker .image-picker__feedback { font-size: 12px; padding-top: 12px; color: var(--vscode-inputValidation-warningForeground, #d7ba7d); }
+.image-picker .image-picker__feedback { font-size: 12px; padding-top: 12px; color: var(--vscode-foreground, inherit); }
+.image-picker .image-picker__key-row button[aria-pressed="true"] { font-weight: 600; text-decoration: underline; color: inherit; }
+.image-picker .image-picker__summary { overflow-wrap: anywhere; }
 .image-picker .image-picker__feedback:empty { display: none; }
 .image-picker .image-picker__tasks { border-top: 1px solid var(--vscode-widget-border, #3a3a3a); margin-top: 16px; padding-top: 12px; }
 .image-picker summary { cursor: pointer; font-size: 12px; color: var(--vscode-descriptionForeground, #aaa); }

@@ -32,7 +32,7 @@ import {
 } from '../parser/chatParser';
 import type { ChatSegment } from '../protocol';
 import { CliProcess } from './cliProcess';
-import type { CliChunk } from './types';
+import type { CliChunk, CliWriteObserver } from './types';
 import { JsonObjectScanner } from './jsonObjectScanner';
 
 // =============================================================================
@@ -344,7 +344,8 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
         this.disposables.push(
             this.process.onExit((event) => {
                 this.flushBuffers();
-                if (event.code === 0) {
+                if (event.code === 0 || event.cancelled === true) {
+                    // A confirmed SIGINT exit ends this process, not a successful model turn.
                     this.emitParsed({ type: 'done' });
                 } else {
                     this.emitParsed({
@@ -374,12 +375,13 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
      *
      * @param text 用户输入文本。
      */
-    public async sendUserMessage(text: string): Promise<void> {
+    public async sendUserMessage(text: string, observe?: CliWriteObserver): Promise<void> {
+        this.parserState = createChatParserState(); // An unclosed fence belongs only to the preceding turn.
         this.hasEmittedAssistantContent = false;
         this.recentAssistantText = '';
         this.streamedMessageIds.clear();
         const jsonLine = JSON.stringify(this.buildUserMessageLine(text));
-        await this.process.send(jsonLine);
+        await this.process.send(jsonLine, observe);
     }
 
     /**
@@ -457,14 +459,8 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
      */
     public parseOutput(chunk: CliChunk): ParsedCliEvent[] {
         if (chunk.source === 'stderr') {
-            // CLI 自带的调试日志行（如 [claude-code:unrecognized_model]）
-            // 不属于用户可见错误，直接丢弃避免污染聊天区。
-            if (StreamJsonCliAdapter.isDebugStderrLine(chunk.text.trim())) {
-                return [];
-            }
-            const parsed = parseChunk(this.parserState, { source: 'stderr', text: chunk.text });
-            this.parserState = parsed.state;
-            return [{ type: 'segments', segments: parsed.segments }];
+            this.stderrBuffer += chunk.text;
+            return this.drainLines('stderr').filter(event => event.type !== 'segments' || event.segments.length > 0);
         }
         return this.parseStdoutText(chunk.text);
     }
@@ -670,7 +666,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
             if (StreamJsonCliAdapter.isDebugStderrLine(line.trim())) {
                 return { type: 'segments', segments: [] };
             }
-            return { type: 'segments', segments: [{ kind: 'error', text: line }] };
+            return { type: 'segments', segments: parseChunk(this.parserState, { source: 'stderr', text: line }).segments };
         }
         try {
             const json = JSON.parse(line) as unknown;
@@ -1265,8 +1261,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
         if (state.type === 'text' && typeof blockRecord.text === 'string' && blockRecord.text) {
             state.text = blockRecord.text;
             this.registerBlockState(index, state);
-            const parsed = this.parseDisplayText(blockRecord.text);
-            return parsed.type === 'segments' ? { ...parsed, done: false } : parsed;
+            return { type: 'segments', segments: [], done: false }; // Flush the opening text together with any following deltas.
         }
 
         // Some providers include visible thinking in the opening block rather than a later delta.
@@ -1348,7 +1343,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
             if (block.type !== 'text' || block.textEmitted) continue;
             block.textEmitted = true;
             if (!block.text) continue;
-            const parsed = this.parseCompleteDisplayText(block.text);
+            const parsed = this.parseCompleteDisplayText(this.normalizeInlineThinkBlocks(block.text));
             if (parsed.type === 'segments' && parsed.segments.length > 0) {
                 this.hasEmittedAssistantContent = true;
                 this.attachResponseIdentity(parsed, this.currentMessage?.messageId);

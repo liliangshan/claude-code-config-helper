@@ -7,6 +7,7 @@
 
 import type { ModelCacheMode, ModelReasoningMode } from '../../types';
 import { applyChatExplicitPromptCache } from '../explicitPromptCache';
+import { lastConversationIndex, emptyConvertedTurn, InvalidMessagesRequest } from '../requestValidation';
 import { readThinkingEffort } from './reasoningEffort';
 import type { ReasoningEffort } from './reasoningEffort';
 import { isNativeWebSearchTool, toResponsesWebSearch, type ResponsesWebSearchTool } from './nativeWebSearch';
@@ -159,8 +160,11 @@ export function convertAnthropicToOpenAIChat(
     const systemMessage = convertSystemToMessage(source.system, warnings, cacheMode);
     if (systemMessage) messages.push(systemMessage);
     if (Array.isArray(source.messages)) {
+        const last = lastConversationIndex(source.messages);
         source.messages.forEach((message, index) => {
-            messages.push(...convertAnthropicMessage(message, `messages[${index}]`, warnings, cacheMode));
+            const converted = convertAnthropicMessage(message, `messages[${index}]`, warnings, cacheMode);
+            if (index === last && !converted.length) emptyConvertedTurn(index);
+            messages.push(...converted);
         });
     }
 
@@ -188,7 +192,11 @@ export function convertAnthropicToOpenAIChat(
         if (effort) body.reasoning_effort = effort;
     }
     if (source.stop_sequences !== undefined) body.stop = source.stop_sequences;
-    const userId = readMetadataUserId(source.metadata);
+    const metadata = source.metadata;
+    const userId = readMetadataUserId(metadata);
+    if (metadata !== undefined && (!isRecord(metadata) || Object.keys(metadata).some(key => key !== 'user_id' || typeof metadata.user_id !== 'string'))) {
+        warnings.push({path:'metadata',code:'ignored_metadata_fields',message:'Chat maps only a string metadata.user_id to user; other metadata is omitted.'});
+    }
     if (userId) body.user = userId;
     const nativeSearch = Array.isArray(source.tools) && source.tools.some(isNativeWebSearchTool);
     const tools = convertTools(source.tools, warnings, cacheMode);
@@ -304,6 +312,11 @@ function convertAnthropicMessage(
     cacheMode: ModelCacheMode
 ): OpenAIChatMessage[] {
     if (!isRecord(message)) return [];
+    if (message.role === 'system') {
+        const reminder = convertSystemToMessage(message.content, warnings, cacheMode);
+        if (!reminder) throw new InvalidMessagesRequest(`${path}.content contains no supported system text.`);
+        return [reminder];
+    }
     const role = message.role === 'assistant' ? 'assistant' : message.role === 'user' ? 'user' : undefined;
     if (!role) {
         warnings.push({ path: `${path}.role`, code: 'unsupported_role', message: '已跳过未知 role 消息。' });

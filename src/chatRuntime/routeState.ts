@@ -11,6 +11,7 @@
 import type * as vscode from 'vscode';
 import { randomUUID } from 'node:crypto';
 import type { StreamJsonCliAdapter } from '../chat/cli/cliAdapter';
+import { clearQuestions } from '../remoteWorkspace/questions';
 import type { CliProcess } from '../chat/cli/cliProcess';
 import type { ChatCliConfig } from '../chat/cli/types';
 import type { ChatRoute } from '../chat/protocol';
@@ -33,6 +34,8 @@ export interface ChatRouteRuntime {
     /** 该路由是否正在执行任务。 */
     busy: boolean;
     /** relay 侧在途请求数，busy 由其是否大于 0 推导。 */
+    /** Outstanding HTTP IDs for this route; a reset invalidates all old end receipts. */
+    relayRequests: Set<string>;
     relayActiveCount: number;
     /** 已投递但尚未收到整轮 result 的消息数，工具间 HTTP 空隙不能视为空闲。 */
     pendingTurns: number;
@@ -46,7 +49,7 @@ export interface ChatRouteRuntime {
 
 /** 创建一条路由的初始运行期状态。 */
 function createRouteRuntime(): ChatRouteRuntime {
-    return { busy: false, relayActiveCount: 0, pendingTurns: 0, sessionId: '' };
+    return { busy: false, relayRequests: new Set(), relayActiveCount: 0, pendingTurns: 0, sessionId: '' };
 }
 
 /** 两条路由（normal / taskFlow）的运行期状态容器。 */
@@ -54,9 +57,6 @@ export const routes: Record<ChatRoute, ChatRouteRuntime> = {
     normal: createRouteRuntime(),
     taskFlow: createRouteRuntime()
 };
-
-/** 按 CLI 来源累计当前一轮 assistant 文本，用于 done 时记录最终回复。 */
-export const assistantTurnTextBySource: Record<ChatRoute, string> = { normal: '', taskFlow: '' };
 
 /** 需要静默吞掉的内部 CLI 响应轮数，按路由分别统计。 */
 export const hiddenCliResponseTurnsByRoute: Record<ChatRoute, number> = { normal: 0, taskFlow: 0 };
@@ -73,8 +73,25 @@ export const chatRouteState: { active: ChatRoute } = { active: 'normal' };
 /** 用户是否主动取消了当前 CLI 回合；CLI 退出时据此区分「主动取消」与「异常退出」。 */
 export const chatCliCancelState: { requested: boolean } = { requested: false };
 
-/** 等待用户回答的 AskUserQuestion 请求，键为 requestId。 */
-export const pendingAskUserRequests = new Map<string, { route: ChatRoute; input: unknown }>();
+/** An unanswered question belongs to the adapter and conversation which issued it, even if the view is recreated. */
+export interface PendingMainQuestion {
+    route: ChatRoute;
+    input: unknown;
+    adapter: StreamJsonCliAdapter;
+    epoch?: string;
+    viewId: string; // Fresh even when a replacement CLI reuses the protocol requestId.
+    releaseRecovery?: () => void;
+}
+export const pendingAskUserRequests = new Map<string, PendingMainQuestion>();
+
+/** Discard all main-chat question capabilities and release only their originating recovery blockers. */
+export function clearMainQuestions(): void {
+    const old = [...pendingAskUserRequests.values()];
+    pendingAskUserRequests.clear();
+    clearQuestions(pendingAskUserRequests);
+    for (const question of old) question.releaseRecovery?.();
+}
+
 
 /** 是否有任意一条路由正在执行任务。 */
 export function isAnyRouteBusy(): boolean {
@@ -119,14 +136,18 @@ function publishComposerRunning(route?: ChatRoute): void {
  *
  * @param route 目标路由。
  * @param busy true 表示新增一个在途请求，false 表示结束一个。
- * @param reason 日志用途的触发原因。
+ * @param requestId Router-issued ID shared only by the start/end callbacks of the same HTTP request.
+ * @returns True only for an actual change; duplicate and pre-reset receipts are no-ops.
  */
-export function setRelayRouteBusy(route: ChatRoute, busy: boolean, reason: string): void {
+export function setRelayRouteBusy(route: ChatRoute, busy: boolean, requestId: string): boolean {
     const state = routes[route];
-    state.relayActiveCount = Math.max(0, state.relayActiveCount + (busy ? 1 : -1));
+    if (!requestId || state.relayRequests.has(requestId) === busy) return false;
+    if (busy) state.relayRequests.add(requestId); else state.relayRequests.delete(requestId);
+    state.relayActiveCount = state.relayRequests.size;
     state.busy = state.relayActiveCount > 0;
-    Logger.info(`Chat CLI 执行状态(${route})：${state.busy ? '执行中' : '空闲'}，reason=${reason}, active=${state.relayActiveCount}`);
+    Logger.info(`Chat CLI 执行状态(${route})：${state.busy ? '执行中' : '空闲'}，active=${state.relayActiveCount}`);
     publishComposerRunning(route);
+    return true;
 }
 
 /** 取指定路由的 CLI 子进程实例。 */
@@ -171,6 +192,7 @@ export function noteCliTurn(delta: 1 | -1, input = '', finished = true): void {
 /** 强制把指定路由的在途计数与 busy 状态归零，并同步给 webview。 */
 export function resetRouteBusy(route: ChatRoute): void {
     const state = routes[route];
+    state.relayRequests.clear();
     state.relayActiveCount = 0;
     state.busy = false;
     state.pendingTurns = 0;
@@ -182,12 +204,6 @@ export function resetRouteBusy(route: ChatRoute): void {
 export function resetAllRouteBusy(): void {
     resetRouteBusy('normal');
     resetRouteBusy('taskFlow');
-}
-
-/** 取消指定路由正在执行的任务并归零其 busy 状态。 */
-export function cancelRouteProcess(route: ChatRoute): void {
-    getCliProcessForRoute(route)?.cancel();
-    resetRouteBusy(route);
 }
 
 /** 根据旧 sessionId 找到触发 token 压缩的 CLI 路由，未命中时回退当前活动路由。 */

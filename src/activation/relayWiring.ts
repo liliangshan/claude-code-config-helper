@@ -17,8 +17,10 @@ import { BrowserSessionStore } from '../browserTools/sessionStore';
 import { handleUpstreamTimeoutAutoContinue, sendHiddenUserMessageToCli } from '../chatRuntime/chatMessaging';
 import { setTokenBudgetServiceRef } from '../chatRuntime/chatSession';
 import { setRelayRouteBusy, getSessionIdForRoute } from '../chatRuntime/routeState';
+import { restoreMainModelAfterTaskFlow } from '../chatRuntime/modelSelection';
 import { applyPendingNativeCompactionPolicy } from '../chatRuntime/cliLifecycle';
-import { observeRecoveryRequestStart, observeRecoveryRequestOutcome } from '../chatRuntime/selfHealing';
+import { captureRecoveryStart, observeRecoveryRequestOutcome } from '../chatRuntime/selfHealing';
+import { isRelayMessagesPath } from '../relay/server';
 import { EditorAutoOpener, extractFilePathFromToolInput } from '../editorAutoOpen';
 import type { AutoContinueScheduler } from '../llsTask/autoContinue';
 import { Logger } from '../logger';
@@ -82,7 +84,7 @@ function createTokenBudgetService(context: vscode.ExtensionContext): TokenBudget
         }
     });
     setTokenBudgetServiceRef(service);
-    context.subscriptions.push({ dispose: () => { void service.dispose(); } });
+    context.subscriptions.push({ dispose: () => { void service.dispose().catch(() => Logger.warn('[tokenBudget] 关闭时预算计数未保存。')); } });
     // 把每次 token 用量变更推送给 webview，让 bypass 下拉右侧的 token-meter
     // 渲染「used / limit · pct%」。订阅本身在扩展生命周期内一直保持。
     context.subscriptions.push(service.onDidChangeUsage((snapshot) => {
@@ -186,6 +188,7 @@ export function setupRelayPipeline(
     ] as const;
 
     const chatRelayHandler = createRelayRouter({
+        debugRecorder,
         compactionFailures: mainCompactionFailures,
         configManager,
         llsTaskService,
@@ -208,16 +211,14 @@ export function setupRelayPipeline(
                 autoContinueScheduler.notifyRequestStarted();
             }
         },
+        captureRecoveryStart,
         onUpstreamRequestStart: (info) => {
-            observeRecoveryRequestStart(info);
-            const { route } = info;
-            setRelayRouteBusy(route, true, 'relay_request_start');
-            // 新请求进来说明 CLI 仍在活动：撤销命中非任务流工具后武装的空闲看门狗，
-            // 避免在 CLI 自己发起 tool_result 往返时还兜底续推，造成抢跑。
-            if (route === 'normal') autoContinueScheduler.notifyRequestStarted();
+            // Busy accounting includes summaries; the router separately notifies the ordinary-turn watchdog.
+            if (info.usageContext) setRelayRouteBusy(info.route, true, info.usageContext.requestId);
         },
-        onUpstreamRequestEnd: ({ route }) => {
-            setRelayRouteBusy(route, false, 'relay_request_end');
+        onUpstreamRequestEnd: ({ route, usageContext }) => {
+            if (!usageContext || !setRelayRouteBusy(route, false, usageContext.requestId)) return;
+            void restoreMainModelAfterTaskFlow('relay-idle');
             // 只尝试待应用配置；生命周期模块仍检查整轮/权限/压缩状态。
             void applyPendingNativeCompactionPolicy().catch(error => Logger.warn(`应用待重启压缩策略失败：${String(error)}`));
         }
@@ -232,6 +233,8 @@ export function setupRelayPipeline(
 
     relayServer.setHandler(async (req, res) => {
         if (req.method === 'GET' && req.url === '/_lls/health') { res.writeHead(204); res.end(); return; }
+        // Admit message requests synchronously, before unrelated tool dispatchers can yield to a replacement turn.
+        if (req.method === 'POST' && isRelayMessagesPath((req.url ?? '').split('?', 1)[0])) return chatRelayHandler(req, res);
         if (await httpToolRelayHandler(req, res)) return;
         if (await handleImageRelay(req, res)) return;
         if (await browserToolRelayHandler(req, res)) return;

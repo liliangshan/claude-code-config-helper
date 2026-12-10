@@ -338,7 +338,7 @@ export type ExtensionToWebview =
      */
     | { type: 'route/changed'; route: ChatRoute }
     | { type: 'chat/running'; running: boolean; route?: ChatRoute }
-    | { type: 'cli/status'; status: 'idle' | 'running' | 'exited' | 'error'; detail?: string }
+    | { type: 'cli/status'; status: 'idle' | 'starting' | 'running' | 'exited' | 'error'; detail?: string }
     | { type: 'toast'; level: 'info' | 'success' | 'warn' | 'error'; text: string }
     | { type: 'composer/sendReceipt'; submissionId: string; accepted: boolean }
     | { type: 'composer/fill'; text: string; focus?: boolean }
@@ -365,7 +365,7 @@ export type ExtensionToWebview =
            * CLI 在回包前保持阻塞（网关不会继续转发上游请求）。
            */
           type: 'askUser/request';
-          /** control_request 的请求 ID，回包配对用。 */
+          /** 此次提问的展示 ID，重建视图时复用，不直接作为 CLI 请求 ID。 */
           requestId: string;
           /** 发起提问的 CLI 路由，回包时选择对应 adapter。 */
           route: ChatRoute;

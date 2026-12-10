@@ -9,7 +9,11 @@ import { SseStreamPrefix } from '../sseStreamPrefix';
 import type { ConversionWarning } from './anthropicToOpenAIChat';
 import { anthropicCacheFields, normalizeOpenAIUsage } from './openAIUsage';
 import { ChatWebSearchResult, type ChatSearchBlock } from './chatWebSearch';
+import { NativeWebSearchError } from './nativeWebSearch';
 import { formatAnthropicSseError } from './openAIErrorToAnthropic';
+
+/** Fixed stream failure codes shared with the Chat proxy; never include upstream data. */
+export type ChatStreamFailure = 'inline_error' | 'missing_terminal_event' | 'invalid_sse_json';
 
 /** Anthropic content block。 */
 type AnthropicContentBlock =
@@ -138,13 +142,20 @@ export class OpenAIChatToAnthropicStreamConverter {
     /** Native-search collection is opt-in and never changes ordinary function-tool handling. */
     private readonly search?: ChatWebSearchResult;
     private searchFailure?: string;
+    /** Remember a malformed data frame until EOF; comments and empty transport chunks are not data. */
+    private sawInvalidJson = false;
+    private failure?: ChatStreamFailure;
+
+    /** Return a fixed protocol failure code so an HTTP 200 cannot trigger successful completion or scheduling. */
+    public getFailure(): ChatStreamFailure | undefined { return this.failure; }
 
     /**
      * Construct an incremental converter with optional gateway-native search evidence collection.
      * @param reasoningMode Only passthrough exposes the provider's visible reasoning text.
      * @param searchQuery Explicit CLI search query; undefined keeps ordinary chat byte-compatible.
+     * @param onUsage Receive original usage for local metering before CLI compatibility defaults are applied.
      */
-    constructor(private readonly reasoningMode: ModelReasoningMode = 'off', searchQuery?: string) {
+    constructor(private readonly reasoningMode: ModelReasoningMode = 'off', searchQuery?: string, private readonly onUsage?: (usage: unknown) => void) {
         if (searchQuery !== undefined) this.search = new ChatWebSearchResult(searchQuery);
     }
 
@@ -177,6 +188,18 @@ export class OpenAIChatToAnthropicStreamConverter {
         const tail = this.buffer;
         this.buffer = '';
         const out = tail ? this.handleOpenAIEvent(tail) : '';
+        // A discarded data frame alone is not evidence for a successful empty response.
+        if (!this.state.finished && this.sawInvalidJson && !this.state.messageStartEmitted) {
+            this.failure = 'invalid_sse_json';
+            this.state.finished = true;
+            return out + formatAnthropicSseError('api_error', 'Upstream Chat stream ended without a valid JSON data frame.');
+        }
+        // A usage-only response has no choice to truncate. A started content/tool block requires a terminal.
+        if (!this.state.finished && (this.state.nextBlockIndex > 0 || this.state.toolCalls.size > 0) && !this.state.finishReason && !this.search) {
+            this.failure = 'missing_terminal_event';
+            this.state.finished = true;
+            return out + formatAnthropicSseError('api_error', 'Upstream Chat stream ended without a finish reason or [DONE].');
+        }
         return out + this.finishIfNeeded();
     }
 
@@ -212,6 +235,7 @@ export class OpenAIChatToAnthropicStreamConverter {
      * @returns Anthropic SSE 文本。
      */
     private handleOpenAIEvent(eventText: string): string {
+        if (this.state.finished) return '';
         const dataLines = eventText.split(/\r?\n/)
             .filter((line) => line.startsWith('data:'))
             .map((line) => line.slice(5).trim());
@@ -221,8 +245,11 @@ export class OpenAIChatToAnthropicStreamConverter {
         let parsed: unknown;
         try {
             parsed = JSON.parse(data) as unknown;
-        } catch (err) {
-            this.warnings.push({ path: 'sse.data', code: 'invalid_sse_json', message: `OpenAI SSE data 不是合法 JSON：${err instanceof Error ? err.message : String(err)}` });
+        } catch {
+            if (!this.sawInvalidJson) {
+                this.sawInvalidJson = true;
+                this.warnings.push({ path: 'sse.data', code: 'invalid_sse_json', message: 'OpenAI SSE data 不是合法 JSON。' });
+            }
             return '';
         }
         return this.handleChunk(parsed);
@@ -236,6 +263,11 @@ export class OpenAIChatToAnthropicStreamConverter {
      */
     private handleChunk(chunk: unknown): string {
         if (!isRecord(chunk)) return '';
+        if (chunk.error != null || chunk.type === 'error') {
+            this.failure = 'inline_error';
+            this.state.finished = true;
+            return formatAnthropicSseError('api_error', CHAT_INLINE_ERROR);
+        }
         this.readUsage(chunk);
         this.search?.collect(chunk);
         let out = this.ensureMessageStart(chunk);
@@ -257,16 +289,12 @@ export class OpenAIChatToAnthropicStreamConverter {
             if (this.search) this.search.rejectToolCall();
             else out += this.handleToolCallDeltas(delta.tool_calls);
         }
-        if (typeof choice.finish_reason === 'string' || choice.finish_reason === null) {
-            this.state.finishReason = typeof choice.finish_reason === 'string' ? choice.finish_reason : undefined;
-            // 收尾只关闭 content block，不发 message_delta：多数上游把 usage 放在
-            // finish_reason 之后的独立 chunk 里，提前收尾会让那份 usage 永远发不出去。
-            if (choice.finish_reason !== null) {
-                // thinking 先关：覆盖「只有思考、没有正文」的退化流。
-                out += this.closeThinkingBlockIfOpen();
-                out += this.closeTextBlockIfOpen();
-                out += this.closeAllToolBlocks();
-            }
+        if (typeof choice.finish_reason === 'string' && choice.finish_reason.trim()) {
+            this.state.finishReason = choice.finish_reason;
+            // Usage may arrive in a later choice with a null reason. Only [DONE]/end owns message_delta.
+            out += this.closeThinkingBlockIfOpen();
+            out += this.closeTextBlockIfOpen();
+            out += this.closeAllToolBlocks();
         }
         return out;
     }
@@ -308,6 +336,7 @@ export class OpenAIChatToAnthropicStreamConverter {
      */
     private readUsage(chunk: Record<string, unknown>): void {
         if (!isRecord(chunk.usage)) return;
+        this.onUsage?.(chunk.usage);
         const usage = normalizeOpenAIUsage(chunk.usage, 'chat');
         this.state.promptTokens = usage.inputTokens;
         this.state.cacheReadTokens = usage.cacheReadTokens;
@@ -398,9 +427,9 @@ export class OpenAIChatToAnthropicStreamConverter {
         for (const delta of deltas) {
             if (!isRecord(delta) || typeof delta.index !== 'number') continue;
             const state = this.getToolCallState(delta.index);
-            if (typeof delta.id === 'string') state.id = delta.id;
+            if (typeof delta.id === 'string' && delta.id) state.id = delta.id;
             const fn = isRecord(delta.function) ? delta.function : {};
-            if (typeof fn.name === 'string') state.name = fn.name;
+            if (typeof fn.name === 'string' && fn.name) state.name = fn.name;
             const argDelta = readToolArgumentsDelta(fn.arguments);
             state.argumentsJson += argDelta;
             out += this.maybeStartToolBlock(state);
@@ -502,7 +531,8 @@ export class OpenAIChatToAnthropicStreamConverter {
      */
     private finishIfNeeded(): string {
         if (this.state.finished) return '';
-        let out = this.closeThinkingBlockIfOpen();
+        let out = this.ensureMessageStart({});
+        out += this.closeThinkingBlockIfOpen();
         out += this.closeTextBlockIfOpen();
         out += this.closeAllToolBlocks();
         if (this.search) {
@@ -565,6 +595,14 @@ export class OpenAIChatToAnthropicStreamConverter {
     }
 }
 
+const CHAT_INLINE_ERROR = 'OpenAI Chat returned an inline error.';
+
+/** Identifies an explicit upstream error envelope (distinct from malformed response JSON). */
+export class ChatInlineError extends Error {
+    /** Do not echo upstream response content in a downstream error. */
+    constructor() { super(CHAT_INLINE_ERROR); }
+}
+
 function readToolArgumentsDelta(value: unknown): string {
     if (typeof value === 'string') return value;
     if (isRecord(value)) return JSON.stringify(value);
@@ -586,6 +624,10 @@ export function convertOpenAIChatJsonToAnthropic(
     searchQuery?: string
 ): OpenAIChatToAnthropicJsonResult {
     const source = isRecord(json) ? json : {};
+    if (source.error != null || source.type === 'error') {
+        if (searchQuery !== undefined) throw new NativeWebSearchError('Chat native web search did not complete successfully. No search result was accepted.');
+        throw new ChatInlineError();
+    }
     const warnings: ConversionWarning[] = [];
     const choice = Array.isArray(source.choices) && isRecord(source.choices[0]) ? source.choices[0] : {};
     const message = isRecord(choice.message) ? choice.message : {};

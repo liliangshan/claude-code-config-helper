@@ -112,13 +112,13 @@ test('Responses passthrough：thinking.type=enabled 时映射为 reasoning.effor
     assert.deepEqual(body.reasoning, { effort: 'medium', summary: 'auto' });
 });
 
-test('Responses passthrough：客户端 disabled 不映射等级，仍请求可见摘要', () => {
+test('Responses passthrough：客户端 disabled 时不主动请求推理或摘要', () => {
     const { body } = convertAnthropicToOpenAIResponses(
         makeAnthropicBody({ type: 'disabled', budget_tokens: 8192 }),
         { reasoningMode: 'passthrough' }
     );
 
-    assert.deepEqual(body.reasoning, { summary: 'auto' });
+    assert.equal(body.reasoning, undefined);
 });
 
 test('工作区显式思考等级：覆盖客户端预算及模型 off 策略', () => {
@@ -136,7 +136,7 @@ test('工作区显式思考等级：覆盖客户端预算及模型 off 策略', 
 
 test('auto 不额外注入参数，无客户端 thinking 时两个协议均不下发等级', () => {
     assert.equal('reasoning_effort' in convertAnthropicToOpenAIChat(makeAnthropicBody(), { reasoningMode: 'passthrough', reasoningEffort: undefined }).body, false);
-    assert.deepEqual(convertAnthropicToOpenAIResponses(makeAnthropicBody(), { reasoningMode: 'passthrough', reasoningEffort: undefined }).body.reasoning, { summary: 'auto' });
+    assert.equal(convertAnthropicToOpenAIResponses(makeAnthropicBody(), { reasoningMode: 'passthrough', reasoningEffort: undefined }).body.reasoning, undefined);
 });
 
 // ===== 方案 B-1：Chat 响应侧读回 thinking block =====

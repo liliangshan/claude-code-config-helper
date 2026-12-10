@@ -131,7 +131,27 @@ test('parallel editor messages, settings, closing and resume do not affect anoth
             assert.ok((await new EditorConversationStore(cwd, a.value.conversationId).load()).messages.some(message => message.id === `image-result-${imageTask.taskId}`));
             assert.equal(await (a.runtime as any).appendImageResult({ ...imageScope, id: 'b'.repeat(64) }, imageTask), false);
         } finally { scopeStub.mock.restore(); }
-        await a.runtime.receive({ type: 'reasoningEffort/select', effort: 'high' }); assert.equal(b.value.settings.reasoningEffort, 'auto');
+        const owner = a.runtime as any, originalCli = owner.cli, originalChild = originalCli.child;
+        const oldRequestSettings = owner.relay.settings;
+        await a.runtime.receive({ type: 'codePreview/select', enabled: true });
+        await a.runtime.receive({ type: 'reasoningEffort/select', effort: 'high' });
+        await a.runtime.receive({ type: 'cacheTtl/select', ttl: '1h' });
+        await a.runtime.receive({ type: 'subagents/select', enabled: true });
+        // A later ordinary send also takes this fast path, not just the settings handler.
+        await owner.ensureCli();
+        assert.ok(originalCli.isRunning()); assert.ok(owner.cli === originalCli && owner.cli.child === originalChild);
+        assert.deepEqual([owner.relay.settings.reasoningEffort, owner.relay.settings.cacheTtl, owner.relay.settings.subagentsEnabled], ['high', '1h', true]);
+        assert.equal(oldRequestSettings.reasoningEffort, 'auto'); assert.equal(b.value.settings.reasoningEffort, 'auto');
+        const savedRevision = a.value.revision;
+        const badArgs = t.mock.method(ChatCliConfigService.prototype, 'getConfig', () => ({cliPath:executable, cliEnv:{CLAUDE_CONFIG_DIR:path.join(cwd,'config')}, cliArgs:['--continue']}) as any);
+        try { await assert.rejects(a.runtime.receive({type:'permissionMode/select', mode:'bypassPermissions'}), /conflicting arguments/); }
+        finally { badArgs.mock.restore(); }
+        assert.equal(a.value.settings.permissionMode, 'acceptEdits'); assert.equal(a.value.revision, savedRevision);
+        const conflict = t.mock.method(require('../../chat/cli/nativeCompactionProbe'), 'probeNativeCompactionConflicts', async () => ['autoCompactEnabled']);
+        try { await assert.rejects(a.runtime.receive({type:'autoCompact/select', enabled:true}), /Auto compact unavailable: .*autoCompactEnabled/); }
+        finally { conflict.mock.restore(); }
+        assert.equal(a.value.settings.autoCompactEnabled, false); assert.equal(a.value.revision, savedRevision);
+        assert.ok(owner.cli === originalCli && originalCli.isRunning());
         await Promise.all([a.runtime.send('slow A'), b.runtime.send('slow B')]); await a.runtime.close(); await idle(b.value);
         assert.ok(b.value.messages.some(m => m.segments.some(s => s.text === 'Reply slow B')));
         const loaded = await new EditorConversationStore(cwd, a.value.conversationId).load();

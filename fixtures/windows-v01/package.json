@@ -1,0 +1,11 @@
+{
+    "name": "v01-local-process-fixture",
+    "displayName": "V01 offline process fixture",
+    "version": "0.0.1",
+    "publisher": "local-fixture",
+    "private": true,
+    "engines": { "vscode": "^1.94.0" },
+    "extensionKind": ["workspace"],
+    "main": "./host-test.cjs",
+    "activationEvents": []
+}

@@ -21,8 +21,16 @@ function wrapResult(payload: unknown): string {
         + 'Page Title: T\nURL: https://a.com/\nSnapshot: <unchanged>';
 }
 
+test('navigation origin is taken only from the probe result, never page snapshot text', () => {
+    const { parseNavigationOrigin } = require('../sessionBridge') as typeof import('../sessionBridge');
+    assert.equal(parseNavigationOrigin('Result: "https://b.test"\nSnapshot: other'), 'https://b.test');
+    for (const text of ['Snapshot: Result: "https://b.test"', 'Result: "null"', 'Result: "https://b.test/other"', 'Result: "file:///"']) {
+        assert.equal(parseNavigationOrigin(text), undefined);
+    }
+});
+
 test('EXPORT_SCRIPT: 走 CDP 读 cookie 并带 readyState 判定', () => {
-    assert.match(EXPORT_SCRIPT, /Network\.getAllCookies/);
+    assert.match(EXPORT_SCRIPT, /Network\.getCookies/);
     assert.match(EXPORT_SCRIPT, /document\.readyState/);
     assert.match(EXPORT_SCRIPT, new RegExp(SKIP_MARKER));
     // storageState 在 VS Code 内置浏览器不可用，不得出现
@@ -106,4 +114,19 @@ test('parseExportResult: 丢弃非法的 storage 条目', () => {
 
     assert.deepEqual(result?.localStorage, [['ok', 'v']]);
     assert.deepEqual(result?.sessionStorage, []);
+});
+
+/** Evaluate the generated restore logic with synthetic origins; never touch an actual session store. */
+test('legacy unrelated cookies omitted; no storage writes on blank, cross-origin or redirect; CDP always detached', async () => {
+    const {runInNewContext} = await import('node:vm');
+    const o = 'https://fixture.test';
+    const script = buildImportScript({origin:o,savedAt:'',cookies:['.fixture.test','other.test'].map(domain=>({name:'n',value:'fixture',domain,path:'/',secure:true,httpOnly:true})),localStorage:[['k','v']],sessionStorage:[['s','v']]});
+    for (const [initial,actual,fail] of [[o,o,false],[o,'https://other.test',false],['about:blank','null',false],[o,o,true]] as const) {
+        let writes=0,detaches=0;
+        const cdp={send:async (_:string,args:{cookies:{domain:string}[]})=>{assert.deepEqual(Array.from(args.cookies,c=>c.domain),['.fixture.test']);if(fail) throw Error('fixture');},detach:async()=>{detaches++;}};
+        const storage={setItem:()=>{writes++;}};
+        const result=runInNewContext(`(async()=>{${script}})()`,{URL,location:{origin:actual},localStorage:storage,sessionStorage:storage,page:{url:()=>initial,context:()=>({newCDPSession:async()=>cdp}),evaluate:(fn:Function,arg:unknown)=>fn(arg)}});
+        if(fail) await assert.rejects(result,/fixture/); else await result;
+        assert.equal(detaches,1);assert.equal(writes,!fail && initial===actual && actual===o?2:0);
+    }
 });

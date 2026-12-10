@@ -2,7 +2,7 @@
     "name": "claude-code-config-helper",
     "displayName": "%extension.displayName%",
     "description": "%extension.description%",
-    "version": "3.2.116",
+    "version": "3.2.117",
     "publisher": "liliangshan",
     "license": "MIT",
     "repository": {
@@ -49,7 +49,12 @@
             },
             {
                 "command": "claudeRouter.setup.open",
-                "title": "安装引导 / Setup",
+                "title": "%command.setup.open.title%",
+                "category": "LLS CCAI"
+            },
+            {
+                "command": "claudeRouter.image.recoverConfig",
+                "title": "%command.image.recoverConfig.title%",
                 "category": "LLS CCAI"
             },
             {
@@ -59,22 +64,22 @@
             },
             {
                 "command": "claudeRouter.setup.download",
-                "title": "下载官方 CLI / Download CLI",
+                "title": "%command.setup.download.title%",
                 "category": "LLS CCAI"
             },
             {
                 "command": "claudeRouter.setup.update",
-                "title": "检查 CLI 更新 / Update CLI",
+                "title": "%command.setup.update.title%",
                 "category": "LLS CCAI"
             },
             {
                 "command": "claudeRouter.setup.verify",
-                "title": "选择并验证 CLI / Verify CLI",
+                "title": "%command.setup.verify.title%",
                 "category": "LLS CCAI"
             },
             {
                 "command": "claudeRouter.setup.rollback",
-                "title": "回退 CLI / Rollback CLI",
+                "title": "%command.setup.rollback.title%",
                 "category": "LLS CCAI"
             },
             {
@@ -362,7 +367,7 @@
                     "type": "object",
                     "default": {},
                     "description": "%configuration.chat.cliEnv.description%",
-                    "scope": "machine-overridable"
+                    "scope": "machine"
                 },
                 "claudeCodeConfigHelper.chat.permissionMode": {
                     "type": "string",
@@ -624,22 +629,32 @@
                     "command": "claudeRouter.reloadWindow"
                 },
                 {
-                    "command": "claudeRouter.newProvider"
+                    "command": "claudeRouter.newProvider",
+                    "when": "false"
                 },
                 {
-                    "command": "claudeRouter.refreshProviders"
+                    "command": "claudeRouter.refreshProviders",
+                    "when": "false"
                 },
                 {
-                    "command": "claudeRouter.setCurrentModel"
+                    "command": "claudeRouter.setCurrentModel",
+                    "when": "false"
                 },
                 {
-                    "command": "claudeRouter.clearCurrentModel"
+                    "command": "claudeRouter.clearCurrentModel",
+                    "when": "false"
                 },
                 {
-                    "command": "claudeRouter.exportConfig"
+                    "command": "claudeRouter.exportConfig",
+                    "when": "false"
                 },
                 {
-                    "command": "claudeRouter.importConfig"
+                    "command": "claudeRouter.importConfig",
+                    "when": "false"
+                },
+                {
+                    "command": "claudeRouter.testSimulateEnter",
+                    "when": "false"
                 },
                 {
                     "command": "claudeRouter.editProviderItem",
@@ -705,7 +720,8 @@
         }
     },
     "scripts": {
-        "vscode:prepublish": "npm run compile",
+        "vscode:prepublish": "npm run verify:release",
+        "verify:release": "npm run compile && node scripts/verify-release.cjs",
         "compile": "tsc -p ./",
         "watch": "tsc -watch -p ./",
         "typecheck": "tsc --noEmit -p ./",

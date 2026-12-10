@@ -32,6 +32,22 @@ test("chat login submits one password without native prompts or outbound secret 
   ui.cancel();
 });
 
+/** Only explicitly classified failures carry a code; plain prompts may contain identical text. */
+test('R32 host keeps display details separate from the error discriminator', async () => {
+  const sent: RemoteOfficeResponse[] = [];
+  const ui = new ChatOfficePrompts('fixture-office-detail', {context:{}, current:()=>true, post:m=>sent.push(m)});
+  const literal = 'Directory: HTTPS_REQUIRED';
+  for (const [kind, code] of [['info', undefined], ['warning', undefined], ['error', undefined], ['error', 'HTTPS_REQUIRED']] as const) {
+    const pending = kind === 'info' ? ui.showInformationMessage(literal,{}) : kind === 'warning' ? ui.showWarningMessage(literal) : ui.showErrorMessage(literal,code);
+    const frame = sent.at(-1);
+    assert.ok(frame?.type === 'remoteOffice/prompt');
+    assert.equal(frame.prompt.kind,kind); assert.equal(frame.prompt.detail,literal);
+    assert.equal(frame.prompt.errorCode,code); assert.equal(Object.prototype.hasOwnProperty.call(frame.prompt,'errorCode'),code !== undefined);
+    ui.reply(frame.promptId,{action:'dismiss'}); await pending;
+  }
+  ui.cancel();
+});
+
 /** Verification help belongs to the field, not a pre-form alert, and survives a validation retry. */
 test('verification prompt attaches localized help below the code input', async () => {
   const sent: RemoteOfficeResponse[] = [];
@@ -181,8 +197,15 @@ test("saved passwords cannot be silently applied to a different account", async 
     const login = ui.login("global", ["Remote", "URL", "Email", "Password"], remoteRouteLabels("en"), { email: "saved@example.com", password: "OLD_PASSWORD" });
     const prompt = sent[0] as Extract<RemoteOfficeResponse, { type: "remoteOffice/prompt" }>;
     ui.reply(prompt.promptId, { fields: { route: "global", email, password } });
-    if (!password) await assert.rejects(login, /PASSWORD_REQUIRED/);
-    else assert.equal((await login).password, "NEW_PASSWORD");
+    if (!password) {
+      await new Promise(r=>setImmediate(r));
+      const retry=sent.at(-1) as typeof prompt;
+      assert.equal(retry.prompt.fields?.[0].secret,true);
+      assert.ok(retry.prompt.fields?.[0].hint?.includes('password'));
+      assert.equal(retry.prompt.fields?.[0].value,undefined);
+      ui.reply(retry.promptId,{fields:{value:'replacement-test'}});
+      const result=await login;assert.equal(result.email,email);assert.equal(result.password,'replacement-test');
+    } else assert.equal((await login).password, "NEW_PASSWORD");
     ui.cancel();
   }
 });

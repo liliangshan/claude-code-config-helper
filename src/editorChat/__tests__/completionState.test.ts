@@ -103,14 +103,32 @@ test('parallel AskUserQuestion accepts remote selections once and closes the loc
     try {
         const input={questions:[{question:'Choose?',options:[{label:'A'},{label:'B'}]}]};
         await f.owned.onEvent({type:'tool/permissionRequest',requestId:'local-ask',toolName:'AskUserQuestion',input});
+        const viewId=f.posted.find(m=>m.type==='askUser/request').requestId;
         const question=f.runtime.remoteQuestions()[0];assert.ok(question);
         await f.runtime.answerRemoteQuestion(question.id,[{selected:[1]}],'notes');
         assert.equal(replies.length,1);assert.deepEqual({...replies[0].response.updatedInput.answers},{'Choose?':'B'});
         assert.deepEqual(replies[0].response.updatedInput.annotations,{'Choose?':{notes:'notes'}});
-        assert.ok(f.posted.some(message=>message.type==='askUser/closed'&&message.requestId==='local-ask'));
-        await f.runtime.receive({type:'askUser/answers',requestId:'local-ask',route:'normal',answers:{'Choose?':'A'}});
+        assert.ok(f.posted.some(message=>message.type==='askUser/closed'&&message.requestId===viewId));
+        await f.runtime.receive({type:'askUser/answers',requestId:viewId,route:'normal',answers:{'Choose?':'A'}});
         assert.equal(replies.length,1);assert.deepEqual(f.runtime.remoteQuestions(),[]);
     } finally {await f.close();}
+});
+
+/** Missing input is a valid case for ordinary approvals, never an implicit answer to a malformed question. */
+test('parallel malformed AskUserQuestion is denied even in bypass mode, and argument-free tools can be declined', async () => {
+    const f = await fixture();
+    const window = require('vscode').window, previous = window.showWarningMessage;
+    const replies: string[] = [];
+    f.owned.adapter = {respondToToolPermission: (_id: string, reply: {behavior: string}) => replies.push(reply.behavior), dispose() {}};
+    try {
+        f.owned.applied = JSON.stringify({permissionMode:'bypassPermissions'});
+        await f.owned.onEvent({type:'tool/permissionRequest',requestId:'invalid',toolName:'AskUserQuestion'});
+        assert.deepEqual(f.runtime.remoteQuestions(), []);
+        f.owned.applied = JSON.stringify({permissionMode:'acceptEdits'});
+        window.showWarningMessage = async (message: string) => { assert.match(message,/无参数/); return undefined; };
+        await f.owned.onEvent({type:'tool/permissionRequest',requestId:'no-args',toolName:'Other'});
+        assert.deepEqual(replies,['deny','deny']); assert.equal(f.runtime.remoteWaitingApproval(),false);
+    } finally {window.showWarningMessage=previous; await f.close();}
 });
 
 /** Left/editor browsers bypass only the extension's duplicate modal; unrelated tools still require confirmation. */
@@ -242,14 +260,19 @@ test('remote outcome waits for true completion and preserves command identity', 
 test('remote completion delivers queued local wakeups without workspace reservation errors', async t => {
     const f = await fixture();
     const delivered: string[] = [];
-    t.mock.method(f.runtime, 'send', async (text: string) => {
+    t.mock.method(f.runtime, 'send', async (text: string, _a: unknown, _c: unknown, _image: unknown, observe: import('../../chat/cli/types').CliWriteObserver) => {
         assert.equal(f.runtime.remoteOutcome?.commandId, 'remote-wakeup-fixture');
-        delivered.push(text);
+        observe('attempted'); delivered.push(text); observe('confirmed');
     });
     try {
         f.owned.remoteCommand = 'remote-wakeup-fixture';
-        f.owned.wakeupQueue.push('queued local wakeup');
+        const phases: string[] = [];
+        const delivering = f.owned.wakeups.onFire({prompt:'queued local wakeup'}, (phase: string) => phases.push(phase));
+        assert.deepEqual(phases, []);
+        assert.equal(delivered.length, 0);
         await f.result();
+        await delivering;
+        assert.deepEqual(phases, ['attempted', 'confirmed']);
         assert.deepEqual(delivered, ['queued local wakeup']);
         const outcome = JSON.stringify(f.runtime.remoteOutcome);
         assert.equal(f.runtime.remoteOutcome?.status, 'succeeded');
@@ -294,7 +317,8 @@ test('completed left chat accepts late CLI messages without reopening the finish
         assert.equal(JSON.stringify(f.data.messages), transcript);
         assert.equal(f.posted.some(message => message.type === 'message/error'), false);
         upstreamStatus = 403;
-        const upstreamDenied = await fetch(`${originalUrl}/v1/messages`, { method: 'POST', headers: { connection: 'close' }, body: '{}' });
+        // Use a valid Messages envelope so the denial comes from the fixture upstream, not local validation.
+        const upstreamDenied = await fetch(`${originalUrl}/v1/messages`, { method: 'POST', headers: { connection: 'close' }, body: JSON.stringify({model:'p/m',messages:[{role:'user',content:'fixture'}],max_tokens:8}) });
         assert.equal(upstreamDenied.status, 403); assert.equal((await upstreamDenied.json() as any).error.message, 'Real provider refusal');
         assert.equal(forwarded, 2, 'A genuine upstream permission failure must not be hidden or converted to success');
         await f.runtime.cancel();

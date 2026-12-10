@@ -9,6 +9,8 @@ export interface RecoveryFailure {
     status?: number;
     code?: string;
     retryAfter?: string | number;
+    /** An authoritative relay failure for this request must not replay the turn. */
+    retryable?: false;
 }
 /** 可观察状态。 */
 export type RecoveryState = 'awaiting_request' | 'running' | 'native_retry' | 'waiting_recovery' | 'recovering' | 'succeeded' | 'exhausted' | 'cancelled' | 'non_retryable';
@@ -123,10 +125,11 @@ export class RequestRecoveryController {
         this.publish();
     }
 
-    /** 请求失败先保存证据；必须等待 CLI 最终失败。 */
+    /** Match the registered request before applying its retry policy; a stale receipt cannot stop another turn. */
     public onRelayRequestFinished(id: RecoveryIdentity, requestId: string, failure?: RecoveryFailure): void {
         if (!this.matches(id) || !this.requests.delete(requestId)) return;
         this.finishedRequests.add(requestId);
+        if (failure?.retryable === false) { this.stopAutomaticRetry(id, failure); return; }
         if (failure) this.context!.lastFailure = { ...failure };
         if (this.terminal && this.context!.state === 'waiting_recovery') this.armTimer();
     }
@@ -167,6 +170,10 @@ export class RequestRecoveryController {
     /** 仅明确等待请求且无阻塞时安排停滞恢复；执行器须先终止旧进程。 */
     public onExpectedRequestTimeout(id: RecoveryIdentity): boolean {
         if (!this.matches(id) || this.terminal || this.context!.state !== 'awaiting_request' || this.blockers.size || this.requests.size) return false;
+        if (this.context!.deliveryState === 'unknown') {
+            // Do not restart or resubmit solely because no HTTP start was observed. Keep listening to the live turn.
+            return false;
+        }
         this.terminal = true;
         this.scheduleRecovery({ stage: 'cli_to_relay', code: 'cli_request_stalled' });
         return true;
@@ -177,7 +184,8 @@ export class RequestRecoveryController {
         const c = this.context!;
         c.lastFailure = { ...failure };
         c.nextRetryAt = undefined;
-        if (classifyFailure(failure) !== 'temporary') c.state = 'non_retryable';
+        // A transient fault is not proof that this submission never reached the CLI. Wait for manual reconciliation.
+        if (c.deliveryState === 'unknown' || classifyFailure(failure) !== 'temporary') c.state = 'non_retryable';
         else if (c.attemptsUsed >= RECOVERY_DELAYS_MS.length) c.state = 'exhausted';
         else {
             c.state = 'waiting_recovery';

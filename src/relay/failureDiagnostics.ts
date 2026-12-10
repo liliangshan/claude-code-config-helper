@@ -2,7 +2,7 @@
 import type { UpstreamRequestContext } from './router';
 
 /** Gather credential values locally so echoed provider/custom/client secrets are removed before logging. */
-export function relayDiagnosticSecrets(ctx: Pick<UpstreamRequestContext, 'provider' | 'req'>): string[] {
+export function relayDiagnosticSecrets(ctx: Pick<UpstreamRequestContext, 'provider'> & Partial<Pick<UpstreamRequestContext, 'req'>>): string[] {
     const values = [ctx.provider?.apiKey || ''];
     for (const header of ctx.provider?.customHeaders || []) if (header.value) values.push(header.value);
     for (const [name, value] of Object.entries(ctx.req?.headers || {})) {
@@ -24,7 +24,9 @@ export function safeRelayDiagnostic(value: unknown, secrets: readonly string[] =
     // Arbitrary response fields echoed inside an error message are not useful diagnostic prose.
     text = text.replace(/(["']?(?:messages|input|prompt|body|request_body|response_body|content|output)["']?\s*[:=])\s*(?:\[[\s\S]*|\{[\s\S]*|"[^"\r\n]*(?:"|$)|'[^'\r\n]*(?:'|$))/gi, '$1 [PAYLOAD REDACTED]');
     for (const secret of [...secrets].filter(Boolean).sort((a, b) => b.length - a.length)) {
-        for (const variant of new Set([secret, JSON.stringify(secret).slice(1, -1), encodeURIComponent(secret)])) {
+        const variants = new Set([secret, JSON.stringify(secret).slice(1, -1)]);
+        try { variants.add(encodeURIComponent(secret)); } catch { /* Unpaired surrogate has no URI form. */ }
+        for (const variant of variants) {
             text = text.split(variant).join('[REDACTED]');
         }
     }

@@ -1,13 +1,14 @@
 /** @file Onboarding and explicit CLI installation/update controller. */
 import * as vscode from 'vscode';
 import * as path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createWebviewNonce } from '../views/webviewNonce';
 import type { ConfigManager } from '../configManager';
 import { CliInstaller } from '../cliInstaller/install';
 import { isCliInstallSource, type CliInstallSource } from '../cliInstaller/sources';
 import { probeCliVersion, clearCliVersionCache } from '../chat/cli/nativeCompactionProbe';
-import { ChatCliConfigService } from '../chat/cli/cliConfig';
-import { SETUP_KEY, SETUP_COMPLETE_KEY, isSetupComplete, compareVersions, type SetupState } from './state';
+import { CliResolver } from '../chat/cli/cliResolver';
+import { ChatCliConfigService, hasProjectSettings } from '../chat/cli/cliConfig';
+import { SETUP_KEY, SETUP_COMPLETE_KEY, isSetupComplete, compareVersions, verifiedCli, type SetupState } from './state';
 import { ConfigWebviewController } from '../views/configView';
 import { getConfigViewProvider } from '../runtime';
 import { Logger } from '../logger';
@@ -146,8 +147,18 @@ export class SetupController {
         this.view = view;
         view.webview.options = { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, 'media')] };
         const providerController = new ConfigWebviewController(this.context, this.manager, view, undefined, { providersOnly: true, embedded: true });
-        const messages = view.webview.onDidReceiveMessage(message => { void this.receive(message).catch(error => { const detail = `${this.text(1)}: ${String(error)}`; this.publish(detail); }); });
-        const nonce = randomUUID().replace(/-/g, '');
+        let attached = true;
+        const messages = view.webview.onDidReceiveMessage(async message => {
+            try { await this.receive(message); }
+            catch (error) { if (attached) this.publish(`${this.text(1)}: ${String(error)}`); }
+            finally {
+                // Progress and settings snapshots can arrive before an action finishes. Only its own page gets this receipt.
+                if (attached && Number.isSafeInteger(message?.requestId)) {
+                    void view.webview.postMessage({type:'setup/actionDone', requestId:message.requestId});
+                }
+            }
+        });
+        const nonce = createWebviewNonce();
         const pickerScript = view.webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'chat', 'permissionPicker.js'));
         const pickerStyle = view.webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'chat', 'permissionPicker.css'));
         const script = view.webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'setup.js'));
@@ -155,7 +166,7 @@ export class SetupController {
         const providerScript = view.webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'configView.js'));
         const providerStyle = view.webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'configView.css'));
         view.webview.html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src ${view.webview.cspSource};"><link rel="stylesheet" href="${providerStyle}"><link rel="stylesheet" href="${style}"><link rel="stylesheet" href="${pickerStyle}"></head><body><main class="setup-shell"><header class="setup-header"><span class="brand">LLS CCAI <span class="brand-divider">/</span> SETUP</span><h1 id="title"></h1><p id="environment"></p></header><div id="page"></div><p id="error" role="alert"></p></main><script nonce="${nonce}" src="${pickerScript}"></script><script nonce="${nonce}" src="${script}"></script><script nonce="${nonce}" src="${providerScript}"></script></body></html>`;
-        return { dispose: () => { messages.dispose(); providerController.dispose(); if (this.view === view) this.view = undefined; } };
+        return { dispose: () => { attached = false; messages.dispose(); providerController.dispose(); if (this.view === view) this.view = undefined; } };
     }
     /** Publish only display-safe setup and selected-model data. */
     private publish(error = ''): void {
@@ -206,10 +217,7 @@ export class SetupController {
                 const selected = await vscode.window.showOpenDialog({ canSelectFolders: true, canSelectFiles: false, canSelectMany: false, defaultUri: vscode.Uri.file(this.resolveInstallRoot()) });
                 if (selected?.[0]) { this.state.installRoot = selected[0].fsPath; await this.save(); } break;
             }
-            case 'next': {
-                await this.verifyCurrent();
-                this.state.lastStep = 2; await this.save(); break;
-            }
+            case 'next': await this.verifyCurrent(true); break;
             case 'back': this.state.lastStep = this.state.lastStep === 3 ? 2 : 1; await this.save(); break;
             case 'settings': {
                 if (!this.completed()) throw new Error('Complete setup before opening settings');
@@ -225,6 +233,7 @@ export class SetupController {
             case 'selectTaskFlowModel':
             case 'selectCompactionModel': {
                 if (this.state.lastStep !== 3) throw new Error('Choose workspace models in step three');
+                if (!hasProjectSettings()) throw new Error('Open a workspace before choosing a project model.');
                 if (message.value !== '') {
                     const provider = message.providerId ? this.manager.getProvider(message.providerId) : undefined;
                     if (!message.providerId || !message.modelId || !provider || provider.enabled === false || !this.manager.isModelEnabled(this.manager.getProviderModel(message.providerId, message.modelId))) throw new Error('Select an enabled model');
@@ -288,29 +297,65 @@ export class SetupController {
     }
     /** Require trust before downloads, executing binaries or replacing runtime settings. */
     private assertTrusted(): void { if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace before configuring executable software'); }
-    /** Validate the prefilled executable on explicit verification or Next without adding another required click. */
-    private async verifyCurrent(): Promise<void> {
-        this.assertTrusted();
-        const cliPath = this.manager.getChatCliPath(); clearCliVersionCache();
-        const version = cliPath ? await probeCliVersion(cliPath) : undefined;
-        if (!version) throw new Error('Current CLI path failed verification');
-        this.state.cli = { ...this.state.cli, path: cliPath, version, source: this.state.cli?.path === cliPath ? this.state.cli.source : 'external', verifiedAt: Date.now() };
-        await this.save();
+    /** Acquire before the first picker/probe/confirmation await. A competing action never joins or queues a second mutation. */
+    private async withCliOperation<T>(action: () => Promise<T>): Promise<T> {
+        if (this.busy) throw new Error('CLI operation in progress');
+        this.busy = true;
+        try {
+            this.publish(); this.publishCliUpdate();
+            return await action();
+        } finally {
+            this.busy = false; this.publish(); this.publishCliUpdate();
+        }
     }
-    /** Verify and select an existing executable without marking onboarding complete. */
-    public async verifyExisting(): Promise<void> {
-        this.assertTrusted();
-        const selected = await vscode.window.showOpenDialog({ canSelectFiles: true, canSelectFolders: false, canSelectMany: false, title: this.text(2) });
-        if (!selected?.[0]) return;
-        const cliPath = selected[0].fsPath; clearCliVersionCache();
-        const version = await probeCliVersion(cliPath); if (!version) throw new Error('Selected CLI failed --version verification');
-        await this.setPath(cliPath);
-        this.state.cli = { path: cliPath, version, source: 'external', verifiedAt: Date.now() }; await this.save();
+
+    /** Verify the effective path; advance Next inside the same admission only on success. */
+    private verifyCurrent(advance = false): Promise<void> {
+        return this.withCliOperation(async () => {
+            this.assertTrusted();
+            const cliPath = this.manager.getChatCliPath(); clearCliVersionCache();
+            const version = cliPath ? await probeCliVersion(cliPath) : undefined;
+            if (!version) throw new Error('Current CLI path failed verification');
+            this.assertTrusted();
+            if (this.manager.getChatCliPath() !== cliPath) throw new Error('CLI path changed during verification');
+            this.state.cli = verifiedCli(this.state.cli, cliPath, version);
+            if (advance) this.state.lastStep = 2;
+            await this.save();
+        });
+    }
+
+    /** Select and verify before changing either settings or runtime state.
+     * @param enableChat Preserve the chat picker's project-local enable action; never promote it to global.
+     * @returns The verified path, or undefined for cancellation or an unsuccessful switch.
+     */
+    public verifyExisting(enableChat = false): Promise<string | undefined> {
+        return this.withCliOperation(async () => {
+            this.assertTrusted();
+            const previous = this.manager.getChatCliPath();
+            const config = new ChatCliConfigService(this.manager);
+            const cliPath = await new CliResolver(config).pickExecutable(this.text(2));
+            if (!cliPath) return undefined;
+            this.assertTrusted(); clearCliVersionCache();
+            const version = await probeCliVersion(cliPath);
+            if (!version) throw new Error('Selected CLI failed --version verification');
+            this.assertTrusted();
+            if (this.manager.getChatCliPath() !== previous) throw new Error('CLI path changed during verification');
+            const cli = verifiedCli(this.state.cli, cliPath, version);
+            if (this.completed() && cliPath !== previous) {
+                if (!await this.switchCli(cli)) return undefined;
+            } else {
+                if (cliPath !== previous) await this.setPath(cliPath);
+                this.state.cli = cli; await this.save();
+            }
+            if (enableChat && hasProjectSettings()) await config.updateEnabled(true);
+            return cliPath;
+        });
     }
     /** Update global path and align existing current-workspace overrides. */
     private async setPath(cliPath: string): Promise<void> {
         const config = vscode.workspace.getConfiguration('claudeCodeConfigHelper');
         await new ChatCliConfigService(this.manager).updateCliPath(cliPath);
+        if (!hasProjectSettings()) return;
         const inspection = config.inspect<string>('chat.cliPath');
         if (inspection?.workspaceValue !== undefined) await config.update('chat.cliPath', cliPath, vscode.ConfigurationTarget.Workspace);
         for (const folder of vscode.workspace.workspaceFolders ?? []) {
@@ -320,23 +365,33 @@ export class SetupController {
     }
     /** Check and update CLI in the current page; only incomplete installations need the wizard. */
     public async install(checkOnly: boolean): Promise<void> {
-        this.assertTrusted(); if (this.busy) throw new Error('CLI operation already running');
+        this.assertTrusted();
+        await this.withCliOperation(() => this.installOwned(checkOnly));
+    }
+
+    /** Run an admitted install/check; the shared guard owns busy until confirmation, download and switch settle.
+     * @param checkOnly Check the current version before proposing a replacement.
+     */
+    private async installOwned(checkOnly: boolean): Promise<void> {
         if (!this.completed()) void this.show();
-        this.busy = true; this.abort = new AbortController();
-        this.reportProgress({ phase: 'checking' }); this.publish();
+        this.abort = new AbortController();
         const signal = this.abort.signal;
         try {
-            const installer = new CliInstaller();
+            this.reportProgress({ phase: 'checking' });
+            const installer = new CliInstaller(undefined, this.context.globalState);
             const currentPath = this.manager.getChatCliPath();
             clearCliVersionCache();
             const current = currentPath ? await probeCliVersion(currentPath) : undefined;
             if (checkOnly && current) {
-                this.state.cli = { ...this.state.cli, path: currentPath, version: current, source: this.state.cli?.path === currentPath ? this.state.cli.source : 'external', verifiedAt: Date.now() };
+                this.assertTrusted();
+                if (this.manager.getChatCliPath() !== currentPath) throw new Error('CLI path changed during verification');
+                this.state.cli = verifiedCli(this.state.cli, currentPath, current);
                 await this.save(false); this.publishCliUpdate();
             }
             const release = await installer.latest(signal, undefined, this.installSource());
             if (signal.aborted) throw new Error('Installation cancelled');
-            if (checkOnly && current && compareVersions(release.version, current) <= 0) {
+            const order = current ? compareVersions(release.version, current) : undefined;
+            if (checkOnly && current && order !== undefined && order <= 0) {
                 this.reportProgress({ phase: 'current', version: current }); return;
             }
             const root = this.resolveInstallRoot();
@@ -355,7 +410,7 @@ export class SetupController {
             this.reportProgress({ phase: signal.aborted ? 'cancelled' : 'error', error: signal.aborted ? undefined : String(error) });
             if (!signal.aborted) throw error;
         } finally {
-            this.abort = undefined; this.busy = false; this.publish(); this.publishCliUpdate();
+            this.abort = undefined;
         }
     }
     /** Restart previously live processes with their existing session identities after validation succeeds. */
@@ -404,10 +459,13 @@ export class SetupController {
     }
     /** Roll back to a retained verified path, never deleting external installations. */
     public async rollback(): Promise<void> {
-        this.assertTrusted(); if (this.busy) throw new Error('CLI operation in progress');
-        const previous = this.state.previousCli;
-        if (!previous || await probeCliVersion(previous.path) !== previous.version) throw new Error('Previous CLI is unavailable');
-        if (!await vscode.window.showWarningMessage(`${previous.version}\n${this.text(10)}`, { modal: true }, this.text(9))) return;
-        this.busy = true; try { await this.switchCli(previous); } finally { this.busy = false; this.publish(); }
+        await this.withCliOperation(async () => {
+            this.assertTrusted();
+            const previous = this.state.previousCli;
+            if (!previous || await probeCliVersion(previous.path) !== previous.version) throw new Error('Previous CLI is unavailable');
+            if (!await vscode.window.showWarningMessage(`${previous.version}\n${this.text(10)}`, { modal: true }, this.text(9))) return;
+            this.assertTrusted();
+            await this.switchCli(previous);
+        });
     }
 }

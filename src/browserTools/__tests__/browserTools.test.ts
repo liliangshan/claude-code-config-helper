@@ -431,7 +431,8 @@ test('会话恢复: 无快照时不注入也不额外导航', async () => {
 
     await host.execute('browser_open', { url: 'https://a.com/dash' });
 
-    assert.deepEqual(calls.map((c) => c.name), [LM_BROWSER_TOOLS.open]);
+    assert.deepEqual(calls.map((c) => c.name), [LM_BROWSER_TOOLS.open, LM_BROWSER_TOOLS.eval]);
+    assert.equal(calls[1].input.code, require('../sessionBridge').NAVIGATION_ORIGIN_SCRIPT);
 });
 
 test('搭车保存: 状态落定时按 origin 写入快照', async () => {

@@ -18,6 +18,7 @@ import type { UsageReport } from '../relay/usageReporter';
 import type { LlsTaskService } from '../llsTask/service';
 import type { EditorContinuation } from './continuation';
 import { readImageRequest } from '../imageTools/transport';
+import { parseMessagesRequest, InvalidMessagesRequest, writeInvalidMessages } from '../relay/requestValidation';
 import { refreshImageToolsForRequest } from '../imageTools/entry';
 import { readHttpToolRequest } from '../httpTools/transport';
 import type { EditorSettings } from './store';
@@ -38,6 +39,8 @@ export class EditorRelay {
     public onOutcome?: (outcome: RelayRequestOutcome) => void;
     public toolHandler?: (bridge: string, name: string, args: Record<string, unknown>, requestId?: string, signal?: AbortSignal) => Promise<unknown>;
     public url = '';
+    /** Changes on successful listener creation, independent of port reuse. */
+    public listenerGeneration = 0;
     /** Inject provider access, isolated workflow state and a session-specific usage sink. */
     public constructor(private readonly manager: ConfigManager, private readonly service: LlsTaskService,
         private readonly continuation: EditorContinuation, private readonly usage: (report: UsageReport) => void) {}
@@ -48,8 +51,16 @@ export class EditorRelay {
             if (!res.writableEnded) res.end(JSON.stringify({ error: { message: String(error) } }));
         }); });
         await new Promise<void>((resolve, reject) => { this.server!.once('error', reject); this.server!.listen(0, '127.0.0.1', resolve); });
+        this.listenerGeneration++;
         this.url = `http://127.0.0.1:${(this.server.address() as import('node:net').AddressInfo).port}/${this.token}`;
     }
+    /** Change only request-scoped options. In-flight requests retain their captured object and the CLI keeps its capability. */
+    public updateRequestSettings(settings: Pick<EditorSettings, 'reasoningEffort' | 'cacheTtl' | 'subagentsEnabled' | 'compactionModel'>): void {
+        if (!this.settings) return;
+        const { reasoningEffort, cacheTtl, subagentsEnabled, compactionModel } = settings;
+        this.settings = { ...this.settings, reasoningEffort, cacheTtl, subagentsEnabled, compactionModel };
+    }
+
     /** Freeze settings for a CLI generation and revoke the preceding capability. */
     public configure(settings: EditorSettings): string {
         this.settings = { ...settings }; this.token = randomUUID();
@@ -90,8 +101,13 @@ export class EditorRelay {
             const imageRequest = pathname.endsWith('/tools/image');
             const httpRequest = pathname.endsWith('/tools/http');
             const rawBody = await (imageRequest ? readImageRequest(req) : (httpRequest) ? readHttpToolRequest(req) : readRequestBody(req));
-            let body = JSON.parse(rawBody) as Record<string, unknown>;
             if (generationToken !== this.token || !this.active) { this.rejectRequest(res, 'EDITOR_RELAY_REVOKED'); return; }
+            let body: Record<string, unknown>;
+            try { body = pathname.endsWith('/v1/messages') ? parseMessagesRequest(rawBody) : JSON.parse(rawBody); }
+            catch (error) {
+                if (!(error instanceof InvalidMessagesRequest)) throw error;
+                writeInvalidMessages(res, error); return;
+            }
             if (pathname.endsWith('/tools') || imageRequest || httpRequest) {
                 if (!this.toolHandler) throw new Error('Editor tools unavailable');
                 if (body.bridge === 'llsccaiWorkspace') throw new Error('SHARE_DENIED');
@@ -111,9 +127,9 @@ export class EditorRelay {
                 const result = await this.toolHandler(String(body.bridge), String(body.name), (body.arguments ?? {}) as Record<string, unknown>, typeof body.requestId === 'string' ? body.requestId : undefined);
                 res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(result)); return;
             }
-            const triggered = !this.service.hasActiveWorkflow() && isLlsCcaiTaskTriggered(body.messages);
-            if (triggered) this.service.markWorkflowCreationPending();
             const compact = isClaudeCompactCommandRequest(body);
+            const triggered = !compact && !this.service.hasActiveWorkflow() && isLlsCcaiTaskTriggered(body.messages);
+            if (triggered) this.service.markWorkflowCreationPending();
             const dedicatedCompaction = compact && !!settings.compactionModel;
             const model = parseModelField({ model: dedicatedCompaction ? settings.compactionModel : settings.normalModel });
             /** Surface configuration failures as terminal outcomes before returning the non-retryable API error. */
@@ -122,11 +138,10 @@ export class EditorRelay {
                 const usageContext = createRequestUsageContext({ metadata: { session_id: sessionId } }, 'normal', model?.providerId ?? '', model?.modelId ?? '', true);
                 const outcome = new RequestOutcomeReporter(usageContext, this.onOutcome);
                 this.onRequest?.(usageContext.requestId);
-                this.continuation.notifyRequestStarted();
                 try { writeCompactionFailure(res, reason, outcome); }
                 finally { outcome.end(res.statusCode); }
             };
-            if (compact && this.compactionFailures.hasFailed(sessionId)) {
+            if (dedicatedCompaction && this.compactionFailures.hasFailed(sessionId)) {
                 failCompaction('This compaction already failed; automatic upstream retries are disabled.'); return;
             }
             if (!model) {
@@ -158,11 +173,11 @@ export class EditorRelay {
                 if (dedicatedCompaction) { failCompaction('The compaction provider protocol is unsupported.'); return; }
                 throw new Error('Unsupported provider protocol');
             }
-            this.continuation.notifyRequestStarted();
+            if (!compact) this.continuation.notifyRequestStarted();
             const usageContext = createRequestUsageContext(body, 'normal', model.providerId, model.modelId, compact, provider.apiType);
             const outcome = new RequestOutcomeReporter(usageContext, this.onOutcome, relayDiagnosticSecrets({ provider, req })); this.onRequest?.(usageContext.requestId);
             try {
-                body = await refreshImageToolsForRequest(body) as Record<string, unknown>;
+                if (!compact) body = await refreshImageToolsForRequest(body) as Record<string, unknown>;
                 const context = { req, res, provider, modelId: model.modelId, rawBody: JSON.stringify(body), parsedBody: body,
                     llsTaskCreateTriggered: triggered, compactCommandTriggered: compact, reasoningEffort: compact || settings.reasoningEffort === 'auto' ? undefined : settings.reasoningEffort,
                     usageContext, usageRegistry: this.usageRegistry, usageGeneration, outcome };
@@ -183,5 +198,5 @@ export class EditorRelay {
         await this.start();
     }
     /** Close all owned sockets and permanently revoke the capability. */
-    public dispose(): void { this.abort(); this.server?.close(); this.server = undefined; }
+    public dispose(): void { this.abort(); this.server?.close(); this.server = undefined; this.url = ''; }
 }

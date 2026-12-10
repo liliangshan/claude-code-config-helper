@@ -9,6 +9,11 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { test } from 'node:test';
+import { once, EventEmitter } from 'node:events';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import type { ChatCliConfig } from '../types';
 
 import { installVscodeStub } from '../../__tests__/testUtils/vscodeStub';
 
@@ -51,8 +56,10 @@ function attachChild(instance: InstanceType<typeof CliProcess>, child: ChildProc
     const internal = instance as unknown as {
         child: ChildProcessWithoutNullStreams;
         childExited: boolean;
+        status: string;
         bindChildEvents: (c: ChildProcessWithoutNullStreams) => void;
     };
+    internal.status = 'running';
     internal.childExited = false;
     internal.child = child;
     internal.bindChildEvents(child);
@@ -71,15 +78,18 @@ test('CLI reuse respects permission changes in either direction', () => {
     }
 });
 
-test('stop(): 忽略 SIGTERM 的子进程会在 1.6s 内被 SIGKILL 收掉', async () => {
+test('stop(): waits for an owned child ignoring SIGTERM and escalates on POSIX', {skip:process.platform==='win32'}, async () => {
     const proc = new CliProcess();
     const child = spawn(process.execPath, ['-e', IGNORE_SIGTERM_SCRIPT], { stdio: 'pipe' });
     await waitForReady(child);
     attachChild(proc, child);
 
     const started = Date.now();
-    await proc.stop();
-    // 兜底 SIGKILL 在 1500ms 触发，这里给到 1.6s 的判定窗口。
+    const stopping = proc.stop();
+    await assert.rejects(proc.send('not-admitted'), /关闭/);
+    assert.equal(proc.isRunning(),true);
+    await stopping;
+    // Assert the exit evidence, not just that SIGTERM was delivered.
     assert.ok(Date.now() - started < 3000, 'stop() 不应长时间挂起');
     await new Promise((resolve) => setTimeout(resolve, 100));
     assert.notEqual(child.exitCode === null && child.signalCode === null, true, '子进程应已被强制终止');
@@ -95,61 +105,62 @@ test('send(): 进程已退出时返回 reject 而非抛未捕获的 EPIPE', asyn
     await assert.rejects(() => proc.send('{"type":"user"}'), /进程未运行/);
 });
 
-/**
- * 用 getter/setter 覆写可写标志，白盒模拟「短暂不可写」窗口。
- *
- * 保留 setter 是因为 Node 内部在流销毁/关闭时也会赋值给 `writable`，
- * 普通只读属性会让内部赋值抛 TypeError。
- *
- * @param stdin 目标 stdin 流。
- * @param writable 初始可写值。
- * @returns 恢复原状的方法。
- */
-function overrideWritable(stdin: NodeJS.WritableStream & { writable: boolean }, writable: boolean): () => void {
-    let flag = writable;
-    const descriptor = Object.getOwnPropertyDescriptor(stdin, 'writable');
-    Object.defineProperty(stdin, 'writable', {
-        get: () => flag,
-        set: (value: boolean) => { flag = value; },
-        configurable: true
-    });
-    return () => {
-        delete (stdin as { writable?: boolean }).writable;
-        if (descriptor) Object.defineProperty(stdin, 'writable', descriptor);
-    };
-}
-
-test('send(): stdin 短暂不可写时等待恢复后写入成功，不误报「进程未运行」', async () => {
-    const proc = new CliProcess();
-    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'pipe' });
-    attachChild(proc, child);
-
-    // 短暂置不可写，50ms 后恢复并触发事件，模拟进程启动期的抖动窗口。
-    const restore = overrideWritable(child.stdin, false);
-    setTimeout(() => {
-        overrideWritable(child.stdin, true);
-        child.stdin.emit('writable');
-    }, 50);
-
-    try {
-        await proc.send('{"type":"user"}');
-    } finally {
-        restore();
-        child.kill('SIGKILL');
+/** Exercise the write callback contract, including backpressure and early closure, without a CLI. */
+test('backpressure writes once; close rejects unknown delivery and cleans listeners', async () => {
+    for (const interrupted of [true, false]) {
+        const proc = new CliProcess();
+        const child = new EventEmitter(), stdin = new EventEmitter();
+        let writes = 0, callback!: (err?: Error) => void;
+        Object.assign(stdin, { writable: true, write: (_:string, cb:typeof callback) => { writes++; callback=cb; return false; } });
+        Object.assign(child, {stdin}); Object.assign(proc, {child,status:'running'});
+        const phases: string[] = [];
+        const pending = proc.send('fixture', phase => phases.push(phase)); stdin.emit('drain');
+        assert.deepEqual(phases, ['attempted']);
+        if (interrupted) {stdin.emit('close'); await assert.rejects(pending,/结果未知/);} else {callback();await pending;}
+        callback();assert.equal(writes,1);assert.equal(child.listenerCount('exit'),0);
+        assert.deepEqual(phases, interrupted ? ['attempted'] : ['attempted', 'confirmed']);
+        for (const event of ['close','error','writable','drain']) assert.equal(stdin.listenerCount(event),0);
     }
 });
 
-test('send(): stdin 持续不可写时 1 秒后以明确的超时错误拒绝', async () => {
-    const proc = new CliProcess();
-    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'pipe' });
-    attachChild(proc, child);
+test('closed stdin rejects without a timer, write or waiting listener', async () => {
+    const proc = new CliProcess(); const stdin = Object.assign(new EventEmitter(), { writable:false,write:()=>assert.fail('unexpected write') });
+    Object.assign(proc, {child:{stdin},status:'running'});
+    const phases: string[] = [];
+    await assert.rejects(proc.send('fixture', phase => phases.push(phase)),/stdin 已关闭/);
+    assert.deepEqual(phases, []); assert.deepEqual(stdin.eventNames(),[]);
+});
 
-    // destroy 之后可写标志保持 false，走超时拒绝路径。
-    child.stdin.destroy();
-    const started = Date.now();
-    await assert.rejects(() => proc.send('{"type":"user"}'), /未就绪/);
-    assert.ok(Date.now() - started >= 900, '应等待接近超时窗口才拒绝');
-    child.kill('SIGKILL');
+/** Use a temporary fake executable; the user's selected CLI/settings and upstream are never used. */
+test('local and guarded launches reject before running; a corrected path can start with first-frame delivery', {skip:process.platform==='win32'}, async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(),'ccai-spawn-'));
+    const proc = new CliProcess(), states:string[]=[];
+    const cfg:ChatCliConfig={enabled:true,cwd:dir,cliPath:path.join(dir,'not-yet-present'),cliArgs:[],cliEnv:{},transport:'streamJsonStdio'};
+    proc.onStatus(status=>states.push(status));
+    try {
+        for (const guard of [undefined,()=>true]) {
+            states.length=0;await assert.rejects(proc.start(cfg,guard),{code:'ENOENT'});
+            assert.deepEqual(states,['starting','error']);assert.equal(proc.isRunning(),false);await proc.stop();
+        }
+        await fs.writeFile(cfg.cliPath,'#!/bin/sh\nprintf "ready\\n"\nwhile read -r line; do printf "ack\\n"; done\n',{mode:0o700});
+        let resolveReady!:()=>void; const ready=new Promise<void>(r=>{resolveReady=r;});
+        states.length=0; await proc.start(cfg,undefined,()=>{proc.onChunk(chunk=>{if(chunk.text.includes('ready'))resolveReady();});});
+        await ready;assert.deepEqual(states,['starting','running']);assert.ok(proc.isRunning());
+        const a=proc.close();assert.equal(a,proc.close());await a;assert.equal(proc.getStatus(),'idle');
+        await assert.rejects(proc.start(cfg),/已释放/);
+    } finally {await proc.close();await fs.rm(dir,{recursive:true,force:true});}
+});
+
+/** A handled Ctrl-C does not prove exit or justify suppressing a later crash of the same instance. */
+test('SIGINT survivor stays live; a subsequent nonzero exit is not cancellation', {skip:process.platform==='win32'}, async () => {
+    const proc=new CliProcess(); const child=spawn(process.execPath,['-e',"process.on('SIGINT',()=>console.log('handled'));process.stdin.once('data',()=>process.exit(17));console.log('ready');"],{stdio:'pipe'});
+    try {
+        await waitForReady(child);attachChild(proc,child);
+        const handled=once(child.stdout,'data');proc.cancel();await handled;
+        assert.equal(child.killed,true);assert.equal(proc.isRunning(),true);
+        const exit=new Promise<import('../types').CliExitEvent>(resolve=>proc.onExit(resolve));
+        await proc.send('end');const result=await exit;assert.equal(result.code,17);assert.equal(result.cancelled,false);assert.equal(proc.isRunning(),false);
+    } finally {await proc.close();}
 });
 
 test('重启后旧进程迟到的退出事件不会污染新进程的存活状态', async () => {

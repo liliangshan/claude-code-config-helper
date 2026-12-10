@@ -102,3 +102,17 @@ test('clear removes the file and is safe when file is absent', async () => {
     await store.clear();
     await fs.rm(root, { recursive: true, force: true });
 });
+
+/** A delayed save preceding clear cannot resurrect the previous workflow. Later saves remain allowed. */
+test('clear waits for a previously admitted save', async t => {
+    const {root,file}=await withTempWorkspace();
+    t.after(()=>fs.rm(root,{recursive:true,force:true}));
+    const store=new TaskFlowStore(file);
+    const original=(store as any).writeSnapshot.bind(store);
+    let release!:()=>void;const gate=new Promise<void>(r=>{release=r;});
+    t.mock.method(store as any,'writeSnapshot',async(s:LlsTaskSnapshot)=>{await gate;await original(s);});
+    const writing=store.save(makeSnapshot()), clearing=store.clear();
+    await new Promise<void>(r=>setImmediate(r)); release();await Promise.all([writing,clearing]);
+    assert.equal(await store.load(),null);
+    await store.save(makeSnapshot());assert.equal((await store.load())?.workflow?.title,'Demo');
+});

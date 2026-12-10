@@ -216,12 +216,12 @@ const tests: TestCase[] = [
                     { type: 'reasoning', summary: [] }
                 ]
             });
-            assert.strictEqual(result.body.stop_reason, 'tool_use');
+            assert.strictEqual(result.body.stop_reason, 'max_tokens');
             assert.deepStrictEqual(result.body.content[0], { type: 'text', text: 'no' });
-            assert.deepStrictEqual(result.body.content[1], { type: 'tool_use', id: 'fc_2', name: 'bad_args', input: {} });
+            assert.equal(result.body.content.some(block => block.type === 'tool_use'), false);
             assert.ok(result.warnings.some((warning) => warning.code === 'refusal_as_text'));
             assert.ok(result.warnings.some((warning) => warning.code === 'unsupported_content_part'));
-            assert.ok(result.warnings.some((warning) => warning.code === 'invalid_tool_arguments_json'));
+            assert.ok(result.warnings.some((warning) => warning.code === 'incomplete_tool_call'));
             assert.ok(result.warnings.some((warning) => warning.code === 'ignored_reasoning'));
         }
     },

@@ -5,7 +5,6 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as vscode from 'vscode';
 
-import { Logger } from '../../logger';
 import { ChatCliConfigService } from './cliConfig';
 
 /** Windows 可执行文件扩展名集合。 */
@@ -22,8 +21,10 @@ export class CliResolver {
      * 创建 CLI 路径解析器。
      *
      * @param configService Chat CLI 配置服务。
+     * @param selectVerified Optional selection transaction owned by setup, including the version probe and commit.
      */
-    public constructor(private readonly configService: ChatCliConfigService) {}
+    public constructor(private readonly configService: ChatCliConfigService,
+        private readonly selectVerified?: () => Promise<string | undefined>) {}
 
     /**
      * 解析当前可用的 CLI 路径；未配置时会引导用户选择。
@@ -40,24 +41,24 @@ export class CliResolver {
     }
 
     /**
-     * 强制弹出文件选择器并保存新的 CLI 路径。
+     * Delegate picking, version verification and persistence to the shared selection transaction.
      *
-     * @returns 用户选择并校验通过的 CLI 路径；取消时返回 undefined。
+     * @returns The verified path, or undefined on cancellation; a competing operation rejects without a write.
      */
     public async selectCliPath(): Promise<string | undefined> {
-        const selected = await vscode.window.showOpenDialog({
-            canSelectFiles: true,
-            canSelectFolders: false,
-            canSelectMany: false,
-            title: '选择 Claude CLI 可执行文件',
-            openLabel: '使用此 CLI'
-        });
+        if (!this.selectVerified) throw new Error('CLI selection coordinator is unavailable');
+        return this.selectVerified();
+    }
+
+    /** Pick and validate a candidate without changing any configuration. The caller owns the selection lock.
+     * @param title Localized picker title.
+     * @returns Executable candidate, or undefined when cancelled.
+     */
+    public async pickExecutable(title: string): Promise<string | undefined> {
+        const selected = await vscode.window.showOpenDialog({ canSelectFiles: true, canSelectFolders: false, canSelectMany: false, title });
         const cliPath = selected?.[0]?.fsPath;
         if (!cliPath) return undefined;
         await this.validateExecutable(cliPath);
-        await this.configService.updateCliPath(cliPath);
-        await this.configService.updateEnabled(true);
-        Logger.info(`Chat CLI 路径已更新：${cliPath}`);
         return cliPath;
     }
 

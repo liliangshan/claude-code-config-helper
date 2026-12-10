@@ -222,6 +222,8 @@ test('image results push only to the owning chat, deduplicate updates and replay
 test('image completion waits for its chat to become idle without requiring model polling', { timeout: 10000 }, async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'image-idle-notify-')); const host = new ImageToolHost(context(root), manager());
     const store = new ImageTaskStore(root); const scope = { cwd: root, id: 'c'.repeat(64), title: 'Chat' };
+    vscode.workspace.isTrusted = true;
+    Object.defineProperty(vscode.workspace, 'workspaceFolders', { configurable: true, get: () => [{ uri: { fsPath: root, scheme: 'file' } }] });
     let busy = true, attempts = 0, finish!: () => void; const delivered = new Promise<void>(resolve => { finish = resolve; });
     try {
         await host.initialize(); await store.acquire();

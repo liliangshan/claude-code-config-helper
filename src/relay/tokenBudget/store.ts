@@ -3,9 +3,9 @@
  *
  * 负责：
  * 1. 按工作区根定位 `.LLSOAI/token-count.json` 文件（无工作区则回退到 `~/.LLSOAI/`）；
- * 2. 原子写（tmp + rename）+ 200ms 防抖，避免高频请求把 SSD 打爆；
- * 3. mtime 比对，避免覆盖用户手工编辑或外部工具写入的内容；
- * 4. 写盘失败仅 Logger.warn，绝不阻塞主转发流程。
+ * 2. 防抖写入：锁内读取磁盘，仅合并本实例改过的会话，用独有临时文件原子替换；
+ * 3. 比对同一会话的读取基线，冲突不覆盖磁盘；
+ * 4. 定时提交失败保留变更，显式 flush / dispose 可重试并观察结果。
  *
  * 数据 schema 见 .LLSOAI/token-budget.md § 2。
  */
@@ -15,6 +15,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 
+import { replaceCheckpoint, withCheckpointLock } from '../../sharedFiles/checkpoint';
 import { Logger } from '../../logger';
 import { estimateCompactionThreshold } from '../../nativeCompactionPolicy';
 
@@ -183,15 +184,14 @@ export function createEmptySession(
 /**
  * `.LLSOAI/token-count.json` 文件存储。
  *
- * 内存中维护完整 {@link TokenCountFile}，写盘走 200ms 防抖；读取走"首次按需加载"。
- * 所有 IO 异常都被吞掉，只写扩展日志。
+ * 按会话登记待写变更，200ms 防抖；定时器只记录失败，显式 flush 或 dispose 可观察结果并重试。
  */
 export class TokenCountStore {
     /** 内存里的最新文件副本。 */
     private file: TokenCountFile = {
         version: SCHEMA_VERSION,
         lastUpdated: new Date().toISOString(),
-        sessions: {}
+        sessions: Object.create(null)
     };
 
     /** 是否已经从磁盘加载过。 */
@@ -200,8 +200,14 @@ export class TokenCountStore {
     /** 防抖定时器句柄。 */
     private writeTimer: NodeJS.Timeout | undefined;
 
-    /** 上次磁盘 mtime，用于检测外部覆盖。 */
-    private lastDiskMtimeMs: number | undefined;
+    /** Every dirty bucket (including deletion) keeps a revision until its own commit succeeds. */
+    private readonly dirty = new Map<string, number>();
+    private revision = 0;
+    private loading?: Promise<void>;
+    private writes: Promise<void> = Promise.resolve();
+    private boundPath?: string;
+    /** Disk basis, separate from mutable live references. Used to reject same-bucket lost updates. */
+    private basis = new Map<string, string>();
 
     /** 是否标记销毁。 */
     private disposed = false;
@@ -232,8 +238,10 @@ export class TokenCountStore {
      */
     public saveSession(session: SessionUsage): void {
         if (this.disposed) return;
+        this.filePath(); // Capture the workspace when accepting the change, not when the timer fires.
         session.lastUpdated = new Date().toISOString();
         this.file.sessions[session.sessionId] = session;
+        this.dirty.set(session.sessionId, ++this.revision);
         this.file.lastUpdated = session.lastUpdated;
         this.scheduleWrite();
     }
@@ -248,8 +256,10 @@ export class TokenCountStore {
      */
     public archiveSession(sessionId: string): void {
         if (this.disposed) return;
-        if (!this.file.sessions[sessionId]) return;
+        if (this.loaded && !this.file.sessions[sessionId]) return;
+        this.filePath();
         delete this.file.sessions[sessionId];
+        this.dirty.set(sessionId, ++this.revision);
         this.file.lastUpdated = new Date().toISOString();
         this.scheduleWrite();
     }
@@ -286,49 +296,46 @@ export class TokenCountStore {
         this.saveSession(session);
     }
 
-    /**
-     * 从磁盘加载文件到内存（仅首次调用生效）。
-     *
-     * @returns 加载完成的 Promise；任何错误都被吞掉。
-     */
-    public async load(): Promise<void> {
-        if (this.loaded || this.disposed) return;
-        this.loaded = true;
-        try {
-            const filePath = await this.resolveFilePath();
-            const stat = await fs.stat(filePath).catch(() => undefined);
-            if (!stat) return;
-            this.lastDiskMtimeMs = stat.mtimeMs;
-            const text = await fs.readFile(filePath, 'utf-8');
-            const parsed = JSON.parse(text) as Partial<TokenCountFile>;
-            if (parsed && typeof parsed === 'object') {
-                const liveSessions = this.file.sessions;
-                this.file = {
-                    version: typeof parsed.version === 'number' ? parsed.version : SCHEMA_VERSION,
-                    lastUpdated: typeof parsed.lastUpdated === 'string'
-                        ? parsed.lastUpdated
-                        : new Date().toISOString(),
-                    sessions: parsed.sessions && typeof parsed.sessions === 'object'
-                        ? (parsed.sessions as Record<string, SessionUsage>)
-                        : {}
-                };
-                // 请求入口可能已创建本实例桶；磁盘不能覆盖正在进行的新请求。
-                this.file.sessions = { ...this.file.sessions, ...liveSessions };
-                for (const [id, session] of Object.entries(this.file.sessions)) {
-                    if (!liveSessions[id] && session?.compact?.inProgress) {
-                        session.compact.inProgress = false;
-                        session.compact.lastOutcome = 'failed';
-                        session.compact.lastError = 'previous CLI instance ended';
-                    }
-                    if (session && Number.isFinite(session.contextLimit)) session.threshold = estimateCompactionThreshold(session.contextLimit);
-                }
-                // 加载即裁剪：历史文件里可能已经堆了成千上万个过期桶。
-                this.pruneSessions();
-            }
-        } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            Logger.warn(`[tokenBudget.store] 加载 token-count.json 失败：${message}`);
+    /** Share a cold read. A failed read never marks this instance loaded and can be retried. */
+    public load(): Promise<void> {
+        if (this.loaded) return Promise.resolve();
+        return this.loading ??= this.loadInitial().finally(() => { this.loading = undefined; });
+    }
+
+    /** Only a missing file is empty. Preserve unsupported or damaged files for recovery. */
+    private async readDisk(file: string): Promise<TokenCountFile> {
+        let text: string;
+        try { text = await fs.readFile(file, 'utf8'); }
+        catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {version:SCHEMA_VERSION,lastUpdated:'',sessions:{}};
+            throw error;
         }
+        let disk: TokenCountFile;
+        try { disk = JSON.parse(text); } catch { throw new Error('Invalid token-count checkpoint'); }
+        if (disk?.version !== SCHEMA_VERSION || !disk.sessions || typeof disk.sessions !== 'object' || Array.isArray(disk.sessions)) {
+            throw new Error('Unsupported token-count checkpoint');
+        }
+        return disk;
+    }
+
+    /** Overlay only local changes made during the read; never publish load-time migrations of another live window. */
+    private async loadInitial(): Promise<void> {
+        const disk = await this.readDisk(this.filePath());
+        this.basis = new Map(Object.entries(disk.sessions).map(([id, value]) => [id, JSON.stringify(value)]));
+        const sessions = Object.assign(Object.create(null), disk.sessions) as Record<string,SessionUsage>;
+        for (const [id, session] of Object.entries(sessions)) {
+            if (this.dirty.has(id)) continue;
+            if (session?.compact?.inProgress) {
+                session.compact.inProgress = false;
+                session.compact.lastOutcome = 'failed';
+                session.compact.lastError = 'previous CLI instance ended';
+            }
+            if (session && Number.isFinite(session.contextLimit)) session.threshold = estimateCompactionThreshold(session.contextLimit);
+        }
+        for (const id of this.dirty.keys()) {
+            if (Object.prototype.hasOwnProperty.call(this.file.sessions, id)) sessions[id] = this.file.sessions[id]; else delete sessions[id];
+        }
+        this.file = {...disk, sessions}; this.pruneSessions(); this.loaded = true;
     }
 
     /**
@@ -351,44 +358,41 @@ export class TokenCountStore {
         if (this.writeTimer) clearTimeout(this.writeTimer);
         this.writeTimer = setTimeout(() => {
             this.writeTimer = undefined;
-            void this.flushNow();
+            void this.flushNow().catch(() => Logger.warn('[tokenBudget.store] 预算计数未保存；已保留待写变更。'));
         }, WRITE_DEBOUNCE_MS);
     }
 
-    /**
-     * 立即原子写文件。
-     */
-    private async flushNow(): Promise<void> {
-        try {
-            const filePath = await this.resolveFilePath();
-            // mtime 比对：若磁盘文件比内存新，先重新合并，再写。
-            try {
-                const stat = await fs.stat(filePath);
-                if (this.lastDiskMtimeMs !== undefined && stat.mtimeMs > this.lastDiskMtimeMs) {
-                    Logger.warn('[tokenBudget.store] 检测到 token-count.json 被外部修改，合并后再写。');
-                    await this.mergeDiskInto(filePath);
-                }
-            } catch {
-                // 文件可能不存在，忽略。
+    /** Queue explicit, timer and shutdown flushes behind one another. A failed operation leaves the queue reusable. */
+    public flushNow(): Promise<void> {
+        const op = this.writes.then(() => this.commit());
+        this.writes = op.catch(() => {});
+        return op;
+    }
+
+    /** Re-read the authoritative file under the cross-window lock; never publish the whole stale memory view. */
+    private async commit(): Promise<void> {
+        if (!this.dirty.size) return;
+        await this.load();
+        const file = this.filePath();
+        await withCheckpointLock(file, async () => {
+            const disk = await this.readDisk(file);
+            const versions = new Map(this.dirty);
+            const merged = Object.assign(Object.create(null), disk.sessions) as Record<string,SessionUsage>;
+            for (const id of versions.keys()) {
+                if (JSON.stringify(merged[id]) !== this.basis.get(id)) throw new Error('Budget session changed in another window; checkpoint not overwritten.');
+                if (Object.prototype.hasOwnProperty.call(this.file.sessions, id)) merged[id] = this.file.sessions[id]; else delete merged[id];
             }
-            // 序列化前裁剪，保证落盘文件本身不会无限增长。
+            const sessions = this.retainedSessions(merged);
+            // Freeze both the body and its basis before awaiting IO. A later mutation gets a different revision.
+            const committed = new Map([...versions.keys()].map(id => [id,JSON.stringify(sessions[id])]));
+            await replaceCheckpoint(file, JSON.stringify({...disk, lastUpdated:new Date().toISOString(), sessions},null,2)+'\n');
+            for (const [id,version] of versions) {
+                const value = committed.get(id);
+                if (value === undefined) this.basis.delete(id); else this.basis.set(id,value);
+                if (this.dirty.get(id) === version) this.dirty.delete(id);
+            }
             this.pruneSessions();
-            const tmpPath = `${filePath}.tmp`;
-            const body = `${JSON.stringify(this.file, null, 2)}\n`;
-            const handle = await fs.open(tmpPath, 'w');
-            try {
-                await handle.writeFile(body, 'utf-8');
-                await handle.sync();
-            } finally {
-                await handle.close();
-            }
-            await fs.rename(tmpPath, filePath);
-            const stat = await fs.stat(filePath);
-            this.lastDiskMtimeMs = stat.mtimeMs;
-        } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            Logger.warn(`[tokenBudget.store] 写入 token-count.json 失败：${message}`);
-        }
+        });
     }
 
     /**
@@ -399,8 +403,13 @@ export class TokenCountStore {
      * 随下一次 flushNow 落盘。
      */
     private pruneSessions(): void {
+        this.file.sessions = this.retainedSessions(this.file.sessions);
+    }
+
+    /** Apply the same age and count limits to a merged checkpoint and to the local view. */
+    private retainedSessions(sessions: Record<string, SessionUsage>): Record<string, SessionUsage> {
         const cutoff = Date.now() - MAX_SESSION_AGE_DAYS * 86_400_000;
-        const entries = Object.entries(this.file.sessions)
+        const entries = Object.entries(sessions)
             .filter(([, session]) => {
                 const time = Date.parse(session?.lastUpdated ?? '');
                 // lastUpdated 缺失或不可解析的桶按「无法判断新鲜度」保留，交给数量上限处理。
@@ -408,53 +417,12 @@ export class TokenCountStore {
             })
             .sort((a, b) => (Date.parse(b[1]?.lastUpdated ?? '') || 0) - (Date.parse(a[1]?.lastUpdated ?? '') || 0))
             .slice(0, MAX_SESSIONS);
-        this.file.sessions = Object.fromEntries(entries);
+        return Object.assign(Object.create(null), Object.fromEntries(entries));
     }
 
-    /**
-     * 把磁盘文件内容合并进内存（外部修改后调用）。
-     *
-     * 策略：磁盘里有、内存里没有的 sessionId 直接吸纳；其余以内存为准。
-     *
-     * @param filePath 文件路径。
-     */
-    private async mergeDiskInto(filePath: string): Promise<void> {
-        try {
-            const text = await fs.readFile(filePath, 'utf-8');
-            const parsed = JSON.parse(text) as Partial<TokenCountFile>;
-            if (!parsed || typeof parsed !== 'object') return;
-            const remoteSessions = parsed.sessions && typeof parsed.sessions === 'object'
-                ? (parsed.sessions as Record<string, SessionUsage>)
-                : {};
-            for (const [id, session] of Object.entries(remoteSessions)) {
-                if (!this.file.sessions[id]) {
-                    // 外部磁盘记录不代表本实例仍有进程在压缩。
-                    if (session?.compact?.inProgress) {
-                        session.compact.inProgress = false;
-                        session.compact.lastOutcome = 'failed';
-                        session.compact.lastError = 'previous CLI instance ended';
-                    }
-                    this.file.sessions[id] = session;
-                }
-            }
-            // 合并可能重新引入过期桶，合并后再裁一次。
-            this.pruneSessions();
-        } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            Logger.warn(`[tokenBudget.store] 合并磁盘 token-count.json 失败：${message}`);
-        }
-    }
-
-    /**
-     * 解析 `.LLSOAI/token-count.json` 的绝对路径，必要时创建父目录。
-     *
-     * @returns 文件绝对路径。
-     */
-    private async resolveFilePath(): Promise<string> {
-        const root = this.resolveRoot();
-        const dir = path.join(root, STORE_DIR_NAME);
-        await fs.mkdir(dir, { recursive: true });
-        return path.join(dir, STORE_FILE_NAME);
+    /** Bind this instance to one workspace, including timers and a shutdown that runs after folder changes. */
+    private filePath(): string {
+        return this.boundPath ??= path.resolve(this.resolveRoot(), STORE_DIR_NAME, STORE_FILE_NAME);
     }
 
     /**

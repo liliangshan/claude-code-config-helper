@@ -8,9 +8,13 @@
 import { getSetupController, setupSnapshot } from '../setup/entry';
 import * as vscode from 'vscode';
 import * as fs from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, posix } from 'node:path';
 
+import { createWebviewNonce } from './webviewNonce';
+import { configNotice, type ConfigNotice } from './configNotices';
 import { ConfigManager, getClaudeSettingsPath } from '../configManager';
-import { COMMANDS, PROVIDERS_VIEW_ID, WEBVIEW_TITLE, WEBVIEW_VIEW_TYPE } from '../constants';
+import { COMMANDS, CONFIG_NAMESPACE, PROVIDERS_VIEW_ID, WEBVIEW_TITLE, WEBVIEW_VIEW_TYPE } from '../constants';
 import { Logger } from '../logger';
 import { fetchModels } from '../modelFetcher';
 import { getChatViewHost } from '../runtime';
@@ -31,6 +35,30 @@ const TOP_AD_ENDPOINT = 'https://ads-starmodel.oss-cn-shenzhen.aliyuncs.com/data
 
 /** 顶部广告网络请求超时时间，单位毫秒；超时直接静默放弃，不影响设置页可用性。 */
 const TOP_AD_FETCH_TIMEOUT_MS = 3_000;
+
+/** Suggest a filename only inside an existing, non-root directory; never create or probe-write a file. */
+async function exportSuggestionIn(directory: vscode.Uri): Promise<vscode.Uri | undefined> {
+    const path = posix.normalize(directory.path).replace(/\/+$/, '');
+    if (!path.startsWith('/') || /^\/[a-z]:$/i.test(path)) return undefined;
+    // file://server/share is a UNC volume root, not an ordinary workspace subdirectory.
+    if (directory.scheme === 'file' && directory.authority && !path.slice(1).includes('/')) return undefined;
+    try {
+        if (vscode.workspace.fs.isWritableFileSystem(directory.scheme) === false) return undefined;
+        const stat = await vscode.workspace.fs.stat(directory);
+        if (!(stat.type & vscode.FileType.Directory) || ((stat.permissions ?? 0) & vscode.FilePermission.Readonly)) return undefined;
+        return vscode.Uri.joinPath(directory, 'claude-router-config.json');
+    } catch { return undefined; } // A missing folder or unavailable provider must not prevent opening the dialog.
+}
+
+/** Prefer the first usable workspace URI, then the user's home; omit the hint when neither is usable. */
+async function configExportDefaultUri(): Promise<vscode.Uri | undefined> {
+    for (const {uri} of vscode.workspace.workspaceFolders ?? []) {
+        const suggestion = await exportSuggestionIn(uri);
+        if (suggestion) return suggestion;
+    }
+    const home = homedir();
+    return home && isAbsolute(home) ? exportSuggestionIn(vscode.Uri.file(home)) : undefined;
+}
 
 /**
  * 把远端返回的任意一项规范化为内部 {@link AdItem}。
@@ -129,7 +157,7 @@ export class ConfigWebviewController implements vscode.Disposable {
         if (!this.pageOptions.embedded) {
             const setup = getSetupController();
             if (setup) this.disposables.push(setup.onDidChangeCliUpdate(payload => this.postMessage({ type: 'cli/update', payload })));
-            void this.loadAd();
+            // The initial ad is requested on ready, after the Webview has installed its message listener.
             this.registerVisibilityRefresh();
         }
     }
@@ -192,7 +220,7 @@ export class ConfigWebviewController implements vscode.Disposable {
     private receiveMessage(message: WebviewMessage | { type: string; message?: WebviewMessage }): void {
         if (this.pageOptions.embedded) {
             if (message.type !== 'setup/providers' || !('message' in message) || !message.message) return;
-            const allowed = ['ready', 'saveProvider', 'saveProviders', 'fetchProviderModels', 'showInfo'];
+            const allowed = ['ready', 'saveProvider', 'saveModel', 'setProviderEnabled', 'setModelEnabled', 'deleteProvider', 'deleteModel', 'fetchProviderModels', 'showInfo'];
             if (allowed.includes(message.message.type)) void this.handleMessage(message.message);
             return;
         }
@@ -205,6 +233,7 @@ export class ConfigWebviewController implements vscode.Disposable {
             switch (message.type) {
                 case 'ready': {
                     this.postState();
+                    if (!this.pageOptions.embedded) void this.loadAd();
                     const update = getSetupController()?.cliUpdateSnapshot();
                     if (update && !this.pageOptions.embedded) this.postMessage({ type: 'cli/update', payload: update });
                     return;
@@ -229,8 +258,9 @@ export class ConfigWebviewController implements vscode.Disposable {
                     if (message.action !== 'update') this.postState();
                     return;
                 case 'selectChatCliPath':
-                    await vscode.commands.executeCommand(COMMANDS.chatSelectCli);
-                    await vscode.commands.executeCommand(COMMANDS.chatOpen);
+                    if (await vscode.commands.executeCommand<boolean>(COMMANDS.chatSelectCli)) {
+                        await vscode.commands.executeCommand(COMMANDS.chatOpen);
+                    }
                     this.postState();
                     return;
                 case 'renameClaudeSettings':
@@ -242,35 +272,36 @@ export class ConfigWebviewController implements vscode.Disposable {
                 case 'setCurrentModel': {
                     const previousModel = this.manager.getCurrentModel();
                     await this.manager.setCurrentModel(message.payload);
-                    this.postToast('success', message.payload ? '已切换当前模型并同步配置' : '已清空当前模型');
-                    if (setupSnapshot()?.completed && !isSameCurrentModelSelection(previousModel, message.payload)) {
+                    this.postToast('success', this.notice(message.payload ? 'switched' : 'cleared'));
+                    if (setupSnapshot()?.completed && !isSameCurrentModelSelection(previousModel, message.payload)
+                        && vscode.workspace.getConfiguration(CONFIG_NAMESPACE).get<boolean>('autoReloadWindow', false)) {
                         await vscode.commands.executeCommand(COMMANDS.reloadWindow);
                     }
                     return;
                 }
                 case 'saveProvider': {
-                    const { provider, apiKey } = message.payload;
-                    const existing = this.manager.getProvider(provider.id);
-                    // Editing connection settings must not restore a stale copy of the model list or key hint.
-                    await this.manager.saveProvider({ ...provider, models: existing?.models ?? [], hasApiKey: existing?.hasApiKey ?? false }, apiKey);
+                    const { provider, apiKey, original } = message.payload;
+                    await this.manager.saveProvider(provider, apiKey, original);
+                    if (message.submissionId) this.postMessage({ type: 'config/saveReceipt', submissionId: message.submissionId, ok: true });
                     if (provider.enabled !== false && provider.autoFetchModels !== false) {
                         await this.fetchProviderModels(provider.id, true);
                     } else {
-                        this.postToast('success', '已保存提供商配置');
+                        this.postToast('success', this.notice('saved'));
                     }
                     return;
                 }
-                case 'saveProviders':
-                    if (Array.isArray(message.payload)) {
-                        await this.manager.replaceProviders(message.payload);
-                    } else {
-                        await this.manager.replaceProviders(
-                            message.payload.providers,
-                            message.payload.providerApiKeys
-                        );
-                    }
-                    this.postToast('success', '已保存提供商配置');
-                    return;
+                case 'setProviderEnabled':
+                    await this.manager.setCatalogEnabled(message.payload.providerId, undefined, message.payload.enabled); return;
+                case 'setModelEnabled':
+                    await this.manager.setCatalogEnabled(message.payload.providerId, message.payload.modelId, message.payload.enabled); return;
+                case 'deleteModel':
+                    await this.manager.deleteModel(message.payload.providerId, message.payload.modelId); return;
+                case 'deleteProvider':
+                    await this.manager.deleteProvider(message.payload.providerId, message.payload.expectedRevision);
+                    this.postMessage({type:'config/saveReceipt',submissionId:message.submissionId,ok:true}); return;
+                case 'saveModel':
+                    await this.manager.saveModel(message.payload.providerId, message.payload.model, message.payload.create, message.payload.original);
+                    this.postMessage({type:'config/saveReceipt',submissionId:message.submissionId,ok:true}); return;
                 case 'exportConfig':
                     await this.exportConfig();
                     return;
@@ -284,9 +315,7 @@ export class ConfigWebviewController implements vscode.Disposable {
                 case 'updateTaskFlowBypassPermissions':
                     await this.manager.updateTaskFlowBypassPermissions(message.payload);
                     this.postState();
-                    this.postToast('warn', message.payload
-                        ? '已启用任务流 bypass permissions；一键写入时会同步 Claude Code 危险权限设置'
-                        : '已关闭任务流 bypass permissions；一键写入时会恢复 Claude Code 默认权限模式');
+                    this.postToast('warn', this.notice(message.payload ? 'bypassOn' : 'bypassOff'));
                     return;
                 case 'showInfo':
                     this.postToast('info', message.payload.message);
@@ -312,9 +341,12 @@ export class ConfigWebviewController implements vscode.Disposable {
                     return;
                 }
                 default:
-                    this.postToast('warn', '暂不支持的操作');
+                    this.postToast('warn', this.notice('unsupported'));
             }
         } catch (error) {
+            if ((message.type === 'saveProvider' || message.type === 'saveModel' || message.type === 'deleteProvider') && message.submissionId) {
+                this.postMessage({type:'config/saveReceipt', submissionId:message.submissionId, ok:false});
+            }
             Logger.error('处理 Webview 消息失败', error);
             this.postToast('error', error instanceof Error ? error.message : String(error));
         }
@@ -332,21 +364,22 @@ export class ConfigWebviewController implements vscode.Disposable {
         // 用异步 access 代替 existsSync：本方法已是 async，同步 stat 会白白阻塞扩展宿主主线程。
         const exists = await fs.promises.access(source).then(() => true).catch(() => false);
         if (!exists) {
-            this.postToast('warn', '未找到 ~/.claude/settings.json，无需改名');
+            this.postToast('warn', this.notice('missing'));
             this.postState();
             return;
         }
+        const rename = this.notice('rename');
         const confirmed = await vscode.window.showWarningMessage(
-            `确定把 ${source} 改名备份吗？改完需要重新打开 VS Code 才会生效。`,
+            this.notice('confirm', source),
             { modal: true },
-            '改名并重载'
+            rename
         );
-        if (confirmed !== '改名并重载') return;
+        if (confirmed !== rename) return;
         const stamp = new Date().toISOString().replace(/[:.]/g, '-');
         const target = `${source}.${stamp}.bak`;
         await fs.promises.rename(source, target);
         Logger.info(`[config] 已改名 Claude CLI 用户配置：${source} → ${target}`);
-        this.postToast('success', `已改名为 ${target}`);
+        this.postToast('success', this.notice('renamed', target));
         this.postState();
         await vscode.commands.executeCommand(COMMANDS.reloadWindow);
     }
@@ -362,16 +395,17 @@ export class ConfigWebviewController implements vscode.Disposable {
     private async fetchProviderModels(providerId: string, afterSave = false): Promise<void> {
         const attempt = {};
         this.discoveries.set(providerId, attempt);
+        const version = this.manager.discoveryVersion(providerId);
         const provider = await this.manager.getProviderWithSecret(providerId);
         if (!provider || (afterSave && (!provider.enabled || !provider.autoFetchModels))) return;
         if (provider.enabled === false) {
-            this.postToast('warn', `提供商 ${provider.name} 已禁用，跳过模型拉取`);
+            this.postToast('warn', this.notice('disabled', provider.name));
             return;
         }
         // A slow response from a previous URL, protocol or key must not replace the new catalog.
         const stillCurrent = () => {
             const current = this.manager.getProvider(providerId);
-            return this.discoveries.get(providerId) === attempt && current?.enabled && current.updatedAt === provider.updatedAt && current.baseUrl === provider.baseUrl
+            return this.discoveries.get(providerId) === attempt && current?.enabled && this.manager.discoveryVersion(providerId) === version && current.baseUrl === provider.baseUrl
                 && current.authMode === provider.authMode && current.apiType === provider.apiType && (!afterSave || current.autoFetchModels);
         };
         if (!stillCurrent()) return;
@@ -399,20 +433,20 @@ export class ConfigWebviewController implements vscode.Disposable {
             return;
         }
         if (!stillCurrent()) return;
-        const stats = await this.manager.replaceProviderModels(providerId, result.models);
-        notify('updated', {count:stats.total, at:Date.now()});
+        const stats = await this.manager.replaceProviderModels(providerId, result.models, () => !!stillCurrent());
+        if (stats) notify('updated', {count:stats.total, at:Date.now()});
     }
 
     /** 导出配置到用户选择的 JSON 文件。 */
     private async exportConfig(): Promise<void> {
         const target = await vscode.window.showSaveDialog({
-            defaultUri: vscode.Uri.file('claude-router-config.json'),
+            defaultUri: await configExportDefaultUri(),
             filters: { JSON: ['json'] }
         });
         if (!target) return;
         const content = JSON.stringify(this.manager.exportConfig(), null, 2);
         await vscode.workspace.fs.writeFile(target, Buffer.from(content, 'utf8'));
-        this.postToast('success', '配置已导出');
+        this.postToast('success', this.notice('exported'));
     }
 
     /** 从用户选择的 JSON 文件导入配置。 */
@@ -426,7 +460,7 @@ export class ConfigWebviewController implements vscode.Disposable {
         const bytes = await vscode.workspace.fs.readFile(target);
         const text = Buffer.from(bytes).toString('utf8');
         await this.manager.importConfig(JSON.parse(text));
-        this.postToast('success', '配置已导入');
+        this.postToast('success', this.notice('imported'));
     }
 
     /**
@@ -495,6 +529,11 @@ export class ConfigWebviewController implements vscode.Disposable {
         void this.webview.postMessage(this.pageOptions.embedded ? { type: 'setup/providers', message } : message);
     }
 
+    /** Resolve host-authored copy at action time so an open panel follows language changes. */
+    private notice(key: ConfigNotice, value?: string): string {
+        return configNotice(this.manager.getResolvedUiLanguage?.() ?? 'en', key, value);
+    }
+
     /** 向 Webview 推送提示消息。 */
     private postToast(level: ToastLevel, message: string): void {
         this.postMessage({ type: 'toast', payload: { level, message } });
@@ -510,7 +549,7 @@ export class ConfigWebviewController implements vscode.Disposable {
         const webview = this.webview;
         const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'configView.js'));
         const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'configView.css'));
-        const nonce = this.createNonce();
+        const nonce = createWebviewNonce();
         return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -525,16 +564,6 @@ export class ConfigWebviewController implements vscode.Disposable {
     <script nonce="${nonce}" src="${scriptUri}"></script>
 </body>
 </html>`;
-    }
-
-    /** 创建 CSP nonce。 */
-    private createNonce(): string {
-        const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-        let nonce = '';
-        for (let i = 0; i < 32; i += 1) {
-            nonce += chars.charAt(Math.floor(Math.random() * chars.length));
-        }
-        return nonce;
     }
 }
 

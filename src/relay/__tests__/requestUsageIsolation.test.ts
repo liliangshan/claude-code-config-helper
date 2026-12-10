@@ -146,6 +146,65 @@ for (const protocol of ['anthropic', 'chat', 'responses']) for (const stream of 
     });
 }
 
+/** L06/V02: compare the client's terminal, the one usage receipt and the budget owner over real loopback adapters. */
+for (const protocol of ['anthropic','chat','responses'] as const) test(`L06/V02 ${protocol}: inline JSON and HTTP error SSE agree with metering and session ownership`, async () => {
+    const {AnthropicProxyAdapter} = await import('../anthropicProxy');
+    const {OpenAIChatProxyAdapter} = await import('../openaiChatProxy');
+    const {OpenAIResponsesProxyAdapter} = await import('../openaiResponsesProxy');
+    const Adapter = {anthropic:AnthropicProxyAdapter, chat:OpenAIChatProxyAdapter, responses:OpenAIResponsesProxyAdapter}[protocol];
+    const reports:UsageReport[]=[], owners:string[]=[], registry=new RequestUsageRegistry();
+    const adapter=new Adapter(undefined,undefined,r=>reports.push(r),{beforeSend:(r:{sessionId:string})=>owners.push(r.sessionId)} as never);
+    let hits=0, scenario=0;
+    const upstream=http.createServer((req,res)=>{req.resume();hits++;
+        if(scenario===0){res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({type:'error',error:{type:'api_error',message:'fixture'}}));}
+        else if(scenario===1){res.writeHead(429,{'content-type':'text/event-stream'});res.end(': fixture heartbeat\n\n');}
+        else respond(res,protocol,false,2);
+    });
+    const port=await listen(upstream);
+    const relay=http.createServer((req,res)=>{req.resume();
+        const metadata=[{user_id:'only-an-account'},{user_id:'{"session_id":" nested "}'},{session_id:' direct '}][scenario];
+        const parsedBody={model:'m',stream:scenario===1,metadata,messages:[{role:'user',content:'fixture'}]};
+        const usageContext=createRequestUsageContext(parsedBody,'normal','p','m',false,adapter.apiType);
+        void adapter.handle({req,res,provider:{id:'p',apiType:adapter.apiType,baseUrl:`http://127.0.0.1:${port}`,authMode:'none',models:[]} as any,modelId:'m',rawBody:JSON.stringify(parsedBody),parsedBody,usageContext,usageRegistry:registry}).catch(err=>res.destroy(err));
+    });
+    try {
+        const addr=`http://127.0.0.1:${await listen(relay)}`;
+        for(scenario=0;scenario<3;scenario++){
+            const response=await fetch(addr,{method:'POST',signal:AbortSignal.timeout(4000)});const body=await response.text();
+            if(scenario===0)assert.equal(JSON.parse(body).type,'error');else assert.equal(response.status,scenario===1?429:200);
+        }
+        assert.equal(hits,3);assert.deepEqual(reports.map(r=>r.summary?.status),['error','error','completed']);
+        assert.deepEqual(reports.map(r=>r.context?.sessionId),['','nested','direct']);assert.deepEqual(owners,['nested','direct']);
+    } finally {await close(relay);await close(upstream);}
+});
+
+/** Synthetic zeros required by the CLI wire schema are not upstream usage evidence. */
+for (const protocol of ['chat','responses'] as const) for (const stream of [false,true]) {
+    test(`R12 ${protocol} stream=${stream}: output-only usage leaves ordinary input unknown`, async () => {
+        const payload = protocol === 'chat'
+            ? {choices:[{index:0,message:{content:'ok'},delta:{content:'ok'},finish_reason:'stop'}],usage:{completion_tokens:7}}
+            : {status:'completed',output:[{type:'message',content:[{type:'output_text',text:'ok'}]}],usage:{output_tokens:7}};
+        const upstream = http.createServer((req,res)=>{
+            req.resume(); res.setHeader('content-type',stream?'text/event-stream':'application/json');
+            res.end(!stream ? JSON.stringify(payload) : protocol==='chat' ? `data: ${JSON.stringify(payload)}\n\ndata: [DONE]\n\n`
+                : `data: ${JSON.stringify({type:'response.completed',response:payload})}\n\n`);
+        });
+        const port=await listen(upstream), reports:UsageReport[]=[];
+        const Adapter=protocol==='chat'?(await import('../openaiChatProxy')).OpenAIChatProxyAdapter:(await import('../openaiResponsesProxy')).OpenAIResponsesProxyAdapter;
+        const adapter=new Adapter(undefined,undefined,r=>reports.push(r));
+        const relay=http.createServer((req,res)=>{
+            req.resume(); const body={stream,messages:[]};
+            void adapter.handle({req,res,modelId:'m',parsedBody:body,rawBody:JSON.stringify(body),provider:{id:'p',models:[],authMode:'none',baseUrl:`http://127.0.0.1:${port}`} as any,
+                usageContext:createRequestUsageContext({},'normal','p','m',false,adapter.apiType)}).catch(e=>res.destroy(e));
+        });
+        try {
+            const r=await fetch(`http://127.0.0.1:${await listen(relay)}`,{method:'POST'}); await r.arrayBuffer();
+            assert.equal(r.status,200);assert.equal(reports.length,1);assert.equal(reports[0].outputTokens,7);
+            assert.equal(reports[0].inputTokens,undefined);assert.equal(reports[0].summary?.totalInputTokens,undefined);
+        } finally {await close(relay);await close(upstream);}
+    });
+}
+
 /** Response identity framing is split-safe and must not rewrite tool IDs, signatures, contents or compact responses. */
 test('identity forwarding preserves payloads and signature bytes across CRLF fragments and JSON', () => {
     const context = createRequestUsageContext({ metadata: { session_id: 'owned' } }, 'normal', 'p', 'm');

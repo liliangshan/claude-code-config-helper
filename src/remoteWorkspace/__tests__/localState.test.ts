@@ -49,6 +49,18 @@ test("online machine credentials are reused across routes but not across hosts o
   assert.equal(await reusableMachine(storage, remoteRouteURL("global"), "user", list, "host-a"), undefined);
 });
 
+/** A stale workspace may remove its old machine record, not a newer proof another workspace already saved. */
+test('identity recovery preserves a newer same-host machine', async () => {
+  const {storage,secrets}=storageFixture(), base=remoteRouteURL('global');
+  await saveMachine(storage,base,'user',machine,'host-a');
+  const newer={...machine,identityVersion:3,credential:'SYNTHETIC_NEW_MACHINE'};
+  await saveMachine(storage,base,'user',newer,'host-a');
+  await forgetMachine(storage,base,'user','host-a',machine);
+  assert.equal(secrets.size,1);
+  assert.ok(await reusableMachine(storage,base,'user',[{...list[0],identityVersion:3}],'host-a'));
+  await forgetMachine(storage,base,'user','host-a',newer);assert.equal(secrets.size,0);
+});
+
 /** Legacy local secrets remain usable after a route change but must not leak into an SSH execution environment. */
 test("legacy opposite-route identity migrates only on the local execution host", async t => {
   const { storage, secrets } = storageFixture();

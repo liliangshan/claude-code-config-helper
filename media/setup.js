@@ -40,6 +40,27 @@
         de: ['Allgemeines Aufgabenmodell', 'Aufgabenflussmodell', 'Komprimierungsmodell', 'Denktiefe', 'Nicht konfiguriert (allgemeines Modell)', 'Aus (CLI-Standard)', 'Automatisch', 'Niedrig', 'Mittel', 'Hoch', 'Sehr hoch', 'Im aktuellen Arbeitsbereich gespeichert. Automatisch überschreibt keine Denktiefe; Unterstützung ist modellabhängig.']
     };
     let permissionDraft; // View-local until Finish; never persisted by visiting the wizard.
+    let providerRefreshPending = false; // Only a redraw flag; draft values stay in the live form.
+    let nextRequest = 0, pendingRequest;
+    /** Apply/remove only our own UI lock. Keep validation, host-busy and cancel-button states intact. */
+    function syncAdmission() {
+        const page = document.getElementById('page');
+        for (const control of page.querySelectorAll('button,select')) {
+            if (control.id === 'cancel-download') continue;
+            if (pendingRequest !== undefined && !control.disabled) {
+                control.dataset.setupLocked = 'true'; control.disabled = true;
+            } else if (pendingRequest === undefined && control.dataset.setupLocked) {
+                delete control.dataset.setupLocked; control.disabled = false;
+            }
+        }
+    }
+    /** One user action per host receipt; an unrelated setup snapshot is not a completion. */
+    function submitAction(message) {
+        if (state.busy || pendingRequest !== undefined) return;
+        pendingRequest = ++nextRequest;
+        syncAdmission();
+        api.postMessage({...message, requestId:pendingRequest});
+    }
     /**
      * Render the effective CLI permissions and explain the effect on bound remote tasks.
      * Only user changes are staged; the original workspace setting is retained until Finish.
@@ -102,7 +123,12 @@
     function action(caption, type, className = 'secondary') {
         const element = node('button', className, caption); element.type = 'button';
         element.disabled = state.busy && type !== 'cancelDownload';
-        element.onclick = () => api.postMessage({ type }); return element;
+        element.onclick = () => {
+            if (element.disabled) return;
+            if (type === 'cancelDownload') { element.disabled = true; api.postMessage({type}); }
+            else submitAction({type});
+        };
+        return element;
     }
     /** Build a translated action using the existing seven-language setup strings. */
     function button(cn, en, type, className) { return action(text(cn, en), type, className); }
@@ -115,15 +141,16 @@
     function modelSelector(caption, id, type, current, fallback) {
         const field = node('label', 'model-field'); field.append(node('span', 'field-label', caption));
         const select = node('select'); select.id = id; select.disabled = state.busy;
-        const blank = node('option', '', fallback || text('请选择默认模型', 'Select default model')); blank.value = ''; select.append(blank);
+        const blank = node('option', '', fallback || text('请选择默认模型', 'Select default model'));
+        blank.value = ''; blank.selected = true; blank.disabled = !fallback; select.append(blank);
         for (const item of state.models) {
             const key = `${item.providerId}/${item.modelId}`;
             const option = node('option', '', item.label); option.value = JSON.stringify({ providerId: item.providerId, modelId: item.modelId });
             option.selected = current === key || (id === 'compaction-model' && current === item.modelId); select.append(option);
         }
         select.onchange = () => {
-            if (select.value) api.postMessage({ type, ...JSON.parse(select.value) });
-            else if (fallback) api.postMessage({ type, value: '' });
+            if (select.value) submitAction({ type, ...JSON.parse(select.value) });
+            else if (fallback) submitAction({ type, value: '' });
         };
         field.append(select); return field;
     }
@@ -155,8 +182,24 @@
         document.documentElement.lang = state.language;
         document.getElementById('title').textContent = text('Claude Code 安装与配置', 'Claude Code setup');
         document.getElementById('environment').textContent = state.state.environmentId;
-        document.getElementById('error').textContent = state.error || '';
+        const alert = document.getElementById('error');
+        const errorText = state.error || '';
+        if (alert.textContent !== errorText) {
+            alert.textContent = errorText;
+            // After the step redraw, bring the start of a new error into view only once.
+            if (errorText) requestAnimationFrame(() => {
+                if (alert.textContent === errorText) alert.scrollIntoView({block:'start'});
+            });
+        }
         const page = document.getElementById('page');
+        // The embedded editor owns its live inputs and submission lock. A setup snapshot is
+        // not a save receipt: keep those nodes (including focus/selection) until the form closes.
+        if (state.state.lastStep === 2 && page.querySelector('#setup-providers .modal-backdrop')) {
+            providerRefreshPending = true;
+            renderProgress();
+            return;
+        }
+        providerRefreshPending = false;
         const expanded = page.querySelector('details')?.open || false;
         window.llsAccessPicker.close(false);
         page.replaceChildren();
@@ -180,13 +223,13 @@
             for (const [value, name] of Object.entries({ auto:'Auto', 'zh-cn':'简体中文', 'zh-tw':'繁體中文', en:'English', ja:'日本語', ko:'한국어', fr:'Français', de:'Deutsch' })) {
                 const option = node('option', '', name); option.value = value; option.selected = value === (state.configuredLanguage || state.language); language.append(option);
             }
-            language.disabled = state.busy; language.onchange = () => api.postMessage({ type:'language', value:language.value }); languageField.append(language);
+            language.disabled = state.busy; language.onchange = () => submitAction({ type:'language', value:language.value }); languageField.append(language);
             const sourceField = node('label', 'preference'); sourceField.append(node('span', 'field-label', label(1)));
             const source = node('select'); source.id = 'install-source';
             for (const [value, caption] of [['official', label(2)], ['china', label(3)]]) {
                 const option = node('option', '', caption); option.value = value; option.selected = value === (state.installSource || 'official'); source.append(option);
             }
-            source.disabled = state.busy; source.onchange = () => api.postMessage({ type: 'installSource', value: source.value }); sourceField.append(source);
+            source.disabled = state.busy; source.onchange = () => submitAction({ type: 'installSource', value: source.value }); sourceField.append(source);
             preferences.append(languageField, sourceField); page.append(preferences);
             if (state.installSource === 'china') page.append(node('p', 'mirror-note', label(4)));
         }
@@ -225,14 +268,14 @@
             ['auto', 'low', 'medium', 'high', 'xhigh'].forEach((value, index) => {
                 const option = node('option', '', workspaceText(index + 6)); option.value = value; option.selected = value === (state.reasoningEffort || 'auto'); effort.append(option);
             });
-            effort.onchange = () => api.postMessage({ type: 'reasoningEffort', value: effort.value });
+            effort.onchange = () => submitAction({ type: 'reasoningEffort', value: effort.value });
             effortField.append(effort); section.append(effortField, node('p', 'description', workspaceText(11)));
             footer.append(button('返回', 'Back', 'back'));
             section.append(permissionField());
             const finish = button('完成并打开聊天', 'Finish and open chat', 'finish', 'primary');
             finish.onclick = () => {
-                finish.disabled = true;
-                api.postMessage({ type: 'finish', ...(permissionDraft ? { permissionMode: permissionDraft.mode, previousPermissionMode: permissionDraft.initial } : {}) });
+                if (finish.disabled) return;
+                submitAction({ type: 'finish', ...(permissionDraft ? { permissionMode: permissionDraft.mode, previousPermissionMode: permissionDraft.initial } : {}) });
             };
             finish.disabled ||= !state.models.some(item => state.current?.providerId === item.providerId && state.current?.modelId === item.modelId); footer.append(finish);
         }
@@ -243,9 +286,15 @@
         const detail = node('div', 'progress-detail'); detail.id = 'progress-detail'; progress.append(progressHeader, bar, detail);
         section.append(progress, footer); page.append(section, extensionEnablementNotice()); renderProgress();
         if (step === 2) window.dispatchEvent(new Event('setup/providersMount'));
+        syncAdmission();
     }
+    // Apply the newest wizard snapshot only after the embedded editor releases its form.
+    window.addEventListener('setup/providerEditorClosed', () => { if (providerRefreshPending) render(); });
     window.addEventListener('message', event => {
         if (event.data?.type === 'setup') { state = event.data; render(); }
+        else if (event.data?.type === 'setup/actionDone' && pendingRequest !== undefined && event.data.requestId === pendingRequest) {
+            pendingRequest = undefined; syncAdmission();
+        }
         else if (event.data?.type === 'setup/progress' && state) { state.progress = event.data.progress; renderProgress(); }
     });
     api.postMessage({ type:'ready' });

@@ -20,6 +20,18 @@ function harness(recover?: (signal: AbortSignal) => Promise<void>) {
         tick: async () => { assert.ok(next); const timer = next; now = timer.at; next = undefined; timer.callback(); await Promise.resolve(); await Promise.resolve(); } };
 }
 
+/** A non-retryable result owns only its registered request/turn, including when CLI later reports a transient error. */
+test('R02 a matched unconfirmed tool receipt disarms recovery; stale receipts do not stop a new turn', () => {
+    const h = harness(), c = h.controller, first = c.getSnapshot()!;
+    const failure = { stage:'upstream_stream', code:'unconfirmed_tool_completion', retryable:false as const };
+    c.onRelayRequestStarted(first, 'r1'); c.onRelayRequestFinished(first, 'r1', failure);
+    c.onCliTurnFinished(first, true, {status:503});
+    assert.equal(c.getSnapshot()?.state, 'non_retryable'); assert.equal(h.delay(), undefined); assert.equal(h.calls(), 0);
+    const next = c.beginTurn({...first,turnId:'next'});
+    c.onRelayRequestStarted(next, 'r2'); c.onRelayRequestFinished(first, 'r1', failure);
+    assert.equal(c.getSnapshot()?.state,'running'); c.dispose();
+});
+
 /** 五档退避以每次失败为起点且重复终止不重复消耗。 */
 test('five retries then exhaustion; manual retry rejects old identity', async () => {
     const h = harness(); const c = h.controller;
@@ -157,4 +169,13 @@ test('dedicated compaction failure stops automatic recovery even after retryable
     assert.equal(c.stopAutomaticRetry(id, { stage: 'compaction', status: 503 }), false, 'Late compaction failure must not affect the next turn');
     c.onCliTurnFinished(c.getSnapshot()!, true, { status: 503 }); assert.equal(h.delay(), 120000, 'Ordinary chat retry policy stays unchanged');
     c.dispose();
+});
+
+/** Neither missing HTTP evidence nor a retryable failure authorizes a duplicate or continuation for an unknown write. */
+test('unknown delivery never schedules automatic recovery; a later matched request still settles',()=>{
+    const h=harness(),c=h.controller,turn=c.beginTurn({...c.getSnapshot()!,deliveryState:'unknown'});
+    assert.equal(c.onExpectedRequestTimeout(turn),false);assert.equal(h.delay(),undefined);
+    c.onCliTurnFinished(turn,true,{status:503});assert.equal(h.delay(),undefined);assert.equal(c.getSnapshot()?.state,'non_retryable');
+    const next=c.beginTurn({...turn,turnId:'next',deliveryState:'unknown'});c.onRelayRequestStarted(next,'r');
+    c.onRelayRequestFinished(next,'r');c.onCliTurnFinished(next,false);assert.equal(c.getSnapshot()?.state,'succeeded');
 });

@@ -1,7 +1,7 @@
 /** @file Request-correlated remote-office dialogs; all sensitive choices remain in the originating host. */
 import { randomUUID } from "node:crypto";
 import * as vscode from "vscode";
-import { OfficeCancelled, type OfficePrompt, type OfficePrompts, type OfficeReply, type RemoteOfficeRequest, type RemoteOfficeResponse } from "./officeProtocol";
+import { OfficeCancelled, officeErrorCode, type OfficePrompt, type OfficePrompts, type OfficeReply, type RemoteOfficeRequest, type RemoteOfficeResponse } from "./officeProtocol";
 import { remoteRouteURL, type RemoteRouteKey, type RemoteRouteLabels } from "./routes";
 import { registrationLabels } from './registration';
 import { recoveryLabels } from './passwordReset';
@@ -82,9 +82,10 @@ export class ChatOfficePrompts implements OfficePrompts {
   async showWarningMessage(message: string, _options?: vscode.MessageOptions, ...items: string[]): Promise<string | undefined> {
     return this.message("warning", message, items);
   }
-  /** Show only a safe protocol error, never the underlying transport payload. */
-  async showErrorMessage(message: string): Promise<unknown> {
-    return this.message("error", message, []);
+  /** Pass an optional host-classified error code separately from literal display text. */
+  async showErrorMessage(message: string, errorCode?: string): Promise<void> {
+    await this.ask({kind: 'error', title: '', detail: message, ...(errorCode ? {errorCode} : {})});
+    this.assertActive();
   }
   /** Translate indexed actions back to host labels; only bound status carries read-only scan metadata. */
   private async message(kind: "info" | "warning" | "error", detail: string, items: string[], boundRoute?: RemoteRouteKey): Promise<string | undefined> {
@@ -123,7 +124,7 @@ export class ChatOfficePrompts implements OfficePrompts {
         ]});
         this.assertActive(); email = form.fields?.email?.trim() || '';
         const password = form.fields?.password;
-        if (!email || !password) throw new OfficeCancelled();
+        if (!email || typeof password !== 'string') throw new OfficeCancelled();
         if (Buffer.byteLength(password)<12 || Buffer.byteLength(password)>1024) {await this.showWarningMessage(reg[4]);continue;}
         if (password !== form.fields?.value) {await this.showWarningMessage(reg[3]);continue;}
         return {route:chosen as RemoteRouteKey,email,password,register:true};
@@ -132,8 +133,13 @@ export class ChatOfficePrompts implements OfficePrompts {
     const values = reply.fields;
     if (!values?.route || !values.email || typeof values.password !== "string") throw new OfficeCancelled();
     remoteRouteURL(values.route);
-    const password = values.password || (remembered?.email.toLowerCase() === values.email.trim().toLowerCase() ? remembered.password : "");
-    if (!password) throw new Error("PASSWORD_REQUIRED");
+    let password = values.password || (remembered?.email.toLowerCase() === values.email.trim().toLowerCase() ? remembered.password : '');
+    if (!password) {
+      const hint = recoveryLabels(language).passwordRequired;
+      const entered = await this.showInputBox({title: labels[3], prompt: hint, password:true, validateInput:v=>v ? undefined : hint});
+      if (entered === undefined) throw new OfficeCancelled();
+      password = entered;
+    }
     return { route: values.route as RemoteRouteKey, email: values.email, password };
   }
 }
@@ -160,8 +166,8 @@ export async function receiveOfficeDialog(owner: string, message: RemoteOfficeRe
   try { await run(dialog); }
   catch (error) {
     if (!(error instanceof OfficeCancelled) && view.current()) {
-      const code = error instanceof Error && /^[A-Z_0-9]+$/.test(error.message) ? error.message : "REMOTE_OPERATION_FAILED";
-      try { await dialog.showErrorMessage(code); } catch { /* Dismissed error needs no follow-up. */ }
+      const code = officeErrorCode(error);
+      try { await dialog.showErrorMessage(code, code); } catch { /* Dismissed error needs no follow-up. */ }
     }
   } finally {
     dialog.cancel();

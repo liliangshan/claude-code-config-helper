@@ -6,6 +6,7 @@
  *
  * 依赖方向：本模块位于 chatRuntime 之上，直接 import 发送链路；不被其反向引用。
  */
+import type { CliWriteObserver } from '../chat/cli/types';
 import { appendUserMessageAndSend } from '../chatRuntime/chatMessaging';
 import { Logger } from '../logger';
 import type { WakeupJob } from '../wakeupTools/wakeupStore';
@@ -32,9 +33,9 @@ export function getWakeupScheduler(): WakeupScheduler | undefined {
  *
  * @param job 到点的唤醒任务（firedCount / remainingFires 已由调度器更新）。
  */
-export async function fireWakeupJob(job: WakeupJob): Promise<void> {
+export async function fireWakeupJob(job: WakeupJob, observe?: CliWriteObserver): Promise<void> {
     Logger.info(`定时唤醒触发：id=${job.id}, fireAt=${job.fireAt}, 第 ${job.firedCount ?? 1} 次`);
-    await appendUserMessageAndSend(buildWakeupMessage(job));
+    await appendUserMessageAndSend(buildWakeupMessage(job), { observe });
 }
 
 /**

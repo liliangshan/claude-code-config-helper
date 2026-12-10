@@ -104,7 +104,7 @@ export function installVscodeStub(config: VscodeStubConfig): VscodeStubConfig {
             },
             get workspaceFolders() {
                 return stub.workspaceFolderFsPath
-                    ? [{ uri: { fsPath: stub.workspaceFolderFsPath } }]
+                    ? [{ uri: { scheme: 'file', authority: '', fsPath: stub.workspaceFolderFsPath } }]
                     : undefined;
             },
             getWorkspaceFolder() {

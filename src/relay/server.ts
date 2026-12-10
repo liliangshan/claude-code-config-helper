@@ -16,7 +16,6 @@ import * as vscode from 'vscode';
 import { DEFAULT_RELAY_PORT } from '../constants';
 import { Logger } from '../logger';
 import type { RelayStatus } from '../types';
-import { findFreePort, isPortFree } from './portFinder';
 
 /** 本地中转服务监听的固定 host，仅允许本机访问。 */
 const LISTEN_HOST = '127.0.0.1';
@@ -73,6 +72,18 @@ const defaultHandler: RelayRequestHandler = (req, res) => {
 export class RelayServer implements vscode.Disposable {
     /** Node http server 实例，未启动时为 undefined。 */
     private server: http.Server | undefined;
+
+    /** Ordering barrier for all lifecycle operations, including a start not yet listening. */
+    private lifecycle: Promise<void> = Promise.resolve();
+    private disposed = false;
+    private pendingStart?: Promise<number>;
+
+    /** Run one transition after its predecessor, without poisoning the queue on a bind failure. */
+    private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+        const result = this.lifecycle.then(operation);
+        this.lifecycle = result.then(() => {}, () => {});
+        return result;
+    }
 
     /** 当前实际监听的端口号；未启动时为 undefined。 */
     private listeningPort: number | undefined;
@@ -157,20 +168,34 @@ export class RelayServer implements vscode.Disposable {
      *
      * @returns 实际监听到的端口号。
      */
-    public async start(): Promise<number> {
-        if (this.server) {
-            return this.listeningPort ?? this.desiredPort;
-        }
+    public start(): Promise<number> {
+        if (this.disposed) return Promise.reject(new Error('Relay 已释放'));
+        if (this.pendingStart) return this.pendingStart;
+        const result = this.enqueue(() => this.startOwned());
+        this.pendingStart = result;
+        const clear = () => { if (this.pendingStart === result) this.pendingStart = undefined; };
+        void result.then(clear, clear);
+        return result;
+    }
+
+    /** Bind the actual listener directly, retrying only occupied fixed ports. Called only inside lifecycle. */
+    private async startOwned(): Promise<number> {
+        if (this.disposed) throw new Error('Relay 已释放');
+        if (this.listeningPort !== undefined) return this.listeningPort;
         this.setStatus({ kind: 'starting', port: this.desiredPort });
         try {
-            const port = this.desiredPort === 0
-                ? 0
-                : (await isPortFree(this.desiredPort, LISTEN_HOST))
-                ? this.desiredPort
-                : await findFreePort(this.desiredPort + 1, this.maxPortTries, LISTEN_HOST);
             const server = http.createServer((req, res) => this.handleRequest(req, res));
-            await this.listenServer(server, port);
+            let port = this.desiredPort;
+            for (let attempt = 0; ; attempt++) {
+                if (this.disposed) throw new Error('Relay 已释放');
+                try { await this.listenServer(server, port); break; }
+                catch (err) {
+                    if ((err as NodeJS.ErrnoException).code !== 'EADDRINUSE' || port === 0 || port >= 65535 || attempt >= this.maxPortTries) throw err;
+                    port++;
+                }
+            }
             this.server = server;
+            if (this.disposed) { await this.stopOwned(); throw new Error('Relay 已释放'); }
             const address = server.address();
             const actualPort = typeof address === 'object' && address ? address.port : port;
             this.listeningPort = actualPort;
@@ -199,7 +224,13 @@ export class RelayServer implements vscode.Disposable {
      *
      * 若服务未运行，此调用为 no-op。
      */
-    public async stop(): Promise<void> {
+    public stop(): Promise<void> {
+        this.pendingStart = undefined;
+        return this.enqueue(() => this.stopOwned());
+    }
+
+    /** Drain the listener owned by the current transition, including any long-lived SSE connections. */
+    private async stopOwned(): Promise<void> {
         const server = this.server;
         if (!server) {
             this.setStatus({ kind: 'stopped' });
@@ -225,29 +256,26 @@ export class RelayServer implements vscode.Disposable {
      * @param desiredPort 可选新起始端口；缺省沿用上一次配置。
      * @returns 重启后的实际端口号。
      */
-    public async restart(desiredPort?: number): Promise<number> {
-        if (typeof desiredPort === 'number' && Number.isFinite(desiredPort)) {
-            this.desiredPort = desiredPort;
-        }
-        await this.stop();
-        return this.start();
+    public restart(desiredPort?: number): Promise<number> {
+        this.pendingStart = undefined;
+        return this.enqueue(async () => {
+            if (this.disposed) throw new Error('Relay 已释放');
+            if (typeof desiredPort === 'number' && Number.isFinite(desiredPort)) this.desiredPort = desiredPort;
+            await this.stopOwned();
+            return this.startOwned();
+        });
     }
 
     /**
      * 释放服务与事件资源，供 deactivate 调用。
      */
-    public dispose(): void {
-        // 尽量同步关闭：触发 close 后再清理事件。
-        // 同 stop()：close() 不断存量连接，dispose 场景下扩展宿主即将退出，直接强断。
-        try {
-            this.server?.close();
-            this.server?.closeAllConnections();
-        } catch {
-            // ignore
+    public dispose(): Promise<void> {
+        if (!this.disposed) {
+            this.disposed = true;
+            this.statusEmitter.dispose();
+            return this.stop();
         }
-        this.server = undefined;
-        this.listeningPort = undefined;
-        this.statusEmitter.dispose();
+        return this.lifecycle;
     }
 
     /**
@@ -280,18 +308,16 @@ export class RelayServer implements vscode.Disposable {
      */
     private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
         try {
+            if (this.disposed) { res.destroy(); return; }
             this.notifyHitIfRelevant(req);
             await this.handler(req, res);
-        } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            Logger.error(`Relay 请求处理异常：${message}`);
-            if (!res.headersSent) {
-                res.statusCode = 500;
-                res.setHeader('content-type', 'application/json; charset=utf-8');
-            }
-            if (!res.writableEnded) {
-                res.end(JSON.stringify({ error: { type: 'internal_error', message } }));
-            }
+        } catch {
+            Logger.error('Relay 请求处理异常');
+            if (res.destroyed || res.writableEnded) return;
+            if (res.headersSent) { res.end(); return; }
+            res.statusCode = 500;
+            res.setHeader('content-type', 'application/json; charset=utf-8');
+            res.end(JSON.stringify({ error: { type: 'internal_error', message: 'Relay request handler failed.' } }));
         }
     }
 
@@ -325,6 +351,6 @@ export class RelayServer implements vscode.Disposable {
      */
     private setStatus(status: RelayStatus): void {
         this.currentStatus = status;
-        this.statusEmitter.fire(status);
+        if (!this.disposed) this.statusEmitter.fire(status);
     }
 }

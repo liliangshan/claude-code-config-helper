@@ -4,7 +4,7 @@ import type * as vscode from 'vscode';
 
 import { Logger } from '../logger';
 import { revealBrowserPage } from './revealBrowserPage';
-import { EXPORT_SCRIPT, buildImportScript, parseExportResult } from './sessionBridge';
+import { EXPORT_SCRIPT, NAVIGATION_ORIGIN_SCRIPT, buildImportScript, parseExportResult, parseNavigationOrigin } from './sessionBridge';
 import { toOrigin, isExpired, type BrowserSessionStore } from './sessionStore';
 import { LM_BROWSER_TOOLS, isBrowserToolName, type BrowserToolName } from './tools';
 
@@ -109,6 +109,8 @@ export class BrowserToolHost implements BrowserToolExecutor {
 
     /** 当前页 origin，用于搭车快照时校验状态是否落定。 */
     private currentOrigin?: string;
+    /** Fence asynchronous origin probes, restores and exports across overlapping navigations. */
+    private navigationGeneration = 0;
 
     /**
      * 创建浏览器工具宿主。
@@ -185,7 +187,9 @@ export class BrowserToolHost implements BrowserToolExecutor {
         if (args.forceNew === true) {
             input.forceNew = true;
         }
+        const generation = ++this.navigationGeneration;
         const text = await this.invokeText(LM_BROWSER_TOOLS.open, input);
+        if (generation !== this.navigationGeneration) return { content: [{ type: 'text', text }] };
         const openedPageId = PAGE_ID_RE.exec(text)?.[1];
         const reusedPageId = openedPageId ? undefined : SIMILAR_PAGE_ID_RE.exec(text)?.[1];
         const pageId = openedPageId ?? reusedPageId;
@@ -193,18 +197,16 @@ export class BrowserToolHost implements BrowserToolExecutor {
             this.currentPageId = pageId;
             await this.safeRevealPage(pageId);
         }
+        if (!pageId || generation !== this.navigationGeneration) return { content: [{ type: 'text', text }] };
         this.currentOrigin = toOrigin(url);
 
-        // 必须先注入凭证再导航，否则目标页首屏接口会抢跑在 cookie 生效之前。
-        const restored = await this.restoreSession(url);
-        if (!this.currentPageId || (!restored && !reusedPageId)) {
-            return { content: [{ type: 'text', text }] };
+        const restored = await this.restoreSession(url, pageId, generation);
+        let result = text;
+        if (generation === this.navigationGeneration && (restored || reusedPageId)) {
+            result = await this.invokeText(LM_BROWSER_TOOLS.navigate, { pageId, type: 'url', url });
         }
-        const navigated = await this.invokeText(
-            LM_BROWSER_TOOLS.navigate,
-            { pageId: this.currentPageId, type: 'url', url }
-        );
-        return { content: [{ type: 'text', text: navigated }] };
+        await this.rememberNavigationOrigin(pageId, generation, url);
+        return { content: [{ type: 'text', text: result }] };
     }
 
     /**
@@ -221,9 +223,24 @@ export class BrowserToolHost implements BrowserToolExecutor {
         if (!pageId) {
             return this.error(NO_PAGE_MESSAGE);
         }
+        const generation = ++this.navigationGeneration;
         await this.safeRevealPage(pageId);
+        if (generation !== this.navigationGeneration || this.currentPageId !== pageId) return this.error('Navigation superseded.');
         const text = await this.invokeText(LM_BROWSER_TOOLS.navigate, { pageId, type: 'url', url });
+        await this.rememberNavigationOrigin(pageId, generation, url);
         return { content: [{ type: 'text', text }] };
+    }
+
+    /** Bind future exports to the committed top-level origin, only for the still-current navigation. */
+    private async rememberNavigationOrigin(pageId: string, generation: number, requested: string): Promise<void> {
+        if (generation !== this.navigationGeneration || pageId !== this.currentPageId) return;
+        this.currentOrigin = toOrigin(requested);
+        if (!this.sessionStore || !this.currentOrigin) return;
+        try {
+            const raw = await this.invokeText(LM_BROWSER_TOOLS.eval, { pageId, code: NAVIGATION_ORIGIN_SCRIPT });
+            const origin = parseNavigationOrigin(raw);
+            if (origin && generation === this.navigationGeneration && pageId === this.currentPageId) this.currentOrigin = origin;
+        } catch { /* Failed observation keeps the requested origin; never trust page content instead. */ }
     }
 
     /** 显示并读取当前页面；@returns 页面文本快照或未打开页面错误。 */
@@ -306,14 +323,14 @@ export class BrowserToolHost implements BrowserToolExecutor {
      *
      * 返回是否实际注入过；未配置存储、无快照或注入失败均返回 false。
      */
-    private async restoreSession(url: string): Promise<boolean> {
+    private async restoreSession(url: string, pageId: string, generation: number): Promise<boolean> {
         const origin = toOrigin(url);
         if (!this.sessionStore || !origin || !this.currentPageId) {
             return false;
         }
         try {
             const snapshot = await this.sessionStore.load(origin);
-            if (!snapshot) {
+            if (!snapshot || snapshot.origin !== origin || this.currentPageId !== pageId || this.navigationGeneration !== generation) {
                 return false;
             }
             const now = Date.now();
@@ -343,10 +360,9 @@ export class BrowserToolHost implements BrowserToolExecutor {
         if (!this.sessionStore || !this.currentPageId) {
             return;
         }
-        const raw = await this.invokeText(LM_BROWSER_TOOLS.eval, {
-            pageId: this.currentPageId,
-            code: EXPORT_SCRIPT
-        });
+        const pageId = this.currentPageId, generation = this.navigationGeneration;
+        const raw = await this.invokeText(LM_BROWSER_TOOLS.eval, { pageId, code: EXPORT_SCRIPT });
+        if (this.currentPageId !== pageId || generation !== this.navigationGeneration) return;
         const payload = parseExportResult(raw);
         if (!payload) {
             return;

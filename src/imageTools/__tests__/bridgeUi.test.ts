@@ -37,7 +37,7 @@ test('all seven image translations contain every nonempty label and render untru
     assert.equal(Object.keys(translations.translations).length, 7);
     for (const [language, labels] of Object.entries(translations.translations)) for (const key of translations.keys) assert.ok(typeof labels[key] === 'string' && labels[key].length, `${language}.${key}`);
     assert.ok(!source.includes('innerHTML')); assert.ok(!source.includes('localStorage')); assert.ok(!source.includes('setState('));
-    assert.ok(source.includes('expectedRevision: draftRevision')); assert.ok(source.includes('if (!checked) fields.apiKey.value'));
+    assert.ok(source.includes('expectedRevision: draftRevision')); assert.ok(!source.includes("if (!checked) fields.apiKey.value = ''"));
     assert.ok(!source.includes('models/applyPair')); assert.ok(!source.includes('cli/restart'));
 });
 
@@ -140,9 +140,11 @@ test('GIF UI submits the capability with both sources but never stores request a
     const sent: any[] = [];
     const fields = { enabled: { checked: true }, supportsPng: { checked: true }, supportsJpg: { checked: false }, supportsGif: { checked: true }, supportsSvg: { checked: true }, providerId: { value: 'provider' }, providerModel: { value: 'image-provider' }, customModel: { value: 'image-custom' }, baseUrl: { value: 'https://example.com' }, noAuth: { checked: true }, apiKey: { value: '' } };
     let selected = 'provider';
-    const submit = runInNewContext(source.slice(start, end) + '\nsubmit;', { state: { config: { revision: 4 } }, draftRevision: 4, draftEdits: 0, checking: false, checkedDraft: 0, form: { reportValidity: () => true }, fields,
-        source: () => selected, deleteKey: false, crypto: { randomUUID: () => 'save' }, save: {}, check: {}, feedback: {}, post: (message: any) => sent.push(message) });
-    submit(false); selected = 'custom'; submit(false);
+    const scope = { state: { config: { revision: 4 }, providers:[{id:'provider',models:[{modelId:'image-provider'}]}] }, draftRevision: 4, draftEdits: 0, checking: false, checkedDraft: 0,
+        operationId:'', openingId:'', dialog:{open:true}, body:{inert:false}, form: { reportValidity: () => true }, fields,
+        source: () => selected, deleteKey: false, crypto: { randomUUID: () => 'save' }, save: {}, check: {}, reload:{}, feedback: {}, post: (message: any) => sent.push(message) };
+    const submit = runInNewContext(source.slice(start, end) + '\nsubmit;', scope);
+    submit(false); scope.operationId=''; selected = 'custom'; submit(false);
     for (const message of sent) {
         assert.equal(message.input.config.supportsGif, true);
         assert.equal(message.input.config.supportsPng, true); assert.equal(message.input.config.supportsJpg, false); assert.equal(message.input.config.supportsSvg, true);

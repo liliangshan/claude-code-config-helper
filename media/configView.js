@@ -626,6 +626,10 @@
         contextLength: 'Longueur du contexte',
         maxOutputTokens: 'Tokens de sortie max.',
         samplingMode: 'Mode d’échantillonnage',
+        cacheMode: 'Cache du prompt', cacheModeAuto: 'Automatique (ignorer les points de cache)',
+        cacheModePassthrough: 'Transmettre (le service doit accepter cache_control, sinon erreur 400)', cacheModeOff: 'Désactivé (aucun traitement du cache)',
+        reasoningMode: 'Mode de raisonnement', reasoningModeOff: 'Désactivé (comportement actuel)',
+        reasoningModePassthrough: 'Transmettre le raisonnement du service comme réflexion (modifie l’ordre des blocs)',
         vision: 'Vision',
         toolCalling: 'Appel d’outils',
         providerNotFound: 'Fournisseur introuvable',
@@ -711,6 +715,10 @@
         contextLength: 'Kontextlänge',
         maxOutputTokens: 'Max. Ausgabe-Tokens',
         samplingMode: 'Sampling-Modus',
+        cacheMode: 'Prompt-Cache-Modus', cacheModeAuto: 'Automatisch (Cache-Markierungen verwerfen)',
+        cacheModePassthrough: 'Durchreichen (Dienst muss cache_control unterstützen, sonst Fehler 400)', cacheModeOff: 'Aus (keine Cache-Verarbeitung)',
+        reasoningMode: 'Denkmodus', reasoningModeOff: 'Aus (bisheriges Verhalten)',
+        reasoningModePassthrough: 'Überlegungen des Dienstes als Denkblöcke übernehmen (ändert die Blockreihenfolge)',
         vision: 'Vision',
         toolCalling: 'Tool-Aufruf',
         providerNotFound: 'Anbieter nicht gefunden',
@@ -1045,15 +1053,22 @@
             applyI18n();
             return;
         }
-        app.innerHTML = `
-            <main class="app-shell">
-                ${providersOnly ? '' : renderAdBanner()}
-                ${providersOnly ? '' : renderHeader()}
-                ${providersOnly ? '' : renderClaudeCard()}
-                ${renderProvidersCard()}
-            </main>
-            ${renderModal()}
+        // A loaded banner must not be removed and re-decoded on every catalog or modal refresh.
+        let shell = app.querySelector(':scope > main.app-shell');
+        if (!shell) {
+            app.innerHTML = '<main class="app-shell"><div class="config-content"></div></main><div class="config-modal-slot"></div>';
+            shell = app.querySelector('main.app-shell');
+        }
+        const banner = shell.querySelector('#adBanner');
+        if (providersOnly) banner?.remove();
+        else if (!banner) shell.insertAdjacentHTML('afterbegin', renderAdBanner());
+        shell.querySelector('.config-content').innerHTML = `
+            ${providersOnly ? '' : renderHeader()}
+            ${providersOnly ? '' : renderClaudeCard()}
+            ${renderProvidersCard()}
         `;
+        app.querySelector('.config-modal-slot').innerHTML = renderModal();
+        shell.inert = !!modalState;
         bindEvents();
         applyI18n();
         renderCliUpdate();
@@ -1099,7 +1114,7 @@
         img.onerror = () => hideAdBanner();
         img.onload = () => { banner.style.display = 'block'; };
         // 设置 src 之前先准备好 onload/onerror，避免缓存图片直接命中后未触发显示。
-        img.src = ad.image;
+        if (img.getAttribute('src') !== ad.image) img.src = ad.image;
         // 兜底：3 秒后图片还没 onload 也不挡视图，强制按当前状态决定显示。
         // （onload/onerror 已经处理大多数情况，这里只是防止极少数浏览器实现差异。）
         banner.onclick = (event) => {
@@ -1358,6 +1373,7 @@
     /** 渲染编辑模态框。 */
     function renderModal() {
         if (!modalState) return '';
+        if (modalState.type === 'deleteProvider') return renderProviderRemoval();
         if (modalState.type === 'provider') return renderProviderModal();
         return renderModelModal();
     }
@@ -1367,26 +1383,26 @@
         const provider = modalState.provider || createDefaultProvider();
         return `
             <div class="modal-backdrop">
-                <div class="modal">
-                    <h2>${modalState.provider ? t('editProvider') : t('newProviderModal')}</h2>
+                <form class="modal" role="dialog" aria-modal="true" aria-labelledby="provider-editor-title">
+                    <h2 id="provider-editor-title">${modalState.provider ? t('editProvider') : t('newProviderModal')}</h2>
                     <div class="grid">
-                        <div class="field"><label>${t('providerName')}</label><input id="provider-name" value="${text(provider.name)}" /></div>
-                        <div class="field full"><label>BaseURL</label><input id="provider-base-url" value="${text(provider.baseUrl)}" /></div>
-                        <div class="field full"><label>${t('apiKeyKeepSaved')}</label><input id="provider-api-key" type="password" placeholder="${provider.hasApiKey ? t('apiKeySavedPlaceholder') : t('apiKeyPlaceholder')}" /></div>
-                        <div class="field"><label>${t('apiType')}</label><select id="provider-api-type">
+                        <div class="field"><label for="provider-name">${t('providerName')}</label><input id="provider-name" value="${text(provider.name)}" /></div>
+                        <div class="field full"><label for="provider-base-url">BaseURL</label><input type="url" id="provider-base-url" value="${text(provider.baseUrl)}" /></div>
+                        <div class="field full"><label for="provider-api-key">${t('apiKeyKeepSaved')}</label><input id="provider-api-key" type="password" placeholder="${provider.hasApiKey ? t('apiKeySavedPlaceholder') : t('apiKeyPlaceholder')}" /></div>
+                        <div class="field"><label for="provider-api-type">${t('apiType')}</label><select id="provider-api-type">
                             ${[['openai-compatible', 'Chat Completions'], ['anthropic', 'Messages'], ['v1-response', 'Responses']].map(([value, label]) => `<option value="${value}" ${provider.apiType === value ? 'selected' : ''}>${label} (${value})</option>`).join('')}
                         </select></div>
-                        <div class="field"><label>${t('authMode')}</label><select id="provider-auth-mode">
+                        <div class="field"><label for="provider-auth-mode">${t('authMode')}</label><select id="provider-auth-mode">
                             ${['api_key', 'auth_token', 'none'].map((item) => `<option value="${item}" ${provider.authMode === item ? 'selected' : ''}>${item}</option>`).join('')}
                         </select></div>
                         <div class="checkbox-row"><input id="provider-enabled" type="checkbox" ${provider.enabled ? 'checked' : ''} /><label for="provider-enabled">${t('enabled')}</label></div>
                         <div class="checkbox-row"><input id="provider-autofetch" type="checkbox" ${provider.autoFetchModels ? 'checked' : ''} /><label for="provider-autofetch">${t('autoFetchModels')}</label></div>
                     </div>
                     <div class="modal-footer">
-                        <button id="btn-cancel-modal" class="secondary">${t('cancel')}</button>
-                        <button id="btn-save-provider">${t('save')}</button>
+                        <button id="btn-cancel-modal" type="button" class="secondary">${t('cancel')}</button>
+                        <button id="btn-save-provider" type="submit">${t('save')}</button>
                     </div>
-                </div>
+                </form>
             </div>
         `;
     }
@@ -1421,16 +1437,16 @@
         const model = modalState.model || createDefaultModel();
         return `
             <div class="modal-backdrop">
-                <div class="modal">
-                    <h2>${modalState.model ? t('editModel') : t('addModel')}</h2>
+                <form class="modal" role="dialog" aria-modal="true" aria-labelledby="model-editor-title">
+                    <h2 id="model-editor-title">${modalState.model ? t('editModel') : t('addModel')}</h2>
                     <div class="grid">
-                        <div class="field"><label>${t('modelId')}</label><input id="model-id" value="${text(model.modelId)}" ${modalState.model ? 'disabled' : ''} /></div>
-                        <div class="field"><label>${t('displayName')}</label><input id="model-display" value="${text(model.displayName)}" /></div>
-                        <div class="field"><label>${t('contextLength')}</label><input id="model-context" type="number" min="0" value="${text(model.contextLength || 0)}" /></div>
-                        <div class="field"><label>${t('maxOutputTokens')}</label><input id="model-max" type="number" min="0" value="${text(model.maxTokens || 0)}" /></div>
-                        <div class="field"><label>Temperature</label><input id="model-temperature" type="number" min="0" max="2" step="0.1" value="${text(model.temperature ?? 1)}" /></div>
-                        <div class="field"><label>Top P</label><input id="model-top-p" type="number" min="0" max="1" step="0.05" value="${text(model.topP ?? 1)}" /></div>
-                        <div class="field full"><label>${t('samplingMode')}</label><select id="model-sampling-mode">
+                        <div class="field"><label for="model-id">${t('modelId')}</label><input id="model-id" required value="${text(model.modelId)}" ${modalState.model ? 'disabled' : ''} /></div>
+                        <div class="field"><label for="model-display">${t('displayName')}</label><input id="model-display" value="${text(model.displayName)}" /></div>
+                        <div class="field"><label for="model-context">${t('contextLength')}</label><input id="model-context" type="number" min="0" value="${text(model.contextLength || 0)}" /></div>
+                        <div class="field"><label for="model-max">${t('maxOutputTokens')}</label><input id="model-max" type="number" min="0" value="${text(model.maxTokens || 0)}" /></div>
+                        <div class="field"><label for="model-temperature">Temperature</label><input id="model-temperature" type="number" min="0" max="2" step="any" value="${text(model.temperature ?? 1)}" /></div>
+                        <div class="field"><label for="model-top-p">Top P</label><input id="model-top-p" type="number" min="0" max="1" step="any" value="${text(model.topP ?? 1)}" /></div>
+                        <div class="field full"><label for="model-sampling-mode">${t('samplingMode')}</label><select id="model-sampling-mode">
                             ${[
                                 ['both', 'Both (temperature + top_p)'],
                                 ['temperature', 'Temperature only'],
@@ -1442,7 +1458,7 @@
                         <div class="checkbox-row"><input id="model-user-selectable" type="checkbox" ${model.isUserSelectable !== false ? 'checked' : ''} /><label for="model-user-selectable">${t('showInModelDropdown')}</label></div>
                         <div class="checkbox-row"><input id="model-vision" type="checkbox" ${model.vision ? 'checked' : ''} /><label for="model-vision">${t('vision')}</label></div>
                         <div class="checkbox-row"><input id="model-tool" type="checkbox" ${model.toolCalling !== false ? 'checked' : ''} /><label for="model-tool">${t('toolCalling')}</label></div>
-                        <div class="field full"><label>${t('cacheMode')}</label><select id="model-cache-mode">
+                        <div class="field full"><label for="model-cache-mode">${t('cacheMode')}</label><select id="model-cache-mode">
                             ${[
                                 ['auto', t('cacheModeAuto')],
                                 ['passthrough', t('cacheModePassthrough')],
@@ -1454,7 +1470,7 @@
                             <label for="model-explicit-cache">${t('explicitCacheLabel')}</label>
                             <span id="model-explicit-cache-hint" class="explicit-cache-hint" role="note"></span>
                         </div>
-                        <div class="field full"><label>${t('reasoningMode')}</label><select id="model-reasoning-mode">
+                        <div class="field full"><label for="model-reasoning-mode">${t('reasoningMode')}</label><select id="model-reasoning-mode">
                             ${[
                                 ['passthrough', t('reasoningModePassthrough')],
                                 ['off', t('reasoningModeOff')]
@@ -1462,10 +1478,10 @@
                         </select></div>
                     </div>
                     <div class="modal-footer">
-                        <button id="btn-cancel-modal" class="secondary">${t('cancel')}</button>
-                        <button id="btn-save-model">${t('save')}</button>
+                        <button id="btn-cancel-modal" type="button" class="secondary">${t('cancel')}</button>
+                        <button id="btn-save-model" type="submit">${t('save')}</button>
                     </div>
-                </div>
+                </form>
             </div>
         `;
     }
@@ -1501,8 +1517,17 @@
             // Apply the protocol default only on an explicit protocol change. Opening the editor preserves saved overrides.
             document.getElementById('provider-auth-mode').value = defaultAuthMode(el.value);
         }));
-        byId('btn-save-provider', (el) => el.addEventListener('click', saveProviderFromModal));
-        byId('btn-save-model', (el) => el.addEventListener('click', saveModelFromModal));
+        byId('btn-save-provider', el => bindEditorForm(el, saveProviderFromModal));
+        byId('btn-confirm-removal', el => {
+            el.addEventListener('click', () => {
+                const {providerId, expectedRevision} = modalState;
+                submitModal('deleteProvider', {providerId, expectedRevision});
+            });
+            el.closest('.modal').addEventListener('keydown', event => {
+                if (event.key === 'Escape' && !modalState?.submissionId) { event.preventDefault(); closeModal(); }
+            });
+        });
+        byId('btn-save-model', el => bindEditorForm(el, saveModelFromModal));
         byId('model-explicit-cache', (el) => {
             el.addEventListener('change', syncExplicitCacheControls);
             syncExplicitCacheControls();
@@ -1510,7 +1535,7 @@
 
         document.querySelectorAll('.provider-card').forEach((card) => {
             const providerId = card.getAttribute('data-provider-id');
-            card.querySelector('.js-provider-enabled')?.addEventListener('change', () => toggleProvider(providerId));
+            card.querySelector('.js-provider-enabled')?.addEventListener('change', e => post('setProviderEnabled', {providerId, enabled:e.currentTarget.checked}));
             card.querySelector('.js-edit-provider')?.addEventListener('click', () => openProviderModal(findProvider(providerId)));
             card.querySelector('.js-toggle-models')?.addEventListener('click', () => toggleModels(providerId));
             card.querySelector('.js-add-model')?.addEventListener('click', () => openModelModal(providerId));
@@ -1520,7 +1545,7 @@
                 const modelId = row.getAttribute('data-model-id');
                 row.querySelector('.js-edit-model')?.addEventListener('click', () => openModelModal(providerId, findModel(providerId, modelId)));
                 row.querySelector('.js-delete-model')?.addEventListener('click', () => deleteModel(providerId, modelId));
-                row.querySelector('.js-model-enabled')?.addEventListener('change', () => toggleModel(providerId, modelId));
+                row.querySelector('.js-model-enabled')?.addEventListener('change', e => post('setModelEnabled', {providerId, modelId, enabled:e.currentTarget.checked}));
             });
         });
     }
@@ -1617,17 +1642,66 @@
         render();
     }
 
-    /** 关闭当前模态框。 */
+    /** Bind a single native submit path for keyboard and pointer. Leave selection, IME and textarea keys to the browser. */
+    function bindEditorForm(saveButton, save) {
+        const form = saveButton.form;
+        form.addEventListener('submit', event => {
+            event.preventDefault();
+            if (modalState && !modalState.submissionId) save();
+        });
+        form.addEventListener('keydown', event => {
+            if (event.isComposing || event.keyCode === 229 || modalState?.submissionId) return;
+            if (event.key === 'Escape') {
+                event.preventDefault(); event.stopPropagation(); closeModal();
+            } else if (event.key === 'Tab') {
+                const fields = form.querySelectorAll('input:not(:disabled), select:not(:disabled), button:not(:disabled)');
+                const first = fields[0], last = fields[fields.length - 1];
+                if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+                else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+            }
+        });
+        form.querySelector('input:not(:disabled)')?.focus();
+    }
+
+    /** Find the original action after a list rebuild; never return focus to a same-named model on another provider. */
+    function focusAfterEditor(editor) {
+        const id = editor.type === 'model' || editor.type === 'deleteProvider' ? editor.providerId : editor.provider?.id;
+        const card = id && document.querySelector(`[data-provider-id="${CSS.escape(id)}"]`);
+        const row = editor.model && card?.querySelector(`[data-model-id="${CSS.escape(editor.model.modelId)}"]`);
+        const trigger = editor.type === 'model'
+            ? row?.querySelector('.js-edit-model') || card?.querySelector(editor.model ? '.js-toggle-models' : '.js-add-model')
+            : card?.querySelector(editor.type === 'deleteProvider' ? '.js-delete-provider' : '.js-edit-provider');
+        (trigger || document.getElementById('btn-new-provider'))?.focus();
+    }
+
+    /** Close after cancellation or the matching save receipt; the wizard may now redraw its surrounding step. */
     function closeModal() {
+        if (!modalState || modalState.submissionId) return;
+        const editor = modalState;
+        const keyInput = document.getElementById('provider-api-key');
+        if (keyInput) keyInput.value = '';
         modalState = null;
         render();
+        if (embedded) window.dispatchEvent(new Event('setup/providerEditorClosed'));
+        focusAfterEditor(editor);
+    }
+
+    /** Freeze only the submitted form until its matching persistence receipt, without rerendering its draft. */
+    function submitModal(type, payload) {
+        if (!modalState || modalState.submissionId) return;
+        modalState.submissionId = createId('save');
+        const modal = document.getElementById('btn-cancel-modal').closest('.modal-backdrop');
+        modal.inert = true;
+        modal.setAttribute('aria-busy', 'true');
+        vscode.postMessage({type, payload, submissionId:modalState.submissionId});
     }
 
     /** 从模态框保存提供商。 */
     function saveProviderFromModal() {
+        if (modalState?.type !== 'provider' || modalState.submissionId) return;
         const existing = modalState.provider;
         const id = existing?.id || createId('provider');
-        const provider = existing ? clone(existing) : createDefaultProvider(id);
+        const provider = createDefaultProvider(id);
         provider.name = document.getElementById('provider-name').value.trim() || id;
         provider.baseUrl = document.getElementById('provider-base-url').value.trim();
         provider.apiType = document.getElementById('provider-api-type').value;
@@ -1637,20 +1711,19 @@
         provider.updatedAt = Date.now();
         const apiKey = document.getElementById('provider-api-key').value.trim();
         if (provider.enabled && provider.autoFetchModels) expandedProviderIds.add(id);
-        modalState = null;
-        post('saveProvider', { provider, ...(apiKey ? { apiKey } : {}) });
+        const original = existing && Object.fromEntries(['name','baseUrl','apiType','authMode','enabled','autoFetchModels'].map(key => [key, existing[key]]));
+        submitModal('saveProvider', { provider, original, ...(apiKey ? { apiKey } : {}) });
     }
 
     /** 从模态框保存模型。 */
     function saveModelFromModal() {
+        if (modalState?.type !== 'model' || modalState.submissionId) return;
         const provider = findProvider(modalState.providerId);
         if (!provider) return showToast('error', t('providerNotFound'));
         const modelId = document.getElementById('model-id').value.trim();
         if (!modelId) return showToast('error', t('modelIdRequired'));
-        const providers = clone(state.providers);
-        const target = providers.find((item) => item.id === modalState.providerId);
-        const existing = target.models.find((item) => item.modelId === modelId);
-        const model = existing || createDefaultModel(modelId);
+        const original = modalState.model;
+        const model = original ? clone(original) : createDefaultModel(modelId);
         model.displayName = document.getElementById('model-display').value.trim() || modelId;
         model.contextLength = Number(document.getElementById('model-context').value || 0);
         model.maxTokens = Number(document.getElementById('model-max').value || 0);
@@ -1668,27 +1741,7 @@
             ? modalState.model?.explicitCache === true
             : explicitCacheInput.checked;
         model.reasoningMode = document.getElementById('model-reasoning-mode').value || 'passthrough';
-        if (!existing) target.models.push(model);
-        target.updatedAt = Date.now();
-        modalState = null;
-        post('saveProviders', providers);
-    }
-
-    /** 切换提供商启用状态。 */
-    function toggleProvider(providerId) {
-        const providers = clone(state.providers);
-        const provider = providers.find((item) => item.id === providerId);
-        if (provider) provider.enabled = !provider.enabled;
-        post('saveProviders', providers);
-    }
-
-    /** 切换某个模型的启用状态。 */
-    function toggleModel(providerId, modelId) {
-        const providers = clone(state.providers);
-        const provider = providers.find((item) => item.id === providerId);
-        const model = provider?.models?.find((item) => item.modelId === modelId);
-        if (model) model.enabled = model.enabled === false;
-        post('saveProviders', providers);
+        submitModal('saveModel', {providerId:provider.id, model, create:!original, original});
     }
 
 
@@ -1710,17 +1763,30 @@
         post('fetchProviderModels', { providerId });
     }
 
-    /** 删除提供商。 */
-    function deleteProvider(providerId) {
-        post('saveProviders', state.providers.filter((item) => item.id !== providerId));
+    /** Render only the reviewed provider name and model IDs. Never include its URL, headers or key. */
+    function renderProviderRemoval() {
+        const {name, models} = modalState;
+        const impact = ({en:'Models and saved key to be removed', 'zh-cn':'将删除下列模型及此提供商的已存密钥', 'zh-tw':'將刪除下列模型及此供應商的已存金鑰', ja:'削除されるモデルと保存済みキー', ko:'삭제할 모델 및 저장된 키', fr:'Modèles et clé enregistrée à supprimer', de:'Zu löschende Modelle und gespeicherter Schlüssel'})[currentLanguage] || 'Models and saved key to be removed';
+        return `<div class="modal-backdrop"><section class="modal provider-removal" role="alertdialog" aria-modal="true" aria-labelledby="removal-title" aria-describedby="removal-impact">
+            <h2 id="removal-title">${t('confirmDeleteProvider')}</h2><strong>${text(name)}</strong>
+            <p id="removal-impact">${text(impact)} (${models.length})</p>
+            ${models.length ? `<ul>${models.map(id => `<li>${text(id)}</li>`).join('')}</ul>` : ''}
+            <div class="modal-footer"><button id="btn-cancel-modal" type="button" class="secondary">${t('cancel')}</button><button id="btn-confirm-removal" class="danger">${t('delete')}</button></div>
+        </section></div>`;
     }
 
-    /** 删除模型。 */
+    /** Open the review dialog without posting a mutation or copying any credentials. */
+    function deleteProvider(providerId) {
+        const p = findProvider(providerId);
+        if (!p) return;
+        modalState = {type:'deleteProvider', providerId, name:p.name, models:p.models.map(m=>m.modelId), expectedRevision:p.updatedAt};
+        render();
+        document.getElementById('btn-cancel-modal').focus();
+    }
+
+    /** Remove just the addressed model; sibling edits are not part of the message. */
     function deleteModel(providerId, modelId) {
-        const providers = clone(state.providers);
-        const provider = providers.find((item) => item.id === providerId);
-        if (provider) provider.models = provider.models.filter((item) => item.modelId !== modelId);
-        post('saveProviders', providers);
+        post('deleteModel', {providerId, modelId});
     }
 
     /** 查找提供商。 */
@@ -1807,6 +1873,16 @@
             currentLanguage = state.resolvedLanguage || 'en';
             // A background model refresh may finish while another form is open. Keep unsaved fields intact.
             if (!modalState) render();
+        } else if (message.type === 'config/saveReceipt') {
+            if (!modalState?.submissionId || modalState.submissionId !== message.submissionId) return;
+            delete modalState.submissionId;
+            if (message.ok) closeModal();
+            else {
+                const modal = document.getElementById('btn-cancel-modal')?.closest('.modal-backdrop');
+                if (modal) { modal.inert = false; modal.removeAttribute('aria-busy'); }
+                const focusId = modalState.type === 'deleteProvider' ? 'btn-cancel-modal' : modalState.type === 'provider' ? 'btn-save-provider' : 'btn-save-model';
+                document.getElementById(focusId)?.focus();
+            }
         } else if (message.type === 'providerFetch') {
             providerFetch.set(message.payload.id,message.payload);
             if (state && !modalState) render();

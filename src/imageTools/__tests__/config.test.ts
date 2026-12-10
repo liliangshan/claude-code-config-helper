@@ -80,6 +80,73 @@ test('image config rejects secret injection, rolls back vault failures and repor
     } finally { store.dispose(); await fs.rm(root, { recursive: true, force: true }); }
 });
 
+for (const missing of [false,true]) test(`R20 explicit recovery only, credentials unchanged (missing=${missing})`,async t=>{
+    const root=await fs.mkdtemp(path.join(os.tmpdir(),'r20-config-')), secrets=vault();
+    const store=new ImageConfigStore(root,secrets,manager());t.after(async()=>{store.dispose();await fs.rm(root,{recursive:true,force:true});});
+    const first=await store.save(input(0));const oldSecrets=new Map(secrets.values);
+    const dir=path.join(root,'image-generation'),file=path.join(dir,'config.json');
+    if(missing) await fs.unlink(file);else await fs.writeFile(file,'{bad');
+    await assert.rejects(store.save(input(0)),/IMAGE_CONFIG_INVALID/);
+    const repair=(confirm:()=>Promise<boolean>)=>store.recover(confirm);
+    assert.equal(await repair(async()=>false),false);assert.deepEqual(secrets.values,oldSecrets);
+    if(missing) await assert.rejects(fs.stat(file),{code:'ENOENT'});else assert.equal(await fs.readFile(file,'utf8'),'{bad');
+    assert.equal(await repair(async()=>true),true);const current=await store.read();
+    assert.equal(current.enabled,false);assert.equal(current.secretRef,undefined);assert.ok(current.revision>first.revision);
+    assert.deepEqual(secrets.values,oldSecrets);assert.ok(await secrets.get(first.secretRef!));
+    const backups=(await fs.readdir(dir)).filter(n=>n.endsWith('.bak'));
+    assert.equal(backups.length,missing?0:1);if(backups.length) assert.equal(await fs.readFile(path.join(dir,backups[0]),'utf8'),'{bad');
+    await assert.rejects(store.save(input(first.revision)),/CONFLICT/);
+    assert.equal((await store.save({...input(current.revision),config:{...defaultImageConfig()},keyAction:'keep'})).revision,current.revision+1);
+});
+
+test('R20 cold store with only the legacy marker requires confirmation; fresh and healthy settings are not reset', async t => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'r20-marker-')), secrets = vault();
+    const store = new ImageConfigStore(root, secrets, manager());
+    t.after(async () => { store.dispose(); await fs.rm(root, { recursive: true, force: true }); });
+    const neverConfirm = async (): Promise<boolean> => assert.fail('Unexpected recovery offer');
+    assert.equal(await store.recover(neverConfirm), false);
+    await secrets.store('llsccai.imageGeneration.config.initialized', '1');
+    const cold = new ImageConfigStore(root, secrets, manager()); t.after(() => cold.dispose());
+    await assert.rejects(cold.read(), /IMAGE_CONFIG_INVALID/);
+    assert.equal(await cold.recover(async () => true), true);
+    assert.equal(await cold.recover(neverConfirm), false);
+    assert.equal((await cold.read()).enabled, false);
+});
+
+test('R20 changed damage or a concurrent repair invalidates the confirmation', async t => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'r20-conflict-')), secrets = vault();
+    const store = new ImageConfigStore(root, secrets, manager());
+    t.after(async () => { store.dispose(); await fs.rm(root, { recursive: true, force: true }); });
+    const first = await store.save(input(0)), file = path.join(root, 'image-generation', 'config.json');
+    const good = await fs.readFile(file); const oldSecrets = new Map(secrets.values);
+    for (const other of [Buffer.from('{changed'), good]) {
+        await fs.writeFile(file, '{broken');
+        await assert.rejects(store.recover(async () => { await fs.writeFile(file, other); return true; }), /CONFLICT/);
+        assert.ok((await fs.readFile(file)).equals(other));
+    }
+    assert.equal((await store.read()).revision, first.revision); assert.deepEqual(secrets.values, oldSecrets);
+});
+
+test('R20 future format, unsafe file and failed backup cannot replace config or touch the vault', async t => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'r20-preserve-')), secrets = vault();
+    const store = new ImageConfigStore(root, secrets, manager());
+    t.after(async () => { store.dispose(); await fs.rm(root, { recursive: true, force: true }); });
+    await store.save(input(0)); const file = path.join(root, 'image-generation', 'config.json'), oldSecrets = new Map(secrets.values);
+    const neverConfirm = async (): Promise<boolean> => assert.fail('Unexpected recovery offer');
+    await fs.writeFile(file, '{"version":2}'); await assert.rejects(store.recover(neverConfirm), /UNSUPPORTED/);
+    assert.equal(await fs.readFile(file, 'utf8'), '{"version":2}');
+    const target = path.join(root, 'untouched'); await fs.writeFile(target, 'fixture'); await fs.unlink(file); await fs.symlink(target, file);
+    await assert.rejects(store.recover(neverConfirm), /STORAGE/); assert.ok((await fs.lstat(file)).isSymbolicLink());
+    assert.equal(await fs.readFile(target, 'utf8'), 'fixture');
+    await fs.unlink(file); await fs.writeFile(file, '{broken');
+    const api = require('node:fs/promises') as typeof fs, open = api.open.bind(api);
+    t.mock.method(api, 'open', async (...args: Parameters<typeof fs.open>) => {
+        if (String(args[0]).endsWith('.bak')) throw Error('fixture backup failure'); return open(...args);
+    });
+    await assert.rejects(store.recover(async () => true), /backup failure/);
+    assert.equal(await fs.readFile(file, 'utf8'), '{broken'); assert.deepEqual(secrets.values, oldSecrets);
+});
+
 test('old image settings retain their connection but adopt the current task deadline and concurrency defaults', () => {
     const config = parseImageConfig({ ...defaultImageConfig(), enabled: true, baseUrl: 'https://example.com/v1', modelId: 'image-model',
         defaultSize: '512x512', editEnabled: false, editModelId: 'old-edit-model', timeoutMs: 12, maxConcurrent: 8,

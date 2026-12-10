@@ -77,8 +77,12 @@ class DialogElement {
     public focus(): void {}
     /** Text selection is intentionally inert in the DOM stub. */
     public select(): void {}
-    /** Return the configured fallback heading. */
-    public getAttribute(): string { return 'LLS CLAUDE CHAT'; }
+    public id = ''; public htmlFor = '';
+    private readonly attributes = new Map<string, string>();
+    /** Store a DOM attribute so accessibility associations can be checked after rendering. */
+    public setAttribute(name: string, value: string): void { this.attributes.set(name, value); }
+    /** Return the named attribute, or null for an absent attribute as in a real element. */
+    public getAttribute(name: string): string | null { return this.attributes.get(name) ?? null; }
 }
 
 test('shared title dialog saves once, updates display and never renames a session switched while open', () => {
@@ -92,7 +96,11 @@ test('shared title dialog saves once, updates display and never renames a sessio
         HTMLDialogElement: DialogElement, t: (key: string) => key, post: (message: unknown) => sent.push(message)
     };
     runInNewContext(source.slice(start, end) + '\nbeginSessionTitleEdit();', context);
-    const dialog = dialogs[0]; dialog.children[1].value = 'Changed title';
+    const dialog = dialogs[0]; const [label, input] = dialog.children;
+    assert.ok(label.id && input.id);
+    assert.equal(dialog.getAttribute('aria-labelledby'), label.id);
+    assert.equal(label.htmlFor, input.id);
+    input.value = 'Changed title';
     dialog.children[2].children[1].handlers.click();
     assert.equal(sent.length, 1); assert.equal(sent[0].sessionId, 'one'); assert.equal(sent[0].title, 'Changed title');
     assert.equal(heading.textContent, 'Changed title');

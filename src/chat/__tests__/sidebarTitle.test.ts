@@ -14,6 +14,22 @@ const messages = require('../../chatRuntime/webviewMessages') as typeof import('
 const sessions = require('../../chatRuntime/chatSession') as typeof import('../../chatRuntime/chatSession');
 const { routes } = require('../../chatRuntime/routeState') as typeof import('../../chatRuntime/routeState');
 
+/** A final patch is posted before state/structural changes; buffered data belongs to its original renderer only. */
+test('patch batching preserves boundaries without dropping retained rows or feeding a replacement view', async () => {
+    const host = new ChatViewHost({} as import('vscode').ExtensionContext);
+    const first: string[] = [], next: string[] = [];
+    const attach = (out: string[]) => { (host as any).target = { view:{}, webview:{postMessage: async ({message}: any) => { out.push(message.type); return true; }} }; };
+    const patch = () => host.postMessage({type:'message/patch',id:'reply',segments:[{kind:'markdown',text:'fixture'}],pending:false,append:true});
+    try {
+        attach(first);
+        await patch(); await host.postMessage({type:'messages/truncate',fromIndex:1});
+        await patch(); await host.postMessage({type:'chat/running',running:false});
+        await patch(); attach(next); await host.postMessage({type:'session/init',cliPath:'',messages:[]});
+        assert.deepEqual(first,['message/patch','messages/truncate','message/patch','chat/running']);
+        assert.deepEqual(next,['session/init']);
+    } finally { host.dispose(); }
+});
+
 test('session titles reach the native sidebar before and after the webview resolves', async () => {
     const host = new ChatViewHost({} as import('vscode').ExtensionContext);
     assert.equal(await host.postMessage({ type: 'session/title', title: 'Saved task', sessionId: 'one' }), false);

@@ -7,6 +7,7 @@
  * 只可被扩展宿主引用；MCP 子进程通过 httpBridge 转发到这里。
  */
 
+import { validateWakeupDates } from './wakeupDate';
 import type { WakeupToolName } from './tools';
 import type { WakeupJob } from './wakeupStore';
 import type { WakeupScheduler } from './wakeupScheduler';
@@ -51,7 +52,7 @@ export class WakeupHost implements WakeupToolExecutor {
                 case 'lls-ccai-schedule-wakeup':
                     return await this.runSchedule(args ?? {});
                 case 'lls-ccai-list-wakeups':
-                    return await this.runList();
+                    return await this.runList(args?.includeReceipts === true);
                 case 'lls-ccai-cancel-wakeup':
                     return await this.runCancel(args ?? {});
                 default:
@@ -80,6 +81,7 @@ export class WakeupHost implements WakeupToolExecutor {
         const delaySeconds = this.parseDelaySeconds(args.delaySeconds);
         const intervalSeconds = this.parseDelaySeconds(args.intervalSeconds);
         const repeatCount = this.parseRepeatCount(args.repeatCount);
+        if (args.at !== undefined && at === undefined) return this.error('`at` must be a representable future date.');
         if (at === undefined && delaySeconds === undefined) {
             return this.error(
                 'Provide a time: either `delaySeconds` (a positive number of seconds from now) '
@@ -90,6 +92,7 @@ export class WakeupHost implements WakeupToolExecutor {
             return this.error('`intervalSeconds` (a positive number) is required when `repeatCount` is greater than 1.');
         }
 
+        validateWakeupDates({ at, delaySeconds, intervalSeconds, repeatCount }, Date.now());
         const job = await this.scheduler.schedule({ prompt, reason, at, delaySeconds, intervalSeconds, repeatCount });
         const inSeconds = Math.max(0, Math.round((Date.parse(job.fireAt) - Date.now()) / 1000));
         const repeatNote = repeatCount > 1
@@ -106,13 +109,17 @@ export class WakeupHost implements WakeupToolExecutor {
      *
      * @returns 多行文本；无任务时为固定文案。
      */
-    private async runList(): Promise<WakeupToolResult> {
+    private async runList(includeReceipts: boolean): Promise<WakeupToolResult> {
         const jobs = await this.scheduler.list();
-        if (jobs.length === 0) return this.text('No scheduled wakeups.');
         const lines = [...jobs]
             .sort((a, b) => Date.parse(a.fireAt) - Date.parse(b.fireAt))
-            .map((job) => this.formatJob(job));
-        return this.text(lines.join('\n'));
+            .map(job => includeReceipts ? `id=${job.id} fireAt=${job.fireAt}` : this.formatJob(job));
+        if (includeReceipts) {
+            for (const receipt of await this.scheduler.listReceipts()) {
+                lines.push(`id=${receipt.id} createdAt=${receipt.createdAt} fireAt=${receipt.fireAt} round=${receipt.round} status=${receipt.status}`);
+            }
+        }
+        return this.text(lines.join('\n') || 'No scheduled wakeups.');
     }
 
     /**

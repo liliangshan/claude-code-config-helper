@@ -148,12 +148,12 @@ test('宿主执行器抛错时返回 -32603 内部错误', async () => {
     assert.equal(parsed.error.message, 'host exploded');
 });
 
-test('未知方法返回 -32603 且带 Method not found 文案', async () => {
+test('未知方法返回 -32601 且带 Method not found 文案', async () => {
     const { stdin, stdout } = createServer();
     stdin.push('{"jsonrpc":"2.0","id":3,"method":"resources/list"}\n');
     await settle();
     const parsed = JSON.parse(stdout.lines[0]) as { error: { code: number; message: string } };
-    assert.equal(parsed.error.code, -32603);
+    assert.equal(parsed.error.code, -32601);
     assert.match(parsed.error.message, /Method not found: resources\/list/);
 });
 

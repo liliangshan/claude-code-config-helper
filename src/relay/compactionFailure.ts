@@ -44,19 +44,28 @@ class CompactionResponse extends http.ServerResponse {
         const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), encoding);
         this.bytes += bytes.length;
         if (this.bytes > 16 * 1024 * 1024) { this.failure = 'Compaction response exceeded 16 MiB'; return; }
-        this.chunks.push(bytes); this.eventBuffer += this.decoder.write(bytes);
+        this.chunks.push(bytes);
+        if (!String(this.getHeader('content-type')).includes('text/event-stream')) return;
+        this.eventBuffer += this.decoder.write(bytes);
         let boundary: RegExpExecArray | null;
         while ((boundary = /\r?\n\r?\n/.exec(this.eventBuffer))) {
             const event = this.eventBuffer.slice(0, boundary.index); this.eventBuffer = this.eventBuffer.slice(boundary.index + boundary[0].length);
-            const payload = event.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trim()).join('\n');
-            try {
-                const value = JSON.parse(payload);
-                if (value?.type === 'error') this.failure = extractUpstreamErrorMessage(payload);
-                if (value?.type === 'content_block_delta' && value.delta?.type === 'text_delta' && typeof value.delta.text === 'string' && value.delta.text.trim()) this.hasSummary = true;
-                if (value?.type === 'content_block_start' && value.content_block?.type === 'text' && typeof value.content_block.text === 'string' && value.content_block.text.trim()) this.hasSummary = true;
-                if (value?.type === 'message_stop') this.messageStopped = true;
-            } catch { /* Heartbeats do not complete or fail compaction. */ }
+            this.inspectEvent(event);
         }
+    }
+
+    /** Inspect normalized Anthropic content without treating tool arguments, thinking or an error as summary text. */
+    private inspectEvent(event: string): void {
+        const payload = event.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trim()).join('\n');
+        if (!payload) return;
+        try {
+            const value = JSON.parse(payload);
+            if (value?.type === 'error') this.failure = extractUpstreamErrorMessage(payload);
+            if (value?.type === 'content_block_start' && value.content_block?.type === 'tool_use') this.failure = 'Compaction returned a tool call';
+            if (value?.type === 'content_block_delta' && value.delta?.type === 'text_delta' && typeof value.delta.text === 'string' && value.delta.text.trim()) this.hasSummary = true;
+            if (value?.type === 'content_block_start' && value.content_block?.type === 'text' && typeof value.content_block.text === 'string' && value.content_block.text.trim()) this.hasSummary = true;
+            if (value?.type === 'message_stop') this.messageStopped = true;
+        } catch { this.failure = 'Compaction returned invalid event data'; }
     }
     /** Buffer streamed writes and execute callbacks without marking real response headers sent. */
     public override write(chunk: any, encoding?: any, callback?: any): boolean {
@@ -67,6 +76,9 @@ class CompactionResponse extends http.ServerResponse {
     public override end(chunk?: any, encoding?: any, callback?: any): this {
         if (this.writableEnded) return this;
         if (typeof chunk !== 'function') this.capture(chunk, typeof encoding === 'string' ? encoding as BufferEncoding : undefined);
+        const tail = this.eventBuffer + this.decoder.end();
+        this.eventBuffer = '';
+        if (tail) this.inspectEvent(tail);
         const done = typeof chunk === 'function' ? chunk : typeof encoding === 'function' ? encoding : callback;
         return super.end(undefined, done);
     }
@@ -80,6 +92,7 @@ class CompactionResponse extends http.ServerResponse {
 export async function forwardDedicatedCompaction(adapter: UpstreamAdapter, context: UpstreamRequestContext): Promise<void> {
     const response = new CompactionResponse(context.req);
     const outcome = context.outcome ?? new RequestOutcomeReporter(context.usageContext);
+    outcome.expectSummary(adapter.apiType);
     const onClose = () => response.emit('close'); context.res.once('close', onClose);
     try {
         try { await adapter.handle({ ...context, res: response, outcome, onUpstreamTimeout: undefined }); }
@@ -90,15 +103,18 @@ export async function forwardDedicatedCompaction(adapter: UpstreamAdapter, conte
         const body = response.body(), contentType = String(response.getHeader('content-type') ?? '');
         if (response.statusCode >= 400) response.failure ||= extractUpstreamErrorMessage(body.toString('utf8')) || `HTTP ${response.statusCode}`;
         if (contentType.includes('text/event-stream')) {
-            if (!response.messageStopped || !response.hasSummary || (outcome && !outcome.hasStreamTerminal())) response.failure ||= 'Compaction stream ended without a complete summary';
+            outcome.endStream();
+            if (!response.messageStopped || !response.hasSummary) response.failure ||= 'Compaction stream ended without a complete summary';
         } else if (!response.failure) {
             try {
                 const value = JSON.parse(body.toString('utf8'));
                 if (value?.error || value?.type === 'error' || value?.status === 'failed') response.failure = extractUpstreamErrorMessage(body.toString('utf8'));
-                else if (!Array.isArray(value?.content) || !value.content.some((item: any) => item?.type === 'text' && typeof item.text === 'string' && item.text.trim())) response.failure = 'Compaction returned no summary text';
+                else if (value.stop_reason !== 'end_turn' && value.stop_reason !== 'stop_sequence') response.failure = 'Compaction did not finish a summary turn';
+                else if (!Array.isArray(value?.content) || value.content.some((item: any) => item?.type === 'tool_use') || !value.content.some((item: any) => item?.type === 'text' && typeof item.text === 'string' && item.text.trim())) response.failure = 'Compaction returned no usable summary text';
             } catch { response.failure = 'Compaction returned invalid JSON'; }
         }
-        const reported = outcome?.snapshot();
+        if (!outcome.hasSummaryTerminal()) response.failure ||= 'Upstream did not confirm a complete summary';
+        const reported = outcome.snapshot();
         if (reported?.status === 'error' || reported?.status === 'aborted' || response.failure) {
             writeCompactionFailure(context.res, response.failure || 'The upstream compaction request did not complete', outcome); return;
         }
@@ -122,29 +138,41 @@ interface CompactionAttempt {
 export class CompactionFailureGuard {
     private readonly attempts = new Map<string, CompactionAttempt>();
     /** A new user submission clears only its own session; old in-flight attempts cannot latch the new turn. */
-    public reset(sessionId: string): void { this.attempts.delete(sessionId); }
+    public reset(sessionId: string): void {
+        const old = this.attempts.get(sessionId);
+        if (old) old.failed = true; // Waiters admitted before reset cannot run in the replacement turn.
+        this.attempts.delete(sessionId);
+    }
     /** Check for a previously failed summary before resolving providers or opening another transport. */
     public hasFailed(sessionId: string): boolean { return this.attempts.get(sessionId)?.failed === true; }
     /** Retain a configuration failure just like an upstream failure, without storing any request or credential. */
     public fail(sessionId: string): void {
-        this.attempts.set(sessionId, { pending: Promise.resolve(), failed: true });
+        if (!sessionId.trim()) return;
+        const existing = this.attempts.get(sessionId);
+        if (existing) existing.failed = true;
+        else this.attempts.set(sessionId, { pending: Promise.resolve(), failed: true });
     }
     /** Serialize summary attempts and replay only the terminal error after failure; success leaves no latch. */
     public async forward(sessionId: string, res: http.ServerResponse, outcome: RequestOutcomeReporter, send: () => Promise<void>): Promise<void> {
-        const previous = this.attempts.get(sessionId);
-        if (previous) {
+        // An unbound request still uses the non-retryable response transaction, but owns no shared session latch.
+        if (!sessionId.trim()) { await send(); return; }
+        let previous: CompactionAttempt | undefined;
+        while ((previous = this.attempts.get(sessionId))) {
             await previous.pending;
             if (previous.failed) {
                 writeCompactionFailure(res, 'This compaction already failed. Submit a new message or run /compact manually to try again.', outcome);
                 return;
             }
+            // Another waiter may have acquired this session while this continuation was queued.
         }
+        if (res.destroyed || res.writableEnded) return;
         let finish!: () => void;
         const attempt: CompactionAttempt = { pending: new Promise<void>(resolve => { finish = resolve; }), failed: false };
         this.attempts.set(sessionId, attempt);
         try { await send(); }
+        catch { writeCompactionFailure(res, 'The compaction attempt did not complete.', outcome); }
         finally {
-            attempt.failed = outcome.snapshot().retryable === false;
+            attempt.failed ||= outcome.snapshot().retryable === false;
             if (!attempt.failed && this.attempts.get(sessionId) === attempt) this.attempts.delete(sessionId);
             finish();
         }

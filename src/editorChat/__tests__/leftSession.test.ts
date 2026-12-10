@@ -48,10 +48,11 @@ test('left conversation survives hidden UI and reload restoration without creati
         assert.equal(left.activeId, id); assert.equal(owner.cli, cli);
         assert.ok(owner.data.messages.some((message: any) => message.segments.some((segment: any) => segment.text === 'Reply slow left')));
         assert.equal(posted.length, count, 'Detached list/settings receives no chat messages');
-        owner.permissions.set('pending-left', { questions: [{ question: 'Continue?', header: 'Confirm', options: [], multiSelect: false }] });
+        await owner.onEvent({type:'tool/permissionRequest',requestId:'pending-left',toolName:'AskUserQuestion',input:{questions:[{question:'Continue?', options:[{label:'Yes'}]}]}});
+        const pendingViewId = owner.permissions.get('pending-left').viewId;
         await left.attach(host);
         assert.ok(posted.slice(count).some(message => message.message.type === 'session/init' && message.message.messages.length > 0));
-        assert.ok(posted.slice(count).some(message => message.message.type === 'askUser/request' && message.message.requestId === 'pending-left'));
+        assert.ok(posted.slice(count).some(message => message.message.type === 'askUser/request' && message.message.requestId === pendingViewId));
         owner.permissions.clear();
         const sessionId = owner.data.cliSessionId;
         await left.receive({ type: 'reasoningEffort/select', effort: 'high' });

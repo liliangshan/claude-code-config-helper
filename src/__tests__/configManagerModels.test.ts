@@ -60,6 +60,7 @@ function makeManager(models: ModelConfig[]): ConfigManagerType {
             get: (key: string, fallback?: unknown) => state.get(key) ?? fallback,
             update: (key: string, value: unknown) => { state.set(key, value); return Promise.resolve(); }
         },
+        secrets: {get: async () => undefined},
         // ConfigManager 构造时会把 settings.json 的文件监听器推进来。
         subscriptions: [] as Array<{ dispose(): void }>
     } as unknown as import('vscode').ExtensionContext;

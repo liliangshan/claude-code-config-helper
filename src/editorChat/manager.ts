@@ -3,6 +3,7 @@ import * as vscode from 'vscode';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { createWebviewNonce } from '../views/webviewNonce';
 import type { ConfigManager } from '../configManager';
 import { ChatCliConfigService } from '../chat/cli/cliConfig';
 import { independentChatDefaults } from './defaults';
@@ -11,9 +12,17 @@ import { editorSessionLimit, unopenedEditorHistory } from './history';
 import { postChatAd } from '../chat/topAd';
 import { EditorChatRuntime } from './runtime';
 
+/** A disposed tab keeps its slot until this specific runtime confirms child exit and lock release. */
+interface EditorEntry {
+    panel: vscode.WebviewPanel;
+    runtime?: EditorChatRuntime;
+    closing?: Promise<void>;
+    closeFailed?: boolean;
+}
+
 /** Manager tracks opening/closing slots as well as visible panels to avoid duplicate CLI processes. */
 export class EditorChatManager {
-    private readonly active = new Map<string, { panel: vscode.WebviewPanel; runtime?: EditorChatRuntime; closing?: Promise<void> }>();
+    private readonly active = new Map<string, EditorEntry>();
     private operations: Promise<void> = Promise.resolve();
     private disposed = false;
     /** @param context Resource and state owner. @param manager Shared provider/credential service. */
@@ -26,6 +35,36 @@ export class EditorChatManager {
     private defaults(): EditorSettings {
         return independentChatDefaults(this.context, this.manager);
     }
+    /** Retry only failed closes, on an explicit open/restore, never by probing or killing unrelated PIDs. */
+    private async retryFailedCloses(): Promise<void> {
+        await Promise.allSettled([...this.active].filter(([, entry]) => entry.closeFailed)
+            .map(([id, entry]) => this.closeEntry(id, entry)));
+    }
+
+    /** Keep a single close attempt per entry. A failed attempt remains identifiable even after the panel is gone. */
+    private closeEntry(id: string, entry: EditorEntry): Promise<void> {
+        if (entry.closing && !entry.closeFailed) return entry.closing;
+        const runtime = entry.runtime;
+        if (!runtime) return Promise.reject(new Error('Conversation owner unavailable'));
+        entry.closeFailed = false;
+        entry.closing = runtime.close().finally(() => {
+            if (this.active.get(id) !== entry) return;
+            if (runtime.ownershipReleased) this.active.delete(id);
+            else entry.closeFailed = true;
+        });
+        return entry.closing;
+    }
+
+    /** Check SID ownership for both interactive opens and restored panels, including other locked project sessions. */
+    private async assertSessionAvailable(data: EditorConversation): Promise<void> {
+        const sid = data.cliSessionId;
+        if (!sid) return;
+        const { routes } = await import('../chatRuntime/routeState');
+        if (Object.values(routes).some(route => route.sessionId === sid && route.process?.isRunning())) throw new Error('This CLI history is already open in the sidebar');
+        if ([...this.active.values()].some(entry => entry.runtime?.data.cliSessionId === sid)) throw new Error('This CLI history is already open in another editor');
+        await EditorConversationStore.assertSessionAvailable(data.cwd, data.conversationId, sid);
+    }
+
     /** Reuse the next saved UUID without prompting; only the explicit history command opens a picker. */
     private async choose(alwaysList: boolean): Promise<void> {
         if (!await (await import('../setup/gate')).requireSetup()) return;
@@ -37,6 +76,8 @@ export class EditorChatManager {
             ? (vscode.window.activeTextEditor ? vscode.workspace.getWorkspaceFolder(vscode.window.activeTextEditor.document.uri) : undefined) ?? folders[0]
             : folders.length === 1 ? folders[0] : await vscode.window.showWorkspaceFolderPick();
         if (!folder) return;
+        await this.retryFailedCloses();
+        if (this.disposed) return;
         const max = this.maximumOpen();
         if (!alwaysList && this.active.size >= max) throw new Error(this.limitMessage(max));
         const cwd = await fs.realpath(folder.uri.fsPath);
@@ -77,16 +118,14 @@ export class EditorChatManager {
         if (!new ChatCliConfigService(this.manager).getConfig().cliPath || !settings.normalModel) {
             await vscode.commands.executeCommand('claudeRouter.openConfigPanel'); throw new Error('请先在主区选择 CLI 和模型');
         }
-        if (existing?.cliSessionId) {
-            const { routes } = await import('../chatRuntime/routeState');
-            if (Object.values(routes).some(route => route.sessionId === existing!.cliSessionId && route.process?.isRunning())) throw new Error('This CLI history is already open in the sidebar');
-            if ([...this.active.values()].some(entry => entry.runtime?.data.cliSessionId === existing!.cliSessionId)) throw new Error('This CLI history is already open in another editor');
-        }
         const id = existing?.conversationId ?? randomUUID();
         const data: EditorConversation = existing ?? { version: 1, conversationId: id, cwd, title: `Chat ${new Date().toLocaleTimeString()}`,
             createdAt: Date.now(), updatedAt: Date.now(), revision: 0, settings, messages: [], lastRunState: 'idle' };
         const store = new EditorConversationStore(cwd, id); await store.acquire();
-        try { if (!existing) await store.save(data); } catch (error) { await store.release(); throw error; }
+        try {
+            await this.assertSessionAvailable(data);
+            if (!existing) await store.save(data);
+        } catch (error) { await store.release(); throw error; }
         await this.createPanel(data, store);
     }
     /** Enforce the same one-to-three task-slot policy for new tabs, saved UUIDs and reload restoration. */
@@ -114,8 +153,13 @@ export class EditorChatManager {
             const cwd = await fs.realpath(state.cwd);
             const roots = await Promise.all((vscode.workspace.workspaceFolders ?? []).map(folder => fs.realpath(folder.uri.fsPath)));
             if (!roots.includes(cwd)) throw new Error('Restored conversation is outside this workspace');
+            await this.retryFailedCloses();
+            if (this.disposed) { panel.dispose(); return; }
             const existing = this.active.get(state.editorConversationId);
-            if (existing) { panel.dispose(); existing.panel.reveal(); return; }
+            if (existing) {
+                if (existing.closing) throw new Error('Conversation is still closing');
+                panel.dispose(); existing.panel.reveal(); return;
+            }
             const maximum = this.maximumOpen();
             if (this.active.size >= maximum) throw new Error(this.limitMessage(maximum));
             const store = new EditorConversationStore(cwd, state.editorConversationId); const data = await store.load();
@@ -125,6 +169,8 @@ export class EditorChatManager {
                 await store.recover();
                 await store.acquire();
             }
+            try { await this.assertSessionAvailable(data); }
+            catch (error) { await store.release(); throw error; }
             await this.createPanel(data, store, panel);
         });
         this.operations = action.catch(() => {});
@@ -137,11 +183,12 @@ export class EditorChatManager {
         });
         panel.webview.options = { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, 'media')] };
         const runtime = new EditorChatRuntime(data, store, panel, this.manager, () => this.open(), () => this.open(true));
-        const entry = { panel, runtime, closing: undefined as Promise<void> | undefined }; this.active.set(data.conversationId, entry);
+        const entry: EditorEntry = { panel, runtime }; this.active.set(data.conversationId, entry);
         panel.onDidDispose(() => {
             if (this.disposed) return; // VS Code owns tab restoration during window reload.
-            entry.closing ??= runtime.close().catch(error => { void vscode.window.showErrorMessage(`关闭会话失败 / Close failed: ${String(error)}`); })
-                .finally(() => { if (runtime.ownershipReleased && this.active.get(data.conversationId) === entry) this.active.delete(data.conversationId); });
+            void this.closeEntry(data.conversationId, entry).catch(error => {
+                void vscode.window.showErrorMessage(`关闭会话失败 / Close failed: ${String(error)}`);
+            });
         });
         panel.webview.onDidReceiveMessage((message: any) => {
             if (message?.type === 'topAd/load') { postChatAd(panel.webview); return; }
@@ -157,8 +204,8 @@ export class EditorChatManager {
         try {
             const root = vscode.Uri.joinPath(this.context.extensionUri, 'media', 'chat');
             let html = await fs.readFile(vscode.Uri.joinPath(root, 'index.html').fsPath, 'utf8');
-            const replacements: Record<string, string> = { cspSource: panel.webview.cspSource, nonce: randomUUID().replace(/-/g, '') };
-            for (const [key, file] of Object.entries({ permissionStyleUri: 'permissionPicker.css', permissionScriptUri: 'permissionPicker.js', chatPolishStyleUri: 'chatPolish.css', thinkingScriptUri: 'thinking.js', remoteOfficeStyleUri: 'remoteOffice.css', remoteOfficeScriptUri: 'remoteOffice.js', imageStyleUri: 'imageGeneration.css', imageScriptUri: 'imageGeneration.js', styleUri: 'style.css', bridgeUri: 'bridge.js', cacheSolutionScriptUri: 'cacheSolution.js', clipboardUri: 'clipboard.js', markdownLinksUri: 'markdownLinks.js', scriptUri: 'main.js' })) replacements[key] = String(panel.webview.asWebviewUri(vscode.Uri.joinPath(root, file)));
+            const replacements: Record<string, string> = { cspSource: panel.webview.cspSource, nonce: createWebviewNonce() };
+            for (const [key, file] of Object.entries({ permissionStyleUri: 'permissionPicker.css', permissionScriptUri: 'permissionPicker.js', chatPolishStyleUri: 'chatPolish.css', thinkingScriptUri: 'thinking.js', remoteOfficeStyleUri: 'remoteOffice.css', remoteOfficeScriptUri: 'remoteOffice.js', imageStyleUri: 'imageGeneration.css', imageScriptUri: 'imageGeneration.js', styleUri: 'style.css', cacheSolutionScriptUri: 'cacheSolution.js', clipboardUri: 'clipboard.js', markdownLinksUri: 'markdownLinks.js', scriptUri: 'main.js' })) replacements[key] = String(panel.webview.asWebviewUri(vscode.Uri.joinPath(root, file)));
             html = html.replace(/{{(\w+)}}/g, (match, key: string) => replacements[key] ?? match);
             // Persist identity before asynchronous CLI startup or an early window reload.
             const identity = JSON.stringify({ editorConversationId: data.conversationId, cwd: data.cwd }).replace(/</g, '\\u003c');
@@ -191,7 +238,9 @@ export class EditorChatManager {
         this.disposed = true;
         await this.operations;
         // Do not dispose panels during deactivation: VS Code serializes their identity for reload.
-        await Promise.all([...this.active.values()].map(async entry => { await (entry.closing ?? entry.runtime?.close()); }));
-        this.active.clear();
+        const results = await Promise.allSettled([...this.active].map(([id, entry]) => this.closeEntry(id, entry)));
+        // A later shutdown may retry failed owners. Never clear the map merely because the panels are gone.
+        const failed = results.find(result => result.status === 'rejected');
+        if (failed?.status === 'rejected') throw failed.reason;
     }
 }

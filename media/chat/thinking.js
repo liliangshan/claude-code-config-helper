@@ -52,11 +52,23 @@
             return group;
         }
 
-        /** Render exact visible text in ordered blocks, reusing a request/segment member instead of duplicating it. */
+        /** Discard detached members. If the first anchor was replaced, move the same disclosure to a surviving one. */
+        function reconcile(container, group) {
+            for (const [id, member] of group.members) {
+                if (container.contains(member.anchor)) continue;
+                group.members.delete(id); entries.delete(member.anchor); member.block.remove();
+            }
+            if (group.members.size && !container.contains(group.root)) {
+                group.members.values().next().value.anchor.appendChild(group.root);
+            }
+        }
+
+        /** Render exact visible text in ordered blocks, reusing only a member still owned by this reply. */
         function render(container, segment, key) {
             const value = visible(segment);
             if (!value) return null;
             const group = createGroup(container, key);
+            reconcile(container, group);
             const memberKey = JSON.stringify([segment.requestId || '', segment.id || 'legacy-' + (++group.sequence)]);
             const known = group.members.get(memberKey);
             if (known) { update(known.anchor, segment, false); return known.anchor; }
@@ -103,6 +115,7 @@
                 const entry = entries.get(anchor);
                 if (entry && !seen.has(entry.group)) {
                     seen.add(entry.group);
+                    reconcile(container, entry.group);
                     refresh(entry.group, pending);
                 }
             });

@@ -10,6 +10,7 @@ import type { McpToolResult } from '../mcpKit/types';
 import { ImageConfigStore } from './configStore';
 import { ImageTaskManager } from './taskManager';
 import { ImageTaskStore } from './taskStore';
+import { folderRoots, owningFolder, physicalDirectory } from '../sharedFiles/workspaceRoots';
 import { safeDirectory } from './storage';
 import { loadLocalImageSources } from './localImages';
 import { imageToolSchemas, isImageToolName } from './tools';
@@ -24,6 +25,8 @@ export interface ImageViewBinding {
     scope(): Promise<ImageScope>; post(message: ImageWebviewMessage): void;
     /** Reload this running conversation's tool schemas at a safe idle point; return false while busy. */
     refreshCli?(): Promise<boolean>;
+    /** Cheap local readiness hint before reading saved images; complete() must still check at send time. */
+    readyForResult?(): boolean;
     /** Read the durable result-delivery receipt for this exact conversation and task. */
     delivered?(scope: ImageScope, task: ImageTask): boolean;
     /** Persist a completion user event and deliver it once; return false while this conversation is busy or changed. */
@@ -45,7 +48,7 @@ export class ImageToolHost {
     private readonly views = new Set<ImageViewBinding>();
     private readonly delivered = new WeakMap<ImageViewBinding, Set<string>>();
     private readonly delivering = new WeakMap<ImageViewBinding, Set<string>>();
-    private readonly retryTimers = new Map<ImageViewBinding, NodeJS.Timeout>();
+    private readonly retryTimers = new Map<ImageViewBinding, { timer: NodeJS.Timeout; scope: ImageScope }>();
     private readonly calls = new Map<string, { fingerprint: string; result: Promise<McpToolResult> }>();
     private readonly openedImages = new Set<string>();
     private readonly providerSubscription: vscode.Disposable;
@@ -89,7 +92,7 @@ export class ImageToolHost {
     public attach(view: ImageViewBinding): vscode.Disposable {
         this.views.add(view);
         const delivered = this.delivered.get(view); if (delivered) delivered.clear();
-        return { dispose: () => { this.views.delete(view); this.pendingRefresh.delete(view); const timer = this.retryTimers.get(view); if (timer) clearTimeout(timer); this.retryTimers.delete(view); } };
+        return { dispose: () => { this.views.delete(view); this.pendingRefresh.delete(view); this.cancelResultRetry(view); } };
     }
     /** Broadcast committed configuration and schedule one safe CLI refresh per new revision. */
     private async broadcast(): Promise<void> {
@@ -142,11 +145,8 @@ export class ImageToolHost {
     /** Resolve a real workspace directory; virtual/absent/untrusted workspaces cannot receive generated files. */
     private async workspace(cwd: string, writable = true): Promise<string> {
         if (!vscode.workspace.isTrusted || !path.isAbsolute(cwd)) throw new ImageError('IMAGE_WORKSPACE_REQUIRED');
-        const folders = vscode.workspace.workspaceFolders;
-        if (!folders?.some(folder => ['file', 'vscode-remote'].includes(folder.uri.scheme))) throw new ImageError('IMAGE_WORKSPACE_REQUIRED');
-        const root = await fs.realpath(cwd);
-        const roots = await Promise.all(folders.filter(folder => ['file', 'vscode-remote'].includes(folder.uri.scheme)).map(folder => fs.realpath(folder.uri.fsPath)));
-        if (!roots.some(folder => root === folder || (!path.relative(folder, root).startsWith('..') && !path.isAbsolute(path.relative(folder, root))))) throw new ImageError('IMAGE_WORKSPACE_REQUIRED');
+        const root = await physicalDirectory(cwd).catch(() => undefined);
+        if (!root || !owningFolder(await folderRoots(vscode.workspace.workspaceFolders), root)) throw new ImageError('IMAGE_WORKSPACE_REQUIRED');
         await fs.access(root, writable ? fs.constants.W_OK : fs.constants.R_OK); return root;
     }
     /**
@@ -174,13 +174,10 @@ export class ImageToolHost {
      * @returns The corresponding local or remote VS Code resource URI.
      */
     private async imageUri(file: string): Promise<vscode.Uri> {
-        const folders = (vscode.workspace.workspaceFolders ?? []).filter(folder => folder.uri.scheme === 'vscode-remote');
-        for (const folder of [...folders].sort((a, b) => b.uri.fsPath.length - a.uri.fsPath.length)) {
-            const root = await fs.realpath(folder.uri.fsPath);
-            const relative = path.relative(root, file);
-            if (relative && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
-                return vscode.Uri.joinPath(folder.uri, ...relative.split(path.sep));
-            }
+        const owner = owningFolder(await folderRoots(vscode.workspace.workspaceFolders), file);
+        if (!owner) throw new ImageError('IMAGE_WORKSPACE_REQUIRED');
+        if (owner.folder.uri.scheme === 'vscode-remote') {
+            return vscode.Uri.joinPath(owner.folder.uri, ...path.relative(owner.cwd, file).split(path.sep));
         }
         return vscode.Uri.file(file);
     }
@@ -211,14 +208,24 @@ export class ImageToolHost {
             }
         }
     }
-    /** Retry local receipt delivery only while the original scope remains current; this never polls or calls the provider. */
+    /** Forget this view's pending retry on disposal, a scope change or a fresh task notification. */
+    private cancelResultRetry(view: ImageViewBinding): void {
+        const pending = this.retryTimers.get(view);
+        if (pending) { clearTimeout(pending.timer); this.retryTimers.delete(view); }
+    }
+    /** Busy ticks check only the view's local readiness; rescan and validate ownership once it can receive. */
     private scheduleResultDelivery(view: ImageViewBinding, scope: ImageScope): void {
-        if (this.stopped || this.retryTimers.has(view) || !this.views.has(view)) return;
+        if (this.stopped || !this.views.has(view)) return;
+        const pending = this.retryTimers.get(view);
+        if (pending?.scope.id === scope.id && pending.scope.cwd === scope.cwd) return;
+        this.cancelResultRetry(view);
         const timer = setTimeout(() => {
             this.retryTimers.delete(view);
-            if (!this.stopped && this.views.has(view)) void this.publishTasks(view, scope).catch(() => {});
+            if (this.stopped || !this.views.has(view)) return;
+            if (view.readyForResult?.() === false) this.scheduleResultDelivery(view, scope);
+            else void this.publishTasks(view, scope).catch(() => {});
         }, 750);
-        timer.unref?.(); this.retryTimers.set(view, timer);
+        timer.unref?.(); this.retryTimers.set(view, {timer, scope});
     }
     /**
      * Deliver durable or locally failed task snapshots once, rechecking conversation ownership before display.
@@ -229,10 +236,10 @@ export class ImageToolHost {
      * @returns Completion after safe task updates and eligible result messages are published.
      */
     private async publishTasks(view: ImageViewBinding, scope: ImageScope, requestId?: string, replay = false): Promise<void> {
-        const cwd = await fs.realpath(scope.cwd); const records = await new ImageTaskStore(cwd).list(scope.id);
+        const cwd = await this.workspace(scope.cwd, false); const records = await new ImageTaskStore(cwd).list(scope.id);
         const tasks = this.queues.get(cwd)?.visibleTasks(scope.id, records) ?? records;
         const current = await view.scope();
-        if (current.id !== scope.id || current.cwd !== scope.cwd || this.stopped) return;
+        if (current.id !== scope.id || this.stopped || !vscode.workspace.isTrusted || await physicalDirectory(current.cwd) !== cwd) return;
         view.post({ type: 'imageGeneration/taskUpdate', scopeId: scope.id, tasks: tasks.slice(0, 100), requestId });
         const delivered = this.delivered.get(view) ?? new Set<string>(); this.delivered.set(view, delivered);
         const delivering = this.delivering.get(view) ?? new Set<string>(); this.delivering.set(view, delivering);
@@ -241,12 +248,18 @@ export class ImageToolHost {
         const candidates = undelivered.length ? undelivered : replay ? resultTasks : [];
         for (const task of candidates) {
             if (!view.complete) continue;
-            if (delivering.has(task.taskId)) { this.scheduleResultDelivery(view, scope); continue; }
+            // The owning attempt schedules its own retry if deferred. A second notifier need not poll it.
+            if (delivering.has(task.taskId)) continue;
+            const receipted = view.delivered?.(scope, task) === true;
+            if (!replay && (receipted || delivered.has(task.taskId))) continue;
+            if (!receipted && view.readyForResult?.() === false) { this.scheduleResultDelivery(view, scope); return; }
             delivering.add(task.taskId);
             try {
+                // Restoring an already claimed message uses chat history, not a fresh inline copy of the image.
+                const result = receipted ? task : await withImageSources(cwd, task);
                 const latest = await view.scope();
-                if (this.stopped || latest.id !== scope.id || latest.cwd !== scope.cwd) return;
-                if (await view.complete(scope, await withImageSources(cwd, task))) delivered.add(task.taskId);
+                if (this.stopped || latest.id !== scope.id || !vscode.workspace.isTrusted || await physicalDirectory(latest.cwd) !== cwd) return;
+                if (await view.complete(latest, result)) delivered.add(task.taskId);
                 else { this.scheduleResultDelivery(view, scope); return; }
             } finally { delivering.delete(task.taskId); }
         }
@@ -256,7 +269,7 @@ export class ImageToolHost {
         for (const view of this.views) {
             try {
                 const scope = await view.scope();
-                if (scope.id === scopeId && await fs.realpath(scope.cwd) === cwd) await this.publishTasks(view, scope);
+                if (scope.id === scopeId && await physicalDirectory(scope.cwd) === cwd) await this.publishTasks(view, scope);
             } catch { /* Saved task results remain available for the next ready/refresh if a view disappears. */ }
         }
     }
@@ -392,7 +405,7 @@ export class ImageToolHost {
     public async close(): Promise<void> {
         this.stopped = true; if (this.updateTimer) clearTimeout(this.updateTimer);
         if (this.refreshTimer) clearTimeout(this.refreshTimer); this.pendingRefresh.clear(); this.mainRefreshRevision = undefined;
-        for (const timer of this.retryTimers.values()) clearTimeout(timer); this.retryTimers.clear();
+        for (const {timer} of this.retryTimers.values()) clearTimeout(timer); this.retryTimers.clear();
         this.providerSubscription.dispose(); this.config.dispose(); this.views.clear();
         const pendingAtClose = [...this.queues.values()];
         const outcomes = await Promise.allSettled(pendingAtClose.map(queue => queue.close())); this.queues.clear(); this.calls.clear();

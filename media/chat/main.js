@@ -1222,8 +1222,8 @@
     /** 弹出「免去浏览器确认」二次确认对话框，说明开启原因后再由用户确认。 */
     function openBrowserAutoApproveConfirm() {
         if (!(browserAutoApproveDialogEl instanceof HTMLDialogElement)) {
-            // 兜底：对话框不可用时退回直接开启，避免功能完全不可达。
-            post({ type: 'browser/enableAutoApprove' });
+            // No confirmation surface: leave the global setting unchanged.
+            showToast('warn', t('browserAutoApproveConfirmTitle'));
             return;
         }
         applyI18n();
@@ -1391,11 +1391,8 @@
      * @returns {string} 可发送给扩展宿主的路径。
      */
     function extractDroppedFilePath(item, file) {
-        const possiblePath = file?.path || item?.getAsFile?.()?.path;
-        if (possiblePath) return possiblePath;
-        const uriList = item?.type === 'text/uri-list' ? undefined : '';
-        void uriList;
-        return file?.name || '';
+        // A browser File.name is just a label. A file without a host path gets exactly one upload placeholder.
+        return file?.path || item?.getAsFile?.()?.path || '';
     }
 
     /**
@@ -1629,14 +1626,7 @@
         let taskFlowTitle = '';
         let taskFlowOff = true;
         if (composerState.taskFlowEnabled && composerState.taskFlowModelId) {
-            taskFlowLabel = composerState.taskFlowModelId;
-            for (const m of composerState.taskFlowModelOptions || []) {
-                const key = m.providerId + '/' + m.modelId;
-                if (key === composerState.taskFlowModelId || m.modelId === composerState.taskFlowModelId) {
-                    taskFlowLabel = m.displayName || m.modelId;
-                    break;
-                }
-            }
+            taskFlowLabel = findModelDisplayNameByKey(composerState.taskFlowModelOptions, composerState.taskFlowModelId);
             taskFlowTitle = composerState.taskFlowModelId;
             taskFlowOff = false;
         }
@@ -1746,7 +1736,7 @@
             opt.value = key;
             opt.textContent = model.providerName + ': ' + model.displayName;
             opt.title = key;
-            if (composerState.compactionEnabled && (key === composerState.compactionModelId || model.modelId === composerState.compactionModelId)) {
+            if (composerState.compactionEnabled && key === composerState.compactionModelId) {
                 opt.selected = true;
             }
             modelPickerCompactionSelectEl.appendChild(opt);
@@ -1774,7 +1764,7 @@
             opt.value = key;
             opt.textContent = model.providerName + ': ' + model.displayName;
             opt.title = key;
-            if (composerState.taskFlowEnabled && (key === composerState.taskFlowModelId || model.modelId === composerState.taskFlowModelId)) {
+            if (composerState.taskFlowEnabled && key === composerState.taskFlowModelId) {
                 opt.selected = true;
             }
             modelPickerTaskFlowSelectEl.appendChild(opt);
@@ -6117,12 +6107,16 @@
         const dialog = document.createElement('dialog');
         dialog.className = 'session-title-dialog';
 
-        const titleLabel = document.createElement('div');
+        const titleLabel = document.createElement('label');
+        titleLabel.id = 'session-title-edit-label';
+        titleLabel.htmlFor = 'session-title-edit-input';
+        dialog.setAttribute('aria-labelledby', titleLabel.id);
         titleLabel.className = 'session-title-dialog__label';
         titleLabel.textContent = t('sessionTitleEditLabel');
 
         const input = document.createElement('input');
         input.type = 'text';
+        input.id = titleLabel.htmlFor;
         input.className = 'session-title-dialog__input';
         input.value = originalTitle;
         input.maxLength = 120;

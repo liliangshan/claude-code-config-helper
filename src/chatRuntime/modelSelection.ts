@@ -20,9 +20,10 @@ import {
     CONFIG_NAMESPACE
 } from '../constants';
 import { Logger } from '../logger';
-import { getConfigManager, getExtensionContext } from '../runtime';
+import { getConfigManager, getExtensionContext, getLlsTaskService } from '../runtime';
+import { isAnyRouteBusy, pendingAskUserRequests } from './routeState';
 import type { ModelConfig, ProviderConfigWithoutSecrets } from '../types';
-import { restartChatCliPair } from './cliLifecycle';
+import { restartChatCliPair, scheduleNativeCompactionRefresh } from './cliLifecycle';
 
 /** modelSelection 需要但仍留在 extension.ts 的协作函数集合。 */
 export interface ModelSelectionDeps {
@@ -126,11 +127,12 @@ export async function saveTaskFlowModelSelection(modelId: string): Promise<void>
     getConfigManager()?.notifyChanged();
 }
 
+/** Resolve a provider-qualified key to a display label without guessing the owner of a legacy bare ID. */
 export function findModelDisplayName(modelId: string): string {
     const manager = getConfigManager();
     if (!manager || !modelId) return modelId;
     for (const provider of manager.listProviders()) {
-        const model = provider.models.find((item) => item.modelId === modelId || `${provider.id}/${item.modelId}` === modelId);
+        const model = provider.models.find((item) => `${provider.id}/${item.modelId}` === modelId);
         if (model) return model.displayName || model.modelId;
     }
     return modelId;
@@ -335,32 +337,36 @@ export async function applyTaskFlowModelForContinue(): Promise<TaskFlowModelSwit
     }
 }
 
+/** Coalesce workflow, CLI result and last HTTP completion notifications while an idle restore is in progress. */
+let restoringModel: Promise<void> | undefined;
+
 /**
- * 任务流结束后把主模型还原回切换前的值，幂等，绝不向外抛错。
- *
- * 先清 workspaceState 键再执行切换：还原过程中若抛错，下次不会重复还原到一个
- * 已经失效的模型上。
- *
- * @param reason 触发还原的原因，仅用于日志。
+ * Restore only when no active workflow, CLI turn, upstream request or pending question owns the main runtime.
+ * Persist the desired model, then let the ordinary idle policy queue apply it; never force a restart or clear busy counters.
+ * @param reason Source of the safe-point check (diagnostics only).
+ * @returns Completion of this attempt. The saved marker remains on failure or while busy.
  */
-export async function restoreMainModelAfterTaskFlow(reason: string): Promise<void> {
-    const context = getExtensionContext();
-    if (!context) return;
-    const saved = (context.workspaceState.get<string>(TASK_FLOW_PREVIOUS_MODEL_KEY) ?? '').trim();
-    if (!saved) return;
-    await context.workspaceState.update(TASK_FLOW_PREVIOUS_MODEL_KEY, undefined);
-    const target = parseModelSelectionId(saved);
-    if (!target) {
-        Logger.warn(`[LlsTask] 原主模型记录格式非法，已丢弃：${saved}`);
-        return;
-    }
-    try {
-        await selectChatModel(target.providerId, target.modelId, { silent: true });
-        Logger.info(`[LlsTask] 任务流结束，主模型已还原为 ${saved}（reason=${reason}）`);
-    } catch (err) {
-        Logger.warn(`[LlsTask] 还原主模型 ${saved} 失败（reason=${reason}）：`
-            + (err instanceof Error ? err.message : String(err)));
-    }
+export function restoreMainModelAfterTaskFlow(reason: string): Promise<void> {
+    if (restoringModel) return restoringModel;
+    const context = getExtensionContext(), manager = getConfigManager();
+    const safe = () => !isAnyRouteBusy() && !pendingAskUserRequests.size && !getLlsTaskService()?.hasActiveWorkflow();
+    const saved = context?.workspaceState.get<string>(TASK_FLOW_PREVIOUS_MODEL_KEY);
+    if (!context || !manager || !saved || !safe()) return Promise.resolve();
+    restoringModel = Promise.resolve().then(async () => {
+        if (!safe() || getExtensionContext() !== context || context.workspaceState.get(TASK_FLOW_PREVIOUS_MODEL_KEY) !== saved) return;
+        const target = parseModelSelectionId(saved);
+        if (!target) return;
+        assertSelectableSubModel('原主',target);
+        const current = manager.getCurrentModel();
+        if (current?.providerId !== target.providerId || current.modelId !== target.modelId) await manager.setCurrentModel(target);
+        // A new turn may have arrived during settings I/O. The queued policy checks again immediately before restarting.
+        scheduleNativeCompactionRefresh();
+        if (context.workspaceState.get(TASK_FLOW_PREVIOUS_MODEL_KEY) === saved && !getLlsTaskService()?.hasActiveWorkflow()) {
+            await context.workspaceState.update(TASK_FLOW_PREVIOUS_MODEL_KEY, undefined);
+        }
+        await requireDeps().postChatModelOptions();
+    }).catch(() => Logger.warn(`[LlsTask] 主模型还原未完成（${reason}），请核对模型设置。`)).finally(() => { restoringModel = undefined; });
+    return restoringModel;
 }
 
 /** workspaceState 中是否残留待还原的原主模型，供激活期补偿还原判断。 */

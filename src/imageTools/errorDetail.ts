@@ -10,6 +10,7 @@ const reasons: Record<string, string> = {
     INVALID_JSON: 'Stored JSON could not be parsed.', INVALID_TASK: 'Stored task metadata does not match the expected schema or ownership.',
     INVALID_IMAGE: 'Stored image metadata is invalid or inconsistent.', UNSAFE_DIRECTORY: 'A storage directory is a symlink or is not a directory.',
     UNSAFE_FILE: 'A storage file is a symlink, is not a regular file, or exceeds the size limit.', FILE_CHANGED: 'The file changed while it was being validated.',
+    LOCK_RETAINED: 'Lock retained. Retry after the owning operation finishes. If it persists, confirm all writers on all hosts have stopped before inspecting the lock.',
     RANGE_LIMIT: 'A local decoder or allocation exceeded its runtime limit.',
     UNKNOWN: 'The operation failed without a recognized system error code.',
 };

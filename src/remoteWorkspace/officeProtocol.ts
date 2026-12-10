@@ -22,7 +22,10 @@ export interface OfficeField {
 export interface OfficePrompt {
   kind: "input" | "pick" | "info" | "warning" | "error";
   title: string;
+  /** Literal display text, never parsed as a protocol code. */
   detail?: string;
+  /** Host-classified code for error prompts only. */
+  errorCode?: string;
   fields?: OfficeField[];
   /** Custom primary submit label for a registration form; ordinary inputs keep the standard action. */
   submitLabel?: string;
@@ -60,10 +63,16 @@ export interface OfficePrompts {
   /** Only the bound-status caller supplies a fixed route; ordinary informational steps have no scan entries. */
   showInformationMessage(message: string, options: vscode.MessageOptions & { boundRoute?: RemoteRouteKey }, ...items: string[]): Thenable<string | undefined>;
   showWarningMessage(message: string, options?: vscode.MessageOptions, ...items: string[]): Thenable<string | undefined>;
-  showErrorMessage(message: string): Thenable<unknown>;
+  /** Keep native display text intact; only an explicitly supplied error code is localizable in chat. */
+  showErrorMessage(message: string, errorCode?: string): Thenable<unknown>;
   showWorkspaceFolderPick(options?: vscode.WorkspaceFolderPickOptions): Thenable<vscode.WorkspaceFolder | undefined>;
   /** Present a fixed route selector plus email/password, without allowing service URL submission. */
   login?(route: RemoteRouteKey, labels: string[], routes: RemoteRouteLabels, remembered?: RememberedLogin, language?:string): Promise<{ route: RemoteRouteKey; email: string; password: string; register?:boolean; recover?:boolean } | undefined>;
+}
+
+/** Use only a whole, bounded protocol identifier from the failure path, never arbitrary exception prose. */
+export function officeErrorCode(error: unknown): string {
+  return error instanceof Error && /^[A-Z_0-9]{3,80}$/.test(error.message) ? error.message : 'REMOTE_OPERATION_FAILED';
 }
 
 /** Closing a dialog is a cancellation, not an operation failure or permission approval. */

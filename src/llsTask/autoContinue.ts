@@ -2,7 +2,6 @@
 
 import * as vscode from 'vscode';
 import { Logger } from '../logger';
-import { pasteToClaudeCode } from './paster';
 import type { LlsTaskService } from './service';
 
 /**
@@ -101,14 +100,7 @@ export class AutoContinueScheduler {
      */
     private static consecutiveMissingCount = 0;
 
-    /**
-     * 外部注入的"提交一条用户消息"回调；存在时优先于
-     * {@link pasteToClaudeCode}。
-     *
-     * 在内置 Chat WebView 启用后由 `extension.ts` 通过
-     * {@link setSubmitter} 注入。未注入时调度器回退到旧的剪贴板 + 系统级模拟
-     * 回车路径，以兼容部署在外部 Claude Code 扩展旁边的旧用法。
-     */
+    /** Only a bound submitter may deliver unattended continuations. */
     private static submitter: AutoContinueSubmitter | undefined;
 
     /** 外部注入的续推提交前回调。 */
@@ -377,9 +369,7 @@ export class AutoContinueScheduler {
      *    `editor.action.clipboardPasteAction` + 系统级模拟回车路径，以兼容
      *    外部 Claude Code 扩展旁路用法。
      *
-     * 旧版本默认 `autoSubmit: false` 是用户反馈"必须手动重发下才能执行"的
-     * 直接成因；当前实现中 paster 回退分支仍打开 `autoSubmit: true`，但只要
-     * 注入了 submitter，整条剪贴板路径就不会再被走到。
+     * 没有已绑定发送入口时不自动粘贴或发送。
      *
      * @param expectedVersion 定时器创建时捕获的版本号。
      */
@@ -408,8 +398,7 @@ export class AutoContinueScheduler {
                 Logger.info(`[LlsTask][AutoContinue] 通过 submitter 提交续推消息，长度=${prompt.length}`);
                 await submitter(prompt, canSend);
             } else {
-                Logger.info(`[LlsTask][AutoContinue] 无 submitter，回退到剪贴板续推，长度=${prompt.length}`);
-                await pasteToClaudeCode(prompt, { autoSubmit: true });
+                Logger.warn('[LlsTask][AutoContinue] 无绑定的会话发送入口，续推未发送。');
             }
         } catch (err) {
             const message = err instanceof Error ? err.message : String(err);

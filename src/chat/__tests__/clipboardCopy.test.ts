@@ -12,7 +12,7 @@ class Editable {
 }
 
 /** Install the real controller against observable DOM, clipboard messages and timers. */
-function harness() {
+function harness(pointerEvents = false) {
     const listeners: Record<string, (event: any) => void> = {};
     const sent: any[] = [];
     const timers = new Map<number, () => void>();
@@ -34,7 +34,7 @@ function harness() {
             elements.push(node); return node;
         }
     };
-    const window: any = { getSelection: () => selection, addEventListener: document.addEventListener };
+    const window: any = { getSelection: () => selection, addEventListener: document.addEventListener, PointerEvent: pointerEvents ? class {} : undefined };
     runInNewContext(readFileSync(resolve(__dirname, '../../../media/chat/clipboard.js'), 'utf8'), {
         window, document, Element: Editable, Map, Promise,
         setTimeout: (fn: () => void) => { timers.set(++timer, fn); return timer; }, clearTimeout: (id: number) => timers.delete(id)
@@ -87,9 +87,31 @@ test('message context menu retains selected text even when native selection coll
     h.listeners.contextmenu(event);
     const button = h.elements[1];
     assert.ok(button);
-    h.listeners.blur({});
     button.events.click();
+    h.listeners.blur({});
+    button.events.click(); // A detached menu cannot issue a second write.
+    assert.equal(h.sent.length, 1);
     assert.equal(h.sent[0].text, 'selected text');
+});
+
+/** The compatibility mouse event may arrive after collapse. Late receipts belong to the issuing menu only. */
+test('R30 two secondary gestures retain their own selection, with at most one write per menu', async () => {
+    const h = harness(true);
+    const event = { button: 2, target: {}, clientX: 12, clientY: 20, preventDefault() {}, stopPropagation() {} };
+    const open = (value: string) => {
+        h.selection.toString = () => value; h.selection.isCollapsed = false;
+        h.listeners.pointerdown(event); h.selection.isCollapsed = true;
+        h.listeners.mousedown(event); h.listeners.contextmenu(event);
+        return h.elements.at(-1);
+    };
+    const first = open('one'); first.events.click(); first.events.click();
+    const second = open('two');
+    h.listeners.message({data:{type:'clipboard/result',requestId:h.sent[0].requestId,ok:true}}); await Promise.resolve();
+    second.events.click(); second.events.click();
+    assert.deepEqual(h.sent.map(m => m.text), ['one','two']);
+    const count = h.elements.length;
+    h.listeners.pointerdown(event); h.listeners.contextmenu(event);
+    assert.equal(h.elements.length, count, 'empty gesture must not reuse the last snapshot');
 });
 
 test('selected streaming nodes defer redraw, coalesce and release when deselected', () => {

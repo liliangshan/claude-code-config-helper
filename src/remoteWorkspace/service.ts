@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { ConfigManager } from "../configManager";
 import { notifyRemoteChange, onRemoteChange, remoteRuntime, registerRemoteRuntime, type RemoteRuntime } from "./registry";
+import { directoryKey, filesystemFolder, folderRoots, physicalDirectory, owningFolder } from '../sharedFiles/workspaceRoots';
 import { mainRemoteRuntime } from "./mainRuntime";
 import { getLeftChatView } from "../editorChat/entry";
 import { getChatViewHost } from "../runtime";
@@ -25,6 +26,7 @@ import { pairLabels, showPairLogin } from './pairLogin';
 import { remoteLabels } from "./labels";
 import { remoteOfficeLabels, type RemoteOfficeContext } from "./status";
 import { getImageService } from '../imageTools/entry';
+import { publicProse, redactKnown } from './publicProse';
 import { clipToolText } from './toolResult';
 import { taskTitle } from './taskTitle';
 import { fitMailFrame, safeMailReply } from './mailReply';
@@ -37,7 +39,7 @@ import { materializeInputImage, validInputImage } from './inputImage';
 import { uploadRemoteImage } from './imageUpload';
 import { publicImageUrl } from '../imageTools/outputSources';
 import { RemoteSocketDiagnostics } from "./socketDiagnostics";
-import { OfficeCancelled, type OfficePrompts } from "./officeProtocol";
+import { OfficeCancelled, officeErrorCode, type OfficePrompts } from "./officeProtocol";
 import { defaultRemoteRoute, remoteRouteForURL, remoteRouteLabels, remoteRouteURL } from "./routes";
 import { setOfficeGuideRoute } from './officeGuide';
 import { openSubscriptionPanel, subscriptionLabel } from './subscription';
@@ -93,7 +95,8 @@ function hash(value: string): string {
 export function workspaceURI(
   folder: vscode.WorkspaceFolder,
 ): Promise<{ cwd: string; workspacePath: string }> {
-  return fs.realpath(folder.uri.fsPath).then((cwd) => ({
+  if (!filesystemFolder(folder)) return Promise.reject(new Error('WORKSPACE_DIRECTORY_REQUIRED'));
+  return physicalDirectory(folder.uri.fsPath).then((cwd) => ({
     cwd,
     workspacePath: folder.uri
       .with({ path: vscode.Uri.file(cwd).path })
@@ -130,9 +133,9 @@ export function visibleRecords(
       const text = completion?.text || message.segments
         .filter(segment => segment.kind === 'markdown' && !segment.thinking && !/^>\s*💭/.test(segment.text || ''))
         .map(segment => segment.text || '').join('\n') || message.text || '';
-      if (text) records.unshift({ id: message.id, role: 'user', text: text.slice(0, 16000), createdAt: message.createdAt,
+      if (text) records.unshift({ id: message.id, role: 'user', ...publicProse(text, secrets, completion ? 2000 : 16000), createdAt: message.createdAt,
         ...(completion ? { images: completion.images.filter(image => !image.src.startsWith('data:')) } : {}),
-        ...(message.remoteCommandId ? { commandId: message.remoteCommandId } : {}), truncated: text.length > 16000 });
+        ...(message.remoteCommandId ? { commandId: message.remoteCommandId } : {}) });
     }
     if (records.length > 20) records.splice(0, records.length - 20);
   }
@@ -147,18 +150,6 @@ export function visibleRecords(
     largest.truncated = true;
   }
   return records;
-}
-
-/** Redact host-known credentials before any content becomes remotely visible. */
-function redactKnown(value: string, secrets: string[]): string {
-  let text = value.replace(
-    /data:[^\s;]+;base64,[A-Za-z0-9+/=]+/g,
-    "[image omitted]",
-  );
-  for (const secret of secrets)
-    if (secret && secret.length >= 8)
-      text = text.split(secret).join("[REDACTED]");
-  return text;
 }
 
 /** Own one account/computer opt-in, directory channel routing, durable receipts and a single authenticated socket. */
@@ -196,6 +187,7 @@ export class RemoteWorkspaceService {
   private lastError = "";
   private officeOperation?: Promise<void>;
   private subscriptionPanel?: vscode.WebviewPanel;
+  private pairPanel?: vscode.WebviewPanel;
   private selecting: Promise<void> = Promise.resolve();
   /** Serialize automatic and explicit registration, without holding the queue while publishing snapshots. */
   private registering: Promise<void> = Promise.resolve();
@@ -248,7 +240,7 @@ export class RemoteWorkspaceService {
   }
   /** Keep the public guide route in sync without exposing the account or its service credentials. */
   private setAccount(account?: Account): void {
-    if (this.account !== account) this.subscriptionPanel?.dispose();
+    if (this.account !== account) { this.subscriptionPanel?.dispose(); this.pairPanel?.dispose(); }
     this.account = account;
     setOfficeGuideRoute(remoteRouteForURL(account?.base));
   }
@@ -269,19 +261,15 @@ export class RemoteWorkspaceService {
       BINDINGS_KEY,
       {},
     );
-    this.bindings = all[this.accountScope()] ?? [];
-    const roots = await Promise.all(
-      (vscode.workspace.workspaceFolders ?? []).map((folder) =>
-        fs.realpath(folder.uri.fsPath),
-      ),
-    );
-    this.bindings = this.bindings.filter((binding) =>
-      roots.includes(binding.cwd) && (!binding.chatArea || ["main", "parallel"].includes(binding.chatArea)),
-    );
-    for (const binding of this.bindings) {
-      if (typeof binding.target !== "string" || !binding.conversationId)
-        throw new Error("REMOTE_BINDING_INVALID");
-    }
+    const scope = this.accountScope(), generation = this.generation;
+    this.bindings = [];
+    const roots = await folderRoots(vscode.workspace.workspaceFolders);
+    const grants = new Map(roots.filter(root => owningFolder(roots, root.cwd)).map(({folder, cwd}) =>
+      [folder.uri.with({path: vscode.Uri.file(cwd).path}).toString(), cwd]));
+    if (this.disposed || this.generation !== generation || this.accountScope() !== scope) return;
+    this.bindings = (all[scope] ?? []).filter(binding => binding && typeof binding.cwd === 'string' &&
+      grants.get(binding.workspacePath) === directoryKey(binding.cwd) && (!binding.chatArea || ['main','parallel'].includes(binding.chatArea)) &&
+      typeof binding.target === 'string' && !!binding.conversationId).map(binding => ({...binding, cwd: directoryKey(binding.cwd)}));
   }
   /** Derive a storage scope from full system base, account and machine identity. */
   private accountScope(): string {
@@ -380,7 +368,7 @@ export class RemoteWorkspaceService {
   private async artifactIndex(binding:Binding,runtime:RemoteRuntime){
     const account=this.account, grant=binding.artifactOptIn, generation=this.generation;
     const check=()=>{if(!binding.directoryBinding||!account||!grant||this.disposed||this.generation!==generation||this.account!==account||account.expiresAt<=Date.now()||!this.bindings.includes(binding)||binding.artifactOptIn!==grant||binding.cwd!==runtime.data.cwd||this.bindingRuntime(binding)!==runtime||runtime.remoteTarget()!==binding.target||!vscode.workspace.isTrusted)throw Error('STALE_TARGET');};check();
-    const key=await this.context.secrets.get('artifact.key.'+grant);check();if(!key)throw Error('NOT_FOUND');return {index:new ArtifactIndex(binding.cwd,this.artifactScope(binding),key,check),check};
+    const key=await this.context.secrets.get('artifact.key.'+grant);check();if(!key)throw Error('NOT_FOUND');return {index:new ArtifactIndex(binding.cwd,this.artifactScope(binding),key,check,binding.cwd),check};
   }
   /** Keep independent grants and conversations separate across account, route and target changes. */
   private artifactScope(b:Binding){return hash(JSON.stringify([this.accountScope(),b.artifactOptIn,b.workspacePath,b.chatArea,b.conversationId,b.target,b.targetVersion]));}
@@ -410,8 +398,12 @@ export class RemoteWorkspaceService {
     ui.assertActive();
     const route = remoteRouteForURL(account.base);
     if (!route) throw new Error('INVALID_REMOTE_ROUTE');
+    if (this.pairPanel) { this.pairPanel.reveal(); return; }
     await showPairLogin(account, hint, route, this.manager.getResolvedUiLanguage(),
-      () => !this.disposed && this.account === account && account.expiresAt > Date.now());
+      () => !this.disposed && this.account === account && account.expiresAt > Date.now(), panel => {
+        this.pairPanel = panel;
+        panel.onDidDispose(() => { if (this.pairPanel === panel) this.pairPanel = undefined; });
+      });
   }
 
   /** Offer account actions when the invoking window has no bound conversation, without creating or starting one. */
@@ -438,10 +430,10 @@ export class RemoteWorkspaceService {
       }
       const signedIn=this.account && this.account.expiresAt>Date.now()?this.account:undefined;
       if(signedIn && !context.cwd && folders.length>1){await this.showUnboundAccount(signedIn,context,ui,true);return;}
-      const requested = context.cwd ? await fs.realpath(context.cwd).catch(()=>undefined) : undefined;
-      const available = await Promise.all(folders.map(async folder => ({ folder, cwd: await fs.realpath(folder.uri.fsPath).catch(()=>undefined) })));
-      const selected = context.cwd ? available.find(item => requested && item.cwd === requested)?.folder
-        : available.length === 1 ? available[0].folder : await ui.showWorkspaceFolderPick({ placeHolder: labels.directory });
+      const requested = context.cwd ? await physicalDirectory(context.cwd).catch(()=>undefined) : undefined;
+      const available = await folderRoots(folders);
+      const selected = context.cwd ? (requested && available.some(item => item.cwd === requested) ? owningFolder(available,requested)?.folder : undefined)
+        : available.length === 1 ? available[0].folder : available.length ? await ui.showWorkspaceFolderPick({ placeHolder: labels.directory }) : undefined;
       if (!selected) {
         if(signedIn)await this.showUnboundAccount(signedIn,context,ui,false);
         else if(context.cwd)await ui.showWarningMessage(labels.noWorkspace);
@@ -449,6 +441,7 @@ export class RemoteWorkspaceService {
       }
       ui.assertActive();
       const root = await workspaceURI(selected);
+      if (owningFolder(available, root.cwd)?.cwd !== root.cwd || (requested && requested !== root.cwd)) return;
       const scoped = { ...context, cwd: root.cwd };
       const account = await this.loginAccount(ui);
       if (!account) return;
@@ -492,8 +485,8 @@ export class RemoteWorkspaceService {
       else if (action === labels.website) await vscode.env.openExternal(vscode.Uri.parse(account.base));
     } catch (error) {
       if (error instanceof OfficeCancelled) return;
-      const code = error instanceof Error && /^[A-Z_0-9]+$/.test(error.message) ? error.message : "REMOTE_OPERATION_FAILED";
-      await ui.showErrorMessage(labels.title + ": " + code);
+      const code = officeErrorCode(error);
+      await ui.showErrorMessage(labels.title + ": " + code, code);
     }
   }
   /** Manage this host's binding and explicit identity recovery without altering sibling folders' live credentials. */
@@ -537,16 +530,39 @@ export class RemoteWorkspaceService {
         return;
       }
       if (action === l[5]) {
-        const a = this.account!;
-        if (this.awaitingReceipts.size) throw new Error("UNRESOLVED_TASK");
+        if (!account || this.account !== account) throw new OfficeCancelled();
+        const a = account;
+        const hasReceipts = () => this.awaitingReceipts.size > 0 || !!this.journal?.pending().length;
+        if (hasReceipts()) throw new Error('UNRESOLVED_TASK');
         ui.assertActive();
-        this.disconnect();
-        await remoteRequest(a.base, "auth/logout", {}, a);
+        this.disconnect(); // Fence new admissions, then drain any already-admitted dispatch before retiring its owner.
+        const generation = this.generation;
+        const current = () => !this.disposed && this.generation === generation && this.account === a;
+        try {
+          await this.dispatching;
+          if (!current()) throw new OfficeCancelled();
+          if (hasReceipts()) throw new Error('UNRESOLVED_TASK');
+          ui.assertActive();
+          try { await remoteRequest(a.base, 'auth/logout', {}, a); }
+          catch (error) {
+            const status = (error as {statusCode?: number})?.statusCode;
+            if (!(error instanceof Error && ((status === 401 && error.message === 'UNAUTHORIZED') ||
+                (status === 403 && error.message === 'COMPUTER_AUTH_REQUIRED')))) throw error;
+            // Explicitly rejected credentials cannot revoke a session. Continue local recovery, not a remote-success claim.
+          }
+        } catch (error) {
+          if (current() && this.journal) void this.resumeConnection(a, generation, this.bindings).catch(() => {});
+          throw error;
+        }
+        if (!current()) throw new OfficeCancelled();
         await this.context.secrets.delete(this.accountKey());
-        await forgetMachine(this.context, a.base, a.userId);
+        if (!current()) throw new OfficeCancelled();
+        await forgetMachine(this.context, a.base, a.userId, undefined, a.computer);
+        if (!current()) throw new OfficeCancelled();
         this.setAccount();
         this.bindings = [];
-        await this.setup(context, ui);
+        ui.assertActive();
+        await this.setup(context, ui, remoteRouteForURL(a.base));
         return;
       }
       if (action === l[19]) {
@@ -571,11 +587,8 @@ export class RemoteWorkspaceService {
       await this.setup(context, ui);
     } catch (error) {
       if (error instanceof OfficeCancelled) return;
-      const code =
-        error instanceof Error && /^[A-Z_0-9]+$/.test(error.message)
-          ? error.message
-          : "REMOTE_OPERATION_FAILED";
-      await ui.showErrorMessage(l[18] + ": " + code);
+      const code = officeErrorCode(error);
+      await ui.showErrorMessage(l[18] + ": " + code, code);
     }
   }
   /** Authenticate independently of computer binding; a recovery return keeps its selected public route. */
@@ -625,6 +638,7 @@ export class RemoteWorkspaceService {
       if (!emailInput) return;
       const email = emailInput.trim();
       const password = credentials?.password ?? await ui.showInputBox({ title: l[3], password: true, ignoreFocusOut: true,
+        validateInput: v => !v ? recoveryLabels(language).passwordRequired : register && (Buffer.byteLength(v)<12 || Buffer.byteLength(v)>1024) ? reg[4] : undefined,
         value: !register && remembered?.email.toLowerCase() === email.toLowerCase() ? remembered.password : undefined });
       if (!password) return;
       if (register) {
@@ -724,14 +738,14 @@ export class RemoteWorkspaceService {
     }
     return this.account;
   }
-  /** Sign in with optional encrypted recall and reuse the same-host computer before explicitly authorizing a new directory. */
-  private async setup(context: RemoteOfficeContext = {}, ui: OfficePrompts = this.nativePrompts()): Promise<void> {
+  /** Rebind only the invoking directory after login; an explicit recovery defaults to the original service route. */
+  private async setup(context: RemoteOfficeContext = {}, ui: OfficePrompts = this.nativePrompts(), recoveryRoute?: 'cn' | 'global'): Promise<void> {
     const language = this.manager.getResolvedUiLanguage();
     const l = remoteLabels[language] || remoteLabels.en;
-    const requested = context.cwd ? await fs.realpath(context.cwd) : undefined;
-    const candidates = await Promise.all((vscode.workspace.workspaceFolders ?? []).map(async folder => ({ folder, cwd: await fs.realpath(folder.uri.fsPath) })));
+    const requested = context.cwd ? await physicalDirectory(context.cwd) : undefined;
+    const candidates = await folderRoots(vscode.workspace.workspaceFolders);
     const folder = requested
-      ? candidates.find(item => item.cwd === requested)?.folder
+      ? (candidates.some(item => item.cwd === requested) ? owningFolder(candidates, requested)?.folder : undefined)
       : await ui.showWorkspaceFolderPick({ placeHolder: l[17] });
     if (!vscode.workspace.isTrusted) {
       await ui.showWarningMessage(remoteOfficeLabels(this.manager.getResolvedUiLanguage()).untrusted);
@@ -739,8 +753,9 @@ export class RemoteWorkspaceService {
     }
     if (!folder) return;
     const root = await workspaceURI(folder);
+    if (owningFolder(candidates, root.cwd)?.cwd !== root.cwd || (requested && requested !== root.cwd)) return;
     ui.assertActive();
-    if (!await this.loginAccount(ui)) return;
+    if (!await this.loginAccount(ui, recoveryRoute)) return;
     const chatArea = context.chatArea || (context.conversationId ? "parallel" : "main");
     const runtime = chatArea === "main" ? mainRemoteRuntime : context.conversationId ? remoteRuntime(context.conversationId) : undefined;
     if (!runtime || runtime.data.cwd !== root.cwd) throw new Error("TARGET_UNAVAILABLE");
@@ -1224,18 +1239,15 @@ export class RemoteWorkspaceService {
               if (result) generated.set(message.id, { ...result, images: result.images.filter(image => image.src.startsWith('/workspace/api/v1/') || !!publicImageUrl(image.src, secrets)) });
             }
             if (generation !== this.generation || this.account !== account || runtime.data.cwd !== binding.cwd || runtime.remoteTarget() !== binding.target) return;
-            // No per-card links: maintain the local cache once per day without projecting file metadata into chat.
-            if (this.artifactServer && binding.directoryBinding && binding.artifactOptIn && vscode.workspace.isTrusted) {
+            // The retention day is not a credential or an authorization. Only open a signed index for maintenance
+            // when it has work to do; captures and user-requested reads still check the live grant and key.
+            if (this.artifactServer && binding.directoryBinding && binding.artifactOptIn && vscode.workspace.isTrusted &&
+                ArtifactIndex.needsCleanup(binding.cwd, this.artifactScope(binding))) {
               try { const {index} = await this.artifactIndex(binding, runtime); await index.cleanup(); }
               catch { /* An unavailable private index must not block ordinary chat. */ }
             }
             if(generation!==this.generation||account!==this.account||!this.bindings.includes(binding)||runtime.remoteTarget()!==binding.target)return;
-            const records = visibleRecords(runtime.data.messages, generated, secrets).map(
-                (record) => ({
-                  ...record,
-                  text: redactKnown(record.text, secrets),
-                }),
-              ),
+            const records = visibleRecords(runtime.data.messages, generated, secrets),
               fingerprint = hash(JSON.stringify(records));
             if (this.sentSnapshots.get(bindingScope(binding)) !== fingerprint) {
               this.send({
@@ -1601,9 +1613,11 @@ export class RemoteWorkspaceService {
   }
   /** Unbind only the invoking or explicitly selected directory; local work remains untouched. */
   private async unbind(context: RemoteOfficeContext = {}, ui: OfficePrompts = this.nativePrompts()): Promise<void> {
-    const a = this.account;
+    const a = this.account, generation = this.generation;
     if (!a) return;
+    const stillOwner = () => !this.disposed && this.account === a && this.generation === generation;
     const requested = context.cwd ? await fs.realpath(context.cwd) : undefined;
+    if (!stillOwner()) throw new OfficeCancelled();
     const scoped = requested ? this.bindings.find(item => item.cwd === requested && this.matchesContext(item, context)) : undefined;
     const binding = requested
       ? scoped ? { value: scoped } : undefined
@@ -1620,6 +1634,7 @@ export class RemoteWorkspaceService {
     )
       return;
     ui.assertActive();
+    if (!stillOwner() || !this.bindings.includes(binding.value)) throw new OfficeCancelled();
     await remoteRequest(
       a.base,
       "computers/" + a.computer.id + "/workspaces",
@@ -1627,9 +1642,11 @@ export class RemoteWorkspaceService {
       a,
       "DELETE",
     );
+    // A successful DELETE belongs to its original owner, not the account active on receipt.
+    if (!stillOwner() || !this.bindings.includes(binding.value)) return;
     this.bindings = this.bindings.filter((item) => binding.value.directoryBinding ? item.workspacePath !== binding.value.workspacePath : item !== binding.value);
     await this.saveBindings();
-    await this.start();
+    if (stillOwner()) await this.start();
   }
   /** Attribute local disconnects, then fence callbacks without blocking or cancelling local work. */
   private disconnect(): void {
@@ -1656,6 +1673,7 @@ export class RemoteWorkspaceService {
   }
   /** Close account views and flush receipts without cancelling or replaying task execution. */
   async close(): Promise<void> {
+    this.pairPanel?.dispose();
     this.subscriptionPanel?.dispose();
     if (this.socket?.readyState === 1 && this.account) {
       for (const binding of this.bindings)

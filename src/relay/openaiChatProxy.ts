@@ -16,9 +16,10 @@ import { interceptAnthropicResponse } from '../llsTask/interceptor';
 import type { LlsTaskInterceptorDeps } from '../llsTask/interceptor';
 import { LlsTaskStreamingInterceptor } from '../llsTask/streamingInterceptor';
 import type { ApiType, ModelReasoningMode } from '../types';
+import { InvalidMessagesRequest, rejectInvalidConversion } from './requestValidation';
 import { convertAnthropicToOpenAIChat } from './converters/anthropicToOpenAIChat';
-import { buildAnthropicErrorFromUpstream, formatAnthropicSseError, sanitizeErrorMessage } from './converters/openAIErrorToAnthropic';
-import { convertOpenAIChatJsonToAnthropic, OpenAIChatToAnthropicStreamConverter } from './converters/openAIChatToAnthropic';
+import { buildAnthropicErrorFromUpstream, publicUpstreamHttpFailure, formatAnthropicSseError, sanitizeErrorMessage } from './converters/openAIErrorToAnthropic';
+import { ChatInlineError, convertOpenAIChatJsonToAnthropic, OpenAIChatToAnthropicStreamConverter, type ChatStreamFailure } from './converters/openAIChatToAnthropic';
 import type { DebugRecorder } from './debugRecorder';
 import { buildOpenAIForwardHeaders, describeOpenAIAuthHeaders } from './openAIHeaders';
 import { extractExplicitCacheSessionId } from './explicitPromptCache';
@@ -33,6 +34,7 @@ import { UPSTREAM_FIRST_BYTE_TIMEOUT_MS, UPSTREAM_STREAM_IDLE_TIMEOUT_MS } from 
 import { requiresNativeWebSearch, NativeWebSearchError } from './converters/nativeWebSearch';
 import { chatSearchQuery } from './converters/chatWebSearch';
 import { relayDiagnosticSecrets, safeRelayDiagnostic } from './failureDiagnostics';
+import { readRequestSessionId } from './requestUsage';
 import { getRequestUsageReporter, type UsageSink } from './usageReporter';
 
 /** OpenAI Chat Completions 路径。 */
@@ -68,39 +70,6 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
     ) {}
 
     /**
-     * 从 Anthropic 形态的请求体里提取 CLI 纯 session_id。
-     *
-     * CLI 通常会把 `{device_id, account_uuid, session_id}` 序列化后塞进
-     * `metadata.user_id`；这里优先解析其中的 session_id 字段，保证与 webview
-     * 收到的 stream-json `session/init` 事件 sessionId 对齐。
-     *
-     * @param parsedBody 已解析的请求体 JSON。
-     * @returns CLI 纯 session_id 字符串；取不到时返回空串。
-     */
-    private extractSessionId(parsedBody: unknown): string {
-        if (!parsedBody || typeof parsedBody !== 'object') return '';
-        const metadata = (parsedBody as { metadata?: unknown }).metadata;
-        if (!metadata || typeof metadata !== 'object') return '';
-        const meta = metadata as Record<string, unknown>;
-        if (typeof meta.session_id === 'string' && meta.session_id) return meta.session_id;
-        if (typeof meta.user_id === 'string' && meta.user_id) {
-            const raw = meta.user_id.trim();
-            if (raw.startsWith('{')) {
-                try {
-                    const parsed = JSON.parse(raw) as { session_id?: unknown };
-                    if (typeof parsed.session_id === 'string' && parsed.session_id) {
-                        return parsed.session_id;
-                    }
-                } catch {
-                    // 落到原值兜底。
-                }
-            }
-            return raw;
-        }
-        return '';
-    }
-
-    /**
      * Handle one Messages request with correlated failure diagnostics while preserving search and task-flow boundaries.
      *
      * @param ctx 上游请求上下文。
@@ -122,14 +91,18 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
         }
 
         const rewrittenBody = this.rewriteAnthropicModel(rawBody, parsedBody, modelId);
-        const injectedBodyText = requiresNativeWebSearch(parsedBody) ? rewrittenBody : injectLlsTaskRequestBody(
-            rewrittenBody,
-            this.taskDeps,
-            { createTriggered: ctx.llsTaskCreateTriggered === true, modelName: modelId }
-        ).bodyText;
+        let injectedBodyText: string;
+        try {
+            injectedBodyText = !ctx.compactCommandTriggered && requiresNativeWebSearch(parsedBody) ? rewrittenBody : injectLlsTaskRequestBody(
+                rewrittenBody, this.taskDeps, { createTriggered: ctx.llsTaskCreateTriggered, compactCommandTriggered: ctx.compactCommandTriggered, modelName: modelId }
+            ).bodyText;
+        } catch (error) {
+            if (!(error instanceof InvalidMessagesRequest)) throw error;
+            return rejectInvalidConversion(ctx, getRequestUsageReporter(ctx, this.usageSink), error);
+        }
         // token 预算登记（在 Anthropic 形态下估算，不改写 body）
         try {
-            const sessionId = this.extractSessionId(parsedBody);
+            const sessionId = ctx.usageContext?.sessionId ?? readRequestSessionId(parsedBody);
             if (sessionId && !requiresNativeWebSearch(parsedBody)) {
                 this.tokenBudget?.beforeSend({
                     sessionId,
@@ -151,11 +124,12 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
             converted = convertAnthropicToOpenAIChat(anthropicBody, {
                 cacheMode: resolveModelCacheMode(provider, modelId),
                 reasoningMode,
-                reasoningEffort: ctx.reasoningEffort,
+                reasoningEffort: ctx.compactCommandTriggered ? undefined : ctx.reasoningEffort,
                 explicitCache,
                 cacheSessionId: explicitCache ? extractExplicitCacheSessionId(anthropicBody) : undefined
             });
         } catch (error) {
+            if (error instanceof InvalidMessagesRequest) return rejectInvalidConversion(ctx, getRequestUsageReporter(ctx, this.usageSink), error);
             if (!(error instanceof NativeWebSearchError)) throw error;
             ctx.outcome?.fail('upstream_inline_error', error.code, false, error.message);
             getRequestUsageReporter(ctx, this.usageSink).end('error');
@@ -244,8 +218,21 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
                 responseHeaders = upstreamRes.headers;
                 ctx.outcome?.headers(upstreamRes.statusCode, upstreamRes.headers['retry-after']);
                 const isStream = this.isEventStream(upstreamRes.headers['content-type']);
-                upstreamRes.once('aborted', () => { ctx.outcome?.fail('upstream_stream', 'ECONNRESET'); requestUsage.end('aborted'); finish(); });
-                upstreamRes.once('error', (err) => { ctx.outcome?.fail('upstream_stream', (err as NodeJS.ErrnoException).code, false, err.message); requestUsage.end('error'); finish(); });
+                // Buffered success and HTTP error bodies have no stream handler of their own.
+                if (!isStream || (upstreamRes.statusCode ?? 500) >= 400) {
+                    const failBody = (timeout: boolean) => {
+                        if (settled) return;
+                        errorMessage = timeout ? '上游响应体等待超时' : '上游响应体传输中断';
+                        ctx.outcome?.fail('upstream_stream', timeout ? 'body_idle_timeout' : 'ECONNRESET');
+                        requestUsage.end(timeout ? 'timeout' : 'aborted');
+                        if (!ctx.res.destroyed && !ctx.res.writableEnded) this.writeJsonError(ctx.res, timeout ? 504 : 502,
+                            {type:'error', error:{type:timeout ? 'timeout' : 'api_error', message:errorMessage}});
+                        finish();
+                    };
+                    upstreamRes.once('aborted', () => failBody(false));
+                    upstreamRes.once('error', () => failBody(false));
+                    upstreamRes.setTimeout(UPSTREAM_STREAM_IDLE_TIMEOUT_MS, () => { failBody(true); upstreamRes.destroy(); });
+                }
                 const chunks: Buffer[] = [];
                 if ((upstreamRes.statusCode ?? 500) >= 400) {
                     upstreamRes.on('data', (chunk: Buffer | string) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk))));
@@ -253,7 +240,7 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
                         const body = Buffer.concat(chunks).toString('utf-8');
                         upstreamResponseBody = body;
                         try { ctx.outcome?.json(JSON.parse(body)); } catch { /* HTTP 状态已记录。 */ }
-                        const error = buildAnthropicErrorFromUpstream(upstreamRes.statusCode ?? 500, body);
+                        const error = publicUpstreamHttpFailure(upstreamRes.statusCode ?? 500, body, relayDiagnosticSecrets(ctx));
                         responseBody = JSON.stringify(error);
                         this.writeJsonError(ctx.res, upstreamRes.statusCode ?? 500, error);
                         finish();
@@ -269,12 +256,6 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
                     const body = Buffer.concat(chunks).toString('utf-8');
                     upstreamResponseBody = body;
                     responseBody = this.handleJsonResponse(ctx, upstreamRes.statusCode ?? 200, upstreamRes.headers, body, reasoningMode);
-                    finish();
-                });
-                upstreamRes.on('error', (err) => {
-                    ctx.outcome?.fail('upstream_stream', (err as NodeJS.ErrnoException).code, false, err.message);
-                    errorMessage = err.message;
-                    this.writeStreamOrJsonError(ctx.res, isStream, 'api_error', `上游响应流中断：${err.message}`);
                     finish();
                 });
             });
@@ -331,11 +312,12 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
             ctx.outcome?.json(parsed);
             const converted = convertOpenAIChatJsonToAnthropic(parsed, reasoningMode, chatSearchQuery(ctx.parsedBody));
             const anthropicBody = JSON.stringify(converted.body);
-            const intercepted = this.taskDeps && !requiresNativeWebSearch(ctx.parsedBody)
+            const intercepted = this.taskDeps && !ctx.compactCommandTriggered && !requiresNativeWebSearch(ctx.parsedBody)
                 ? interceptAnthropicResponse(anthropicBody, 'application/json', this.toInterceptorDeps())
                 : { body: anthropicBody };
             // 在 Anthropic 转换完成后立即抽取 usage 并上报给 Chat UI。
             const usageReporter = getRequestUsageReporter(ctx, this.usageSink);
+            usageReporter.observeOpenAIUsage('chat')((parsed as {usage?: unknown} | null)?.usage);
             const finalBody = usageReporter.forwardJson(intercepted.body);
             ctx.res.statusCode = statusCode;
             this.copyResponseHeaders(ctx.res, headers, 'application/json; charset=utf-8');
@@ -343,7 +325,7 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
             return finalBody;
         } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
-            ctx.outcome?.fail('upstream_inline_error', err instanceof NativeWebSearchError ? err.code : 'invalid_json');
+            ctx.outcome?.fail('upstream_inline_error', err instanceof NativeWebSearchError ? err.code : err instanceof ChatInlineError ? 'inline_error' : 'invalid_json');
             getRequestUsageReporter(ctx, this.usageSink).end('error');
             const error = buildAnthropicErrorFromUpstream(502, message);
             this.writeJsonError(ctx.res, 502, error);
@@ -372,10 +354,9 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
         void upstreamBodyText;
         ctx.res.statusCode = upstreamRes.statusCode ?? 200;
         this.copyResponseHeaders(ctx.res, upstreamRes.headers, 'text/event-stream; charset=utf-8');
-        const converter = new OpenAIChatToAnthropicStreamConverter(reasoningMode, chatSearchQuery(ctx.parsedBody));
-        const interceptor = this.taskDeps && !requiresNativeWebSearch(ctx.parsedBody) ? new LlsTaskStreamingInterceptor(this.toInterceptorDeps()) : undefined;
-        // 每次响应独立的 usage 抽取器，吃下行 Anthropic SSE。
         const usageReporter = getRequestUsageReporter(ctx, this.usageSink);
+        const converter = new OpenAIChatToAnthropicStreamConverter(reasoningMode, chatSearchQuery(ctx.parsedBody), usageReporter.observeOpenAIUsage('chat'));
+        const interceptor = this.taskDeps && !ctx.compactCommandTriggered && !requiresNativeWebSearch(ctx.parsedBody) ? new LlsTaskStreamingInterceptor(this.toInterceptorDeps()) : undefined;
         const chunks: string[] = [];
         const decoder = new StringDecoder('utf8');
         let decoderEnded = false;
@@ -387,14 +368,28 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
             if (tail) ctx.outcome?.feed(tail);
             return converter.feed(tail) + converter.end();
         };
+        /** End a protocol failure without running the interceptor's success scheduling. */
+        const finishProtocolError = (converted: string, code: ChatStreamFailure): void => {
+            decoderEnded = true;
+            ctx.outcome?.fail(code === 'inline_error' ? 'upstream_inline_error' : 'upstream_stream', code);
+            const out = usageReporter.forwardStream(interceptor ? interceptor.feed(converted) : converted) + usageReporter.finishStream();
+            chunks.push(out);
+            usageReporter.end('error');
+            if (!ctx.res.destroyed && !ctx.res.writableEnded) ctx.res.end(out);
+            captureBody(chunks.join(''));
+            resolve();
+            upstreamRes.destroy();
+        };
         upstreamRes.setTimeout(UPSTREAM_STREAM_IDLE_TIMEOUT_MS, () => {
+            if (decoderEnded) return;
             const seconds = Math.round(UPSTREAM_STREAM_IDLE_TIMEOUT_MS / 1000);
             const message = sanitizeErrorMessage(`上游流式响应空闲超时（${seconds}s）`);
             ctx.outcome?.fail('upstream_stream', 'stream_idle_timeout');
             ctx.onUpstreamTimeout?.('stream_idle');
-            const out = usageReporter.forwardStream(finishConversion() + formatAnthropicSseError('timeout', message)) + usageReporter.finishStream();
+            finishConversion(); // Collect terminal diagnostics, but never forward a success tail on failure.
+            const out = usageReporter.forwardStream(formatAnthropicSseError('timeout', message)) + usageReporter.finishStream();
             chunks.push(out);
-            if (!ctx.res.writableEnded) {
+            if (!ctx.res.destroyed && !ctx.res.writableEnded) {
                 ctx.res.write(out);
                 ctx.res.end();
             }
@@ -408,16 +403,21 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
             const text = decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf-8'));
             ctx.outcome?.feed(text);
             const converted = converter.feed(text);
+            const failure = converter.getFailure();
+            if (failure) { finishProtocolError(converted, failure); return; }
             if (!converted) return;
             const out = usageReporter.forwardStream(interceptor ? interceptor.feed(converted) : converted);
             chunks.push(out);
-            ctx.res.write(out);
+            if (!ctx.res.destroyed && !ctx.res.writableEnded) ctx.res.write(out);
         });
         upstreamRes.on('end', () => {
+            if (decoderEnded) return;
             const tail = finishConversion();
+            const failure = converter.getFailure();
+            if (failure) { finishProtocolError(tail, failure); return; }
             const out = usageReporter.forwardStream(interceptor ? interceptor.feed(tail) + interceptor.end() : tail) + usageReporter.finishStream();
             chunks.push(out);
-            if (out) {
+            if (out && !ctx.res.destroyed && !ctx.res.writableEnded) {
                 ctx.res.write(out);
             }
             if (converter.getSearchFailure()) ctx.outcome?.fail('upstream_inline_error', 'unsupported_web_search');
@@ -427,11 +427,13 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
             resolve();
         });
         upstreamRes.on('error', (err) => {
-                    ctx.outcome?.fail('upstream_stream', (err as NodeJS.ErrnoException).code, false, err.message);
+            if (decoderEnded) return;
+            ctx.outcome?.fail('upstream_stream', (err as NodeJS.ErrnoException).code, false, err.message);
             const message = sanitizeErrorMessage(`上游响应流中断：${err.message}`);
-            const out = usageReporter.forwardStream(finishConversion() + formatAnthropicSseError('api_error', message)) + usageReporter.finishStream();
+            finishConversion(); // Collect terminal diagnostics, but never forward a success tail on failure.
+            const out = usageReporter.forwardStream(formatAnthropicSseError('api_error', message)) + usageReporter.finishStream();
             chunks.push(out);
-            if (!ctx.res.writableEnded) {
+            if (!ctx.res.destroyed && !ctx.res.writableEnded) {
                 ctx.res.write(out);
                 ctx.res.end();
             }
@@ -589,7 +591,7 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
     ): Promise<void> {
         if (!this.recorder) return;
         const entry = {
-            sessionId: ctx.usageContext?.sessionId,
+            requestId: ctx.usageContext?.requestId, sessionId: ctx.usageContext?.sessionId,
             providerId: ctx.provider.id,
             modelId: ctx.modelId,
             upstreamUrl,
@@ -605,7 +607,6 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
             endedAt: Date.now(),
             error
         };
-        await this.recorder.record(entry);
         await this.recorder.recordChatSnapshot(entry);
     }
 
@@ -636,7 +637,7 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
         void stage;
         void upstreamRequestHeaders;
         if (!this.recorder) return;
-        await this.recorder.recordChatSnapshot({ sessionId: ctx.usageContext?.sessionId, providerId: ctx.provider.id, modelId: ctx.modelId, upstreamUrl, method: 'POST', requestHeaders, requestBody, responseBody, upstreamRequestBody, upstreamResponseBody, responseStatus, responseHeaders, startedAt, endedAt: Date.now(), error });
+        await this.recorder.recordChatSnapshot({ requestId: ctx.usageContext?.requestId, sessionId: ctx.usageContext?.sessionId, providerId: ctx.provider.id, modelId: ctx.modelId, upstreamUrl, method: 'POST', requestHeaders, requestBody, responseBody, upstreamRequestBody, upstreamResponseBody, responseStatus, responseHeaders, startedAt, endedAt: Date.now(), error });
     }
 
     /**

@@ -20,6 +20,11 @@ export const CLAUDE_COMPACT_COMMAND = '/compact';
 /** 压缩在途标记的最长有效期，明显属于旧实例的标记立即复位。 */
 const COMPACTION_IN_FLIGHT_STALE_MS = 30 * 60_000;
 
+/** Preserve an explicit zero, but never promote absent or invalid usage to API evidence. */
+function budgetCount(value: unknown): number | undefined {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 /** 请求侧登记的入参。 */
 export interface BeforeSendInput {
     /** CLI session_id。 */
@@ -97,6 +102,9 @@ export class TokenBudgetService implements vscode.Disposable {
 
     /** 已加载标记。 */
     private loaded = false;
+    private loading?: Promise<void>;
+    private disposed = false;
+    private closing = false;
 
     /** usage 变更事件。 */
     private readonly usageEmitter = new vscode.EventEmitter<SessionUsage>();
@@ -131,10 +139,15 @@ export class TokenBudgetService implements vscode.Disposable {
      * @param sessionId CLI session_id。
      * @returns 是否成功启动压缩流程。
      */
-    public compactNow(sessionId: string): boolean {
+    public async compactNow(sessionId: string, stillCurrent: () => boolean = () => true): Promise<boolean> {
+        if (!sessionId || this.closing) return false;
+        if (!this.loaded) await this.ensureLoaded();
+        return !this.closing && stillCurrent() && this.startManualCompaction(sessionId);
+    }
+
+    /** Admit synchronously after load so two callers cannot both send a command for one session. */
+    private startManualCompaction(sessionId: string): boolean {
         Logger.info(`[tokenBudget] 手动压缩请求：session=${sessionId || '(none)'}`);
-        if (!sessionId) return false;
-        void this.ensureLoaded();
         const session = this.store.getSession(sessionId);
         if (!session) {
             Logger.warn(`[tokenBudget] 手动压缩失败：session=${sessionId} 不存在`);
@@ -160,10 +173,13 @@ export class TokenBudgetService implements vscode.Disposable {
      * @param options 等待配置。
      * @returns 压缩等待结果。
      */
-    public compactNowAndWait(sessionId: string, options: { timeoutMs: number }): Promise<CompactionWaitResult> {
+    public async compactNowAndWait(sessionId: string, options: { timeoutMs: number }): Promise<CompactionWaitResult> {
+        if (!sessionId || this.closing) return 'skipped';
+        if (!this.loaded) await this.ensureLoaded();
+        if (this.closing) return 'skipped';
         if (this.isCompactionInFlight(sessionId)) return this.waitForCompactionEvent(sessionId, options.timeoutMs);
         const waiting = this.waitForCompactionEvent(sessionId, options.timeoutMs);
-        if (!this.compactNow(sessionId)) {
+        if (!this.startManualCompaction(sessionId)) {
             this.compactionEmitter.fire({ kind: 'failed', sessionId, error: 'manual compact unavailable' });
             return Promise.resolve('skipped');
         }
@@ -179,8 +195,7 @@ export class TokenBudgetService implements vscode.Disposable {
      * @returns 压缩在途时返回 true。
      */
     public isCompactionInFlight(sessionId: string): boolean {
-        if (!sessionId) return false;
-        void this.ensureLoaded();
+        if (!sessionId || this.disposed) return false;
         const session = this.store.getSession(sessionId);
         if (!session || !session.compact.inProgress) return false;
         if (!this.activeCompactions.has(sessionId)) {
@@ -206,9 +221,10 @@ export class TokenBudgetService implements vscode.Disposable {
      * @param timeoutMs 最长等待毫秒数。
      * @returns 等待结果。
      */
-    public waitForCompactionSettled(sessionId: string, timeoutMs: number): Promise<CompactionWaitResult> {
+    public async waitForCompactionSettled(sessionId: string, timeoutMs: number, signal?: AbortSignal): Promise<CompactionWaitResult> {
+        signal?.throwIfAborted();
         if (!this.isCompactionInFlight(sessionId)) return Promise.resolve('skipped');
-        return this.waitForCompactionEvent(sessionId, timeoutMs);
+        return this.waitForCompactionEvent(sessionId, timeoutMs, signal);
     }
 
     /**
@@ -218,8 +234,8 @@ export class TokenBudgetService implements vscode.Disposable {
      * @param timeoutMs 超时毫秒数。
      * @returns 等待结果。
      */
-    private waitForCompactionEvent(sessionId: string, timeoutMs: number): Promise<CompactionWaitResult> {
-        return new Promise<CompactionWaitResult>((resolve) => {
+    private waitForCompactionEvent(sessionId: string, timeoutMs: number, signal?: AbortSignal): Promise<CompactionWaitResult> {
+        return new Promise<CompactionWaitResult>((resolve, reject) => {
             let settled = false;
             let subscription: vscode.Disposable | undefined;
             const finish = (result: CompactionWaitResult) => {
@@ -227,14 +243,18 @@ export class TokenBudgetService implements vscode.Disposable {
                 settled = true;
                 clearTimeout(timer);
                 subscription?.dispose();
-                resolve(result);
+                signal?.removeEventListener('abort', onAbort);
+                if (signal?.aborted) reject(signal.reason); else resolve(result);
             };
+            const onAbort = () => finish('skipped');
             const timer = setTimeout(() => finish('timeout'), Math.max(1, timeoutMs));
             subscription = this.onCompactionStateChanged((state) => {
                 if (state.sessionId !== sessionId) return;
                 if (state.kind === 'finished') finish('success');
                 if (state.kind === 'failed') finish('failed');
             });
+            signal?.addEventListener('abort', onAbort, {once:true});
+            if (signal?.aborted) onAbort();
         });
     }
 
@@ -248,7 +268,7 @@ export class TokenBudgetService implements vscode.Disposable {
      */
     public noteExternalCompaction(sessionId: string): void {
         if (!sessionId) return;
-        void this.ensureLoaded();
+        if (this.deferUntilLoaded(() => this.noteExternalCompaction(sessionId))) return;
         const session = this.store.getSession(sessionId) || this.ensureMainCompactionSession(sessionId);
         if (!session) return;
         if (this.startedCompactions.has(sessionId)) return;
@@ -265,7 +285,7 @@ export class TokenBudgetService implements vscode.Disposable {
      */
     public finishNativeCompaction(sessionId: string, success: boolean, error?: string): void {
         if (!sessionId) return;
-        void this.ensureLoaded();
+        if (this.deferUntilLoaded(() => this.finishNativeCompaction(sessionId, success, error))) return;
         const session = this.store.getSession(sessionId);
         if (!session || !this.activeCompactions.delete(sessionId)) return;
         this.startedCompactions.delete(sessionId);
@@ -308,7 +328,7 @@ export class TokenBudgetService implements vscode.Disposable {
      */
     public updateCliUsage(sessionId: string, contextLimit?: number, outputTokens?: number): void {
         if (!sessionId) return;
-        void this.ensureLoaded();
+        if (this.deferUntilLoaded(() => this.updateCliUsage(sessionId, contextLimit, outputTokens))) return;
         const session = this.store.getSession(sessionId);
         if (!session) return;
         if (typeof contextLimit === 'number' && Number.isFinite(contextLimit) && contextLimit > 0) {
@@ -343,8 +363,7 @@ export class TokenBudgetService implements vscode.Disposable {
      * @param input 入参。
      */
     public beforeSend(input: BeforeSendInput): void {
-        void this.ensureLoaded();
-        if (!input.sessionId) return;
+        if (!input.sessionId || this.deferUntilLoaded(() => this.beforeSend(input))) return;
         try {
             if (input.compactCommandTriggered) {
                 // 摘要模型的容量和大输入只写独立历史，不污染主会话窗口或计量。
@@ -384,20 +403,31 @@ export class TokenBudgetService implements vscode.Disposable {
      * @param input 入参。
      */
     public afterRecv(input: AfterRecvInput): void {
-        void this.ensureLoaded();
-        if (!input.sessionId || input.compactCommandTriggered) return;
+        if (!input.sessionId || input.compactCommandTriggered || this.deferUntilLoaded(() => this.afterRecv(input))) return;
         try {
-            const session = this.ensureSession(input.sessionId, input.providerId, input.modelId);
-            this.applyUsage(session, input.usage);
-            this.store.saveSession(session);
+            const inputTokens = budgetCount(input.usage.inputTokens);
+            const outputTokens = budgetCount(input.usage.outputTokens);
+            const cacheRead = budgetCount(input.usage.cacheReadInputTokens);
+            const cacheWrite = budgetCount(input.usage.cacheCreationInputTokens);
+            if ([inputTokens, outputTokens, cacheRead, cacheWrite].every(value => value === undefined)) return;
+            // An output/cache-only report cannot replace a complete input snapshot. Never combine rounds.
+            const session = inputTokens === undefined ? this.store.getSession(input.sessionId)
+                : this.ensureSession(input.sessionId, input.providerId, input.modelId);
+            if (!session) return;
+            if (inputTokens !== undefined) {
+                session.current = {
+                    inputTokens, outputTokens: outputTokens ?? 0,
+                    cacheReadInputTokens: cacheRead ?? 0, cacheCreationInputTokens: cacheWrite ?? 0,
+                    totalInputForBudget: inputTokens + (cacheRead ?? 0) + (cacheWrite ?? 0)
+                };
+                session.lastSource = 'api';
+                this.store.saveSession(session);
+            }
+            // History records what this response supplied, not the displayed estimate/previous snapshot.
             this.appendHistory(session.sessionId, {
-                ts: new Date().toISOString(),
-                phase: 'response',
-                source: 'api',
-                inputTokens: session.current.inputTokens,
-                outputTokens: session.current.outputTokens
+                ts: new Date().toISOString(), phase: 'response', source: 'api', inputTokens, outputTokens
             });
-            this.usageEmitter.fire(session);
+            if (inputTokens !== undefined) this.usageEmitter.fire(session);
         } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
             Logger.warn(`[tokenBudget] afterRecv 异常：${message}`);
@@ -408,42 +438,16 @@ export class TokenBudgetService implements vscode.Disposable {
      * Disposable 接口实现：清场并 flush 落盘。
      */
     public async dispose(): Promise<void> {
-        this.usageEmitter.dispose();
-        this.compactionEmitter.dispose();
-        await this.store.dispose();
-    }
-
-    /**
-     * 把 UsageReport 应用到 session.current（覆盖式）。
-     *
-     * @param session 当前会话桶。
-     * @param usage   归一化后的 UsageReport。
-     */
-    private applyUsage(session: SessionUsage, usage: UsageReport): void {
-        // 有些 OpenAI-compatible 上游会返回 usage.input_tokens=0（日志里已出现），
-        // 这不是有效统计值。此时只保留本轮 beforeSend estimator 的 inputTokens；其余
-        // 字段必须按本次响应原子覆盖，避免上一轮 cache-write 串入当前快照。
-        if (typeof usage.inputTokens === 'number' && usage.inputTokens > 0) {
-            session.current.inputTokens = usage.inputTokens;
+        this.closing = true; // Invalidate manual commands immediately, but drain usage events already admitted.
+        try { if (this.loading) await this.loading; }
+        finally {
+            if (!this.disposed) {
+                this.disposed = true;
+                this.usageEmitter.dispose();
+                this.compactionEmitter.dispose();
+            }
+            await this.store.dispose();
         }
-        session.current.outputTokens = typeof usage.outputTokens === 'number' && usage.outputTokens >= 0
-            ? usage.outputTokens
-            : 0;
-        session.current.cacheCreationInputTokens =
-            typeof usage.cacheCreationInputTokens === 'number' && usage.cacheCreationInputTokens >= 0
-                ? usage.cacheCreationInputTokens
-                : 0;
-        session.current.cacheReadInputTokens =
-            typeof usage.cacheReadInputTokens === 'number' && usage.cacheReadInputTokens >= 0
-                ? usage.cacheReadInputTokens
-                : 0;
-        // Anthropic 将当前输入拆成普通输入、缓存写入和缓存读取三部分；三者都占用
-        // 当前上下文窗口，因此计量条必须全部计入。
-        session.current.totalInputForBudget =
-            session.current.inputTokens
-            + session.current.cacheCreationInputTokens
-            + session.current.cacheReadInputTokens;
-        session.lastSource = usage.inputTokens && usage.inputTokens > 0 ? 'api' : session.lastSource;
     }
 
     /**
@@ -614,17 +618,18 @@ export class TokenBudgetService implements vscode.Disposable {
         }
     }
 
-    /**
-     * 首次按需加载持久化文件。
-     */
-    private async ensureLoaded(): Promise<void> {
-        if (this.loaded) return;
-        this.loaded = true;
-        try {
-            await this.store.load();
-        } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            Logger.warn(`[tokenBudget] 加载持久化文件失败：${message}`);
-        }
+    /** Resolve only after disk has been read; on failure the next operation can try again. */
+    private ensureLoaded(): Promise<void> {
+        if (this.loaded) return Promise.resolve();
+        return this.loading ??= this.store.load().then(() => { this.loaded = true; })
+            .finally(() => { this.loading = undefined; });
+    }
+
+    /** Cold callbacks are applied in admission order after a successful read. Warm callbacks remain synchronous. */
+    private deferUntilLoaded(action: () => void): boolean {
+        if (this.disposed) return true;
+        if (this.loaded) return false;
+        void this.ensureLoaded().then(action).catch(() => Logger.warn('[tokenBudget] 预算计数读取失败，本次事件未保存。'));
+        return true;
     }
 }

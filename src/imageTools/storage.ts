@@ -4,7 +4,8 @@ import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ImageError } from './types';
-import { imageStorageFailure } from './errorDetail';
+import { OwnedFileLock, LockOwnershipError } from '../sharedFiles/ownedFileLock';
+import { imageStorageFailure, parseImageErrorDetail } from './errorDetail';
 
 /** Resolve a trusted root and reject every symlink component beneath it; read-only calls never mkdir. */
 export async function safeDirectory(root: string, parts: string[], create: boolean): Promise<string> {
@@ -20,9 +21,16 @@ export async function safeDirectory(root: string, parts: string[], create: boole
 }
 /** Reject symlinks/nonregular files and read with a bounded allocation. */
 export async function readJson(file: string, max = 1024 * 1024): Promise<unknown> {
+    const bytes = await readImageConfigBytes(file, max);
+    try { return JSON.parse(bytes.toString('utf8')); }
+    catch { throw imageStorageFailure('read-json', 'INVALID_JSON'); }
+}
+
+/** Read bounded, unchanged regular-file bytes for parsing or a private recovery backup; never follow a leaf symlink. */
+export async function readImageConfigBytes(file: string, max = 1024 * 1024): Promise<Buffer> {
     const before = await fs.lstat(file);
     if (before.isSymbolicLink() || !before.isFile() || before.size > max) throw imageStorageFailure('read-json', 'UNSAFE_FILE');
-    const handle = await fs.open(file, 'r');
+    const handle = await fs.open(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
     try {
         const bytes = Buffer.alloc(max + 1); let bytesRead = 0;
         const stat = await handle.stat();
@@ -32,8 +40,10 @@ export async function readJson(file: string, max = 1024 * 1024): Promise<unknown
             if (!chunk.bytesRead) break; bytesRead += chunk.bytesRead;
         }
         if (bytesRead > max) throw imageStorageFailure('read-json', 'UNSAFE_FILE');
-        try { return JSON.parse(bytes.subarray(0, bytesRead).toString('utf8')); }
-        catch { throw imageStorageFailure('read-json', 'INVALID_JSON'); }
+        const after = await handle.stat(), at = await fs.lstat(file);
+        if (!stat.isFile() || !at.isFile() || bytesRead !== stat.size || after.size !== stat.size || after.ctimeMs !== stat.ctimeMs ||
+            after.mtimeMs !== stat.mtimeMs || at.dev !== stat.dev || at.ino !== stat.ino) throw imageStorageFailure('read-json', 'FILE_CHANGED');
+        return bytes.subarray(0, bytesRead);
     } finally { await handle.close(); }
 }
 /**
@@ -74,29 +84,23 @@ export async function writeJson(file: string, value: unknown, exclusive = false)
         if (exclusive) await fs.link(temporary, file); else await replaceImageJson(temporary, file);
     } finally { await fs.unlink(temporary).catch(() => {}); }
 }
-/** Exclusive ownership. Stale locks are not stolen because PID reuse cannot prove ownership. */
+/** Image configuration lock with the same ownership checks as installer and artifact writers. */
 export class ImageFileLock {
-    private token = randomUUID();
-    private owned = false;
-    /** The caller supplies a path in an already validated directory. */
-    public constructor(private readonly file: string) {}
-    /** Acquire a single-writer lock without waiting or taking over an existing owner. */
-    public async acquire(): Promise<void> {
-        let handle;
-        try { handle = await fs.open(this.file, 'wx', 0o600); }
-        catch { throw new ImageError('IMAGE_STORAGE_LOCKED'); }
-        try { await handle.writeFile(JSON.stringify({ token: this.token, pid: process.pid, createdAt: Date.now() })); this.owned = true; }
-        catch (error) { await fs.unlink(this.file).catch(() => {}); throw error; }
-        finally { await handle.close(); }
+    private readonly lock: OwnedFileLock;
+    /** @param file Lock path in the already validated image configuration directory. */
+    public constructor(file: string) { this.lock = new OwnedFileLock(file); }
+    /** Preserve the public image error code and supply bounded, actionable recovery guidance. */
+    private async run(action: () => Promise<void>): Promise<void> {
+        try { await action(); }
+        catch (error) {
+            if (!(error instanceof LockOwnershipError)) throw error;
+            throw new ImageError('IMAGE_STORAGE_LOCKED', undefined, parseImageErrorDetail({stage:'checkpoint', reason:'LOCK_RETAINED'}));
+        }
     }
-    /** Validate ownership immediately before each state mutation. */
-    public async check(): Promise<void> {
-        const value = await readJson(this.file) as { token?: string };
-        if (!this.owned || value.token !== this.token) throw new ImageError('IMAGE_STORAGE_LOCKED');
-    }
-    /** Release only our own lock, leaving foreign or damaged locks visible for recovery. */
-    public async release(): Promise<void> {
-        if (!this.owned) return;
-        await this.check(); await fs.unlink(this.file); this.owned = false;
-    }
+    /** Acquire once; never take over an unidentified owner. */
+    public acquire(): Promise<void> { return this.run(() => this.lock.acquire()); }
+    /** Check this acquisition before publishing configuration. */
+    public check(): Promise<void> { return this.run(() => this.lock.check()); }
+    /** Release this acquisition only; concurrent and repeated releases are safe. */
+    public release(): Promise<void> { return this.run(() => this.lock.release()); }
 }

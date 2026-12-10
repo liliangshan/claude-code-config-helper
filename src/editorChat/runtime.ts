@@ -4,6 +4,7 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { randomUUID } from 'node:crypto';
+import { parseAskUserQuestions } from '../chat/askUserQuestion';
 import { isSelectableModel } from '../chatRuntime/modelSelection';
 import type { ConfigManager } from '../configManager';
 import { COMMANDS } from '../constants';
@@ -11,8 +12,8 @@ import { CliProcess } from '../chat/cli/cliProcess';
 import { StreamJsonCliAdapter, type ParsedCliEvent } from '../chat/cli/cliAdapter';
 import { ChatCliConfigService } from '../chat/cli/cliConfig';
 import type { ChatMessage, ChatSegment, ExtensionToWebview, WebviewToExtension } from '../chat/protocol';
-import { buildNativeCompactionPolicy, NATIVE_COMPACTION_ENV_KEYS } from '../nativeCompactionPolicy';
-import { probeCliVersion } from '../chat/cli/nativeCompactionProbe';
+import { buildNativeCompactionPolicy, NATIVE_COMPACTION_ENV_KEYS, resolveContextWindow } from '../nativeCompactionPolicy';
+import { probeCliVersion, probeNativeCompactionConflicts } from '../chat/cli/nativeCompactionProbe';
 import { LlsTaskService } from '../llsTask/service';
 import { TaskFlowStore } from '../llsTask/store';
 import { openTaskFlowMenu } from '../llsTask/menu';
@@ -28,6 +29,7 @@ import { BrowserToolHost } from '../browserTools/browserToolHost';
 import { isBuiltinBrowserPermissionTool } from '../browserTools/tools';
 import { DiagnosticsHost } from '../vscodeTools/diagnosticsHost';
 import { HttpToolHost } from '../httpTools/httpHost';
+import type { CliWriteObserver } from '../chat/cli/types';
 import { WakeupStore } from '../wakeupTools/wakeupStore';
 import { WakeupScheduler } from '../wakeupTools/wakeupScheduler';
 import { WakeupHost } from '../wakeupTools/wakeupHost';
@@ -54,6 +56,11 @@ export interface IndependentChatHost {
     webview: Pick<vscode.Webview, 'postMessage'>;
 }
 
+/** Only these effective settings are passed to the CLI at spawn. UI and per-request relay knobs are hot. */
+function cliSettingsKey({normalModel, permissionMode, autoCompactEnabled}: EditorSettings): string {
+    return JSON.stringify({normalModel, permissionMode, autoCompactEnabled});
+}
+
 /** Each runtime owns its complete lifecycle; no selected-window global is consulted. */
 export class EditorChatRuntime {
     public readonly panelInstanceId = randomUUID();
@@ -62,6 +69,8 @@ export class EditorChatRuntime {
     private generation = 0;
     private closed = false;
     private closePromise?: Promise<void>;
+    /** Once the owned child has exited and finalizers have run, only the store release may be retried. */
+    private closeFinalized = false;
     private busy = false;
     private composerRunId = '';
     private stoppedRemoteTarget?: string;
@@ -78,11 +87,12 @@ export class EditorChatRuntime {
     private overrideCliPath?: string;
     private applied = '';
     private appliedImageEnvironment = '';
+    private appliedListenerGeneration = -1;
     private latestUsage?: RequestUsageSummary;
     private starting?: Promise<void>;
     private restarting = false;
     private continuationTimer?: NodeJS.Timeout;
-    private readonly permissions = new Map<string, unknown>();
+    private readonly permissions = new Map<string, {input:unknown; viewId:string; adapter:StreamJsonCliAdapter; generation:number; target:string; unblock?:()=>void}>();
     private readonly background = new Set<string>();
     /** Shells explicitly launched in the background, identified by their paired CLI launch receipts. */
     private readonly detachedShells = new Set<string>();
@@ -106,7 +116,7 @@ export class EditorChatRuntime {
     private readonly imageReceipts?: ImageResultReceipts;
     private imageResultSending = false;
     private readonly wakeupHost: WakeupHost;
-    private readonly wakeupQueue: string[] = [];
+    private readonly wakeupQueue: { run: () => Promise<void>; discard: () => void }[] = [];
     private readonly checkpoint = setInterval(() => {
         if (this.closed || !this.busy || this.checkpointPending) return;
         this.checkpointPending = true;
@@ -115,7 +125,8 @@ export class EditorChatRuntime {
     }, 5000);
     private releaseRemoteRuntime?: () => void;
     private remoteCommand?: string;
-    private remotePermissionWait = false;
+    /** Permissions awaiting a native decision; callbacks from a retired generation cannot release a new request. */
+    private readonly permissionWaiters = new Set<symbol>();
     public remoteOutcome: { commandId: string; status: 'succeeded' | 'failed' | 'cancelled' | 'unknown'; text: string; finalReply?: string } | undefined;
     private readonly notificationRuns = new RunNotifications();
     private sendInProgress = false;
@@ -131,14 +142,20 @@ export class EditorChatRuntime {
         const context = getExtensionContext(); if (context) this.imageReceipts = new ImageResultReceipts(context.workspaceState);
         this.imageSubscription = attachImageView(this.data.conversationId, {
             scope: () => this.imageTaskScope(), post: message => this.post(message), delivered: (scope, task) => this.imageReceipts?.has(scope, task) ?? false,
+            readyForResult: () => !!this.imageReceipts && !this.imageResultSending && !this.imageDeliveryBusy(),
             complete: (scope, task) => this.appendImageResult(scope, task), refreshCli: () => this.refreshImageToolsCli()
         });
         this.opener = new EditorAutoOpener(() => [{ uri: vscode.Uri.file(data.cwd), name: path.basename(data.cwd), index: 0 }], () => !this.closed && data.settings.codePreviewEnabled);
         this.service = new LlsTaskService(manager, new TaskFlowStore(path.join(data.cwd, '.LLSOAI/editor-sessions', data.conversationId, 'task-flow.json')));
         this.wakeupStore = new WakeupStore(path.join(data.cwd, '.LLSOAI/editor-sessions', data.conversationId, 'wakeups.json'));
-        this.wakeups = new WakeupScheduler(this.wakeupStore, async job => {
+        this.wakeups = new WakeupScheduler(this.wakeupStore, async (job, observe) => {
             if (this.closed) return;
-            if (this.busy) this.wakeupQueue.push(job.prompt); else await this.send(job.prompt);
+            const send = () => this.send(job.prompt, undefined, false, undefined, observe);
+            if (!this.busy) return send();
+            // A queue admission is not a CLI write. Settle only on actual delivery or explicit discard.
+            await new Promise<void>((resolve, reject) => this.wakeupQueue.push({
+                run: () => send().then(resolve, reject), discard: resolve
+            }));
         });
         this.wakeupHost = new WakeupHost(this.wakeups);
         this.continuation = new EditorContinuation(this.service);
@@ -149,16 +166,27 @@ export class EditorChatRuntime {
         this.recovery = new RequestRecoveryController({ now: Date.now, setTimer: (fn, delay) => setTimeout(fn, delay), clearTimer: timer => clearTimeout(timer as NodeJS.Timeout),
             notify: state => this.post({ type: 'request/recovery', state }),
             recover: async (context, signal) => {
-                if (this.closed || signal.aborted || this.busy || this.background.size) throw new Error('Editor not safe to recover');
+                if (this.closed || signal.aborted || this.busy || this.background.size || this.remoteWaitingApproval()) throw new Error('Editor not safe to recover');
                 await this.stopProcess(); await this.ensureCli(); if (this.closed || signal.aborted) return;
                 this.recoveryIdentity = context;
                 this.busy = true; this.turnFinished = false; this.turnFailed = false; this.relay.active = true;
                 this.assistant = { id: randomUUID(), role: 'assistant', createdAt: Date.now(), segments: [], pending: true };
                 this.data.messages.push(this.assistant); this.post({ type: 'message/append', message: this.assistant });
                 this.post({ type: 'chat/running', running: true });
-                this.data.lastRunState = 'running'; await this.persist();
-                if (this.closed || signal.aborted) return;
-                await this.adapter!.sendUserMessage(context.deliveryState === 'not_sent' ? context.originalPrompt : 'Continue the interrupted request using existing tool results. Do not repeat completed operations.');
+                const pendingReply = this.assistant;
+                try {
+                    this.data.lastRunState = 'running'; await this.persist();
+                    if (this.closed || signal.aborted) return;
+                    await this.adapter!.sendUserMessage(context.deliveryState === 'not_sent' ? context.originalPrompt : 'Continue the interrupted request using existing tool results. Do not repeat completed operations.');
+                } catch (error) {
+                    if (!this.closed && this.assistant === pendingReply) {
+                        this.turnFailed = true; this.busy = false; this.data.lastRunState = 'interrupted'; pendingReply.pending = false;
+                        this.post({type:'message/patch',id:pendingReply.id,segments:[],pending:false});
+                        this.post({type:'chat/running',running:false}); this.notificationRuns.unknown();
+                        await this.persist().catch(() => {});
+                    }
+                    throw error;
+                }
             } });
         this.relay.onRequest = id => { if (this.recoveryIdentity) { this.requestIdentities.set(id, this.recoveryIdentity); this.recovery.onRelayRequestStarted(this.recoveryIdentity, id); } };
         this.relay.onOutcome = outcome => {
@@ -170,7 +198,7 @@ export class EditorChatRuntime {
                 this.post({ type: 'compaction/failed', sessionId: this.data.cliSessionId ?? '', error: 'Dedicated compaction model failed; automatic retry is disabled.' }); return;
             }
             const id = outcome.context?.requestId; const identity = id && this.requestIdentities.get(id); if (!id || !identity) return;
-            this.requestIdentities.delete(id); this.recovery.onRelayRequestFinished(identity, id, outcome.status === 'error' ? { status: outcome.upstreamStatus ?? outcome.mappedStatus, code: outcome.code, stage: outcome.stage, retryAfter: outcome.retryAfter } : undefined);
+            this.requestIdentities.delete(id); this.recovery.onRelayRequestFinished(identity, id, outcome.status === 'error' ? { status: outcome.upstreamStatus ?? outcome.mappedStatus, code: outcome.code, stage: outcome.stage, retryAfter: outcome.retryAfter, ...(outcome.retryable === false ? { retryable: false } : {}) } : undefined);
         };
         this.relay.toolHandler = async (bridge, name, args, requestId, signal) => {
             if (this.closed) throw new Error('Editor closed');
@@ -268,9 +296,9 @@ export class EditorChatRuntime {
         notifyRemoteChange();
     }
     /** Choose workflow model without mutating the saved normal model or sidebar. */
-    private currentSettings(): EditorSettings {
-        return { ...this.data.settings, normalModel: !this.flowPaused && this.service.hasActiveWorkflow() && !this.service.isWorkflowCompleted() && this.data.settings.taskFlowModel
-            ? this.data.settings.taskFlowModel : this.data.settings.normalModel };
+    private currentSettings(settings = this.data.settings): EditorSettings {
+        return { ...settings, normalModel: !this.flowPaused && this.service.hasActiveWorkflow() && !this.service.isWorkflowCompleted() && settings.taskFlowModel
+            ? settings.taskFlowModel : settings.normalModel };
     }
     /** Create or resume this conversation's CLI; only the update coordinator may bypass the update gate. */
     private async ensureCli(forCliUpdate = false): Promise<void> {
@@ -288,47 +316,35 @@ export class EditorChatRuntime {
     private async startCli(forCliUpdate = false, stillCurrent?: () => boolean): Promise<void> {
         if (this.closed || this.busy) return;
         const sendEpoch = this.sendEpoch;
-        const settings = this.currentSettings(); const signature = JSON.stringify(settings);
+        const settings = this.currentSettings(); const signature = cliSettingsKey(settings);
         const imageEnv = await imageToolEnvironment();
         if (this.closed || this.busy || sendEpoch !== this.sendEpoch) return;
         const imageSignature = JSON.stringify(imageEnv);
-        if (!stillCurrent && this.cli?.isRunning() && this.applied === signature && this.appliedImageEnvironment === imageSignature) return;
+        if (!stillCurrent && this.cli?.isRunning() && this.applied === signature && this.appliedImageEnvironment === imageSignature && this.appliedListenerGeneration === this.relay.listenerGeneration) return;
         const claimedSession = this.data.cliSessionId;
         if (claimedSession) {
             const { routes } = await import('../chatRuntime/routeState');
             if (Object.values(routes).some(route => route.sessionId === claimedSession && route.process?.isRunning())) throw new Error('CLI session already active in sidebar');
         }
-        const base = new ChatCliConfigService(this.manager).getConfig(this.data.cwd);
-        if (this.overrideCliPath) base.cliPath = this.overrideCliPath;
-        if (!base.cliPath || !settings.normalModel) throw new Error('请先在主区配置 CLI 和模型');
-        if (this.data.cliSessionId && this.data.cliConfigDir && this.data.cliConfigDir !== (base.cliEnv.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'))) throw new Error('CLI history directory changed; choose the original configuration before resuming');
-        this.data.cliConfigDir = base.cliEnv.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
-        const slash = settings.normalModel.indexOf('/');
-        const model = this.manager.getProviderModel(settings.normalModel.slice(0, slash), settings.normalModel.slice(slash + 1));
-        if (slash < 1 || !this.manager.isModelEnabled(model)) throw new Error('Saved model is unavailable');
+        const beforePrepare = this.generation;
+        const { base, configuredArgs, native, env } = await this.prepareCliSettings(settings);
+        if (this.closed || this.busy || sendEpoch !== this.sendEpoch || this.generation !== beforePrepare) return;
         if (stillCurrent && !stillCurrent()) throw new Error('STALE_TARGET');
         const generationBeforeStop = this.generation;
         await this.stopProcess(); if (this.closed || sendEpoch !== this.sendEpoch || this.generation !== generationBeforeStop + 1) return;
-        const providerConfig = this.manager.getProvider(settings.normalModel.slice(0, slash));
-        if (!providerConfig || providerConfig.enabled === false) throw new Error('Saved provider unavailable');
-        const configuredArgs = base.cliArgs;
-        if (configuredArgs.some(arg => /^(--resume|--continue|--session-id|--fork-session|--model|--mcp-config|--permission-mode|--dangerously-skip-permissions)(=|$)/.test(arg))) {
-            throw new Error('Custom CLI arguments override session identity/model/permissions. Remove conflicting arguments before opening independent editors.');
-        }
-        const inherited = { ...process.env, ...base.cliEnv };
-        const version = await probeCliVersion(base.cliPath, { cwd: this.data.cwd, env: inherited });
-        if (this.closed || sendEpoch !== this.sendEpoch) return;
-        const native = buildNativeCompactionPolicy(model?.modelId ?? '', model?.contextLength, settings.autoCompactEnabled, inherited, [], version);
-        const env: Record<string, string> = {};
-        for (const key of NATIVE_COMPACTION_ENV_KEYS) if (inherited[key] !== undefined) env[key] = inherited[key]!;
-        Object.assign(env, native.env);
-        if (settings.autoCompactEnabled && native.policy.status !== 'managed') throw new Error(`Auto compact unavailable: ${native.policy.unsupportedReason ?? native.policy.conflicts.join(',')}`);
+        this.data.cliConfigDir = base.cliEnv.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
         const cli = new CliProcess(); const adapter = new StreamJsonCliAdapter(cli,undefined,event=>{if (!this.closed && this.adapter===adapter) require('../remoteWorkspace/entry').captureArtifact(this,event);}); const generation = ++this.generation;
         this.cli = cli; this.adapter = adapter;
-        adapter.onParsedEvent(event => this.queueEvent(async () => { if (generation === this.generation) await this.onEvent(event); }));
+        adapter.onParsedEvent(event => {
+            const deliver = async () => { if (!this.closed && this.adapter === adapter && generation === this.generation) await this.onEvent(event); };
+            if (event.type === 'tool/permissionRequest') {
+                // Observe preceding init events, but never hold output, shutdown, or history checkpoints behind a native dialog.
+                void this.events.then(deliver).catch(() => { if (!this.closed && this.adapter === adapter) this.post({type:'toast',level:'error',text:'无法处理工具授权请求。'}); });
+            } else this.queueEvent(deliver);
+        });
         cli.onExit(() => {
             if (this.closed || generation !== this.generation) return;
-            this.relay.abort(); this.httpTools.abort(); this.permissions.clear(); clearQuestions(this);
+            this.relay.abort(); this.httpTools.abort(); this.clearPermissionWaits();
             if (this.busy) this.queueEvent(async () => {
                 if (this.closed || generation !== this.generation) return;
                 this.busy = false; this.flowPaused = true; this.data.lastRunState = 'interrupted';
@@ -337,7 +353,9 @@ export class EditorChatRuntime {
                 this.post({ type: 'chat/running', running: false }); this.post({ type: 'toast', level: 'error', text: 'CLI 已退出；检查副作用后手动重试。' }); await this.persist();
             });
         });
+        const listenerGeneration = this.relay.listenerGeneration;
         const url = this.relay.configure(settings);
+        this.relay.updateRequestSettings(this.data.settings);
         this.relay.sessionId = this.data.cliSessionId ?? this.data.conversationId;
         // Legacy builtin bridges target the sidebar. Never inject them into an independent editor.
         const mcpServers = Object.fromEntries(Object.entries(base.mcpServers ?? {}).filter(([name]) => !['llsccaiBrowser', 'llsccaiVscode', 'llsccaiWakeup', 'llsccaiImage', 'llsccaiHttp', 'llsccaiWorkspace'].includes(name)));
@@ -360,13 +378,44 @@ export class EditorChatRuntime {
             throw error;
         }
         if (this.closed || sendEpoch !== this.sendEpoch) { await cli.stop(); return; }
-        this.applied = signature; this.appliedImageEnvironment = imageSignature;
+        this.applied = signature; this.appliedImageEnvironment = imageSignature; this.appliedListenerGeneration = listenerGeneration;
         this.post({ type: 'autoCompact/current', enabled: settings.autoCompactEnabled, policy: native.policy });
         this.post({ type: 'cli/status', status: 'running' });
     }
+    /** Check model, CLI arguments and native compaction capability without stopping a CLI or changing a checkpoint. */
+    private async prepareCliSettings(settings: EditorSettings) {
+        const base = new ChatCliConfigService(this.manager).getConfig(this.data.cwd);
+        if (this.overrideCliPath) base.cliPath = this.overrideCliPath;
+        if (!base.cliPath || !settings.normalModel) throw new Error('请先在主区配置 CLI 和模型');
+        if (this.data.cliSessionId && this.data.cliConfigDir && this.data.cliConfigDir !== (base.cliEnv.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'))) throw new Error('CLI history directory changed; choose the original configuration before resuming');
+        const slash = settings.normalModel.indexOf('/');
+        const model = this.manager.getProviderModel(settings.normalModel.slice(0, slash), settings.normalModel.slice(slash + 1));
+        if (slash < 1 || !this.manager.isModelEnabled(model)) throw new Error('Saved model is unavailable');
+        const providerConfig = this.manager.getProvider(settings.normalModel.slice(0, slash));
+        if (!providerConfig || providerConfig.enabled === false) throw new Error('Saved provider unavailable');
+        const configuredArgs = base.cliArgs;
+        if (configuredArgs.some(arg => /^(--resume|--continue|--session-id|--fork-session|--model|--mcp-config|--permission-mode|--dangerously-skip-permissions)(=|$)/.test(arg))) {
+            throw new Error('Custom CLI arguments override session identity/model/permissions. Remove conflicting arguments before opening independent editors.');
+        }
+        const inherited = { ...process.env, ...base.cliEnv };
+        const modelId = model?.modelId ?? '';
+        const [version, conflicts] = await Promise.all([
+            probeCliVersion(base.cliPath, { cwd: this.data.cwd, env: inherited }),
+            settings.autoCompactEnabled
+                ? probeNativeCompactionConflicts(this.data.cwd, inherited, configuredArgs, resolveContextWindow(modelId, model?.contextLength).contextLimit)
+                : []
+        ]);
+        const native = buildNativeCompactionPolicy(modelId, model?.contextLength, settings.autoCompactEnabled, inherited, conflicts, version);
+        const env: Record<string, string> = {};
+        for (const key of NATIVE_COMPACTION_ENV_KEYS) if (inherited[key] !== undefined) env[key] = inherited[key]!;
+        Object.assign(env, native.env);
+        if (settings.autoCompactEnabled && native.policy.status !== 'managed') throw new Error(`Auto compact unavailable: ${native.policy.unsupportedReason ?? native.policy.conflicts.join(',')}`);
+        return {base, configuredArgs, native, env};
+    }
+
     /** Stop the owned generation and HTTP requests; retain process ownership if termination fails. */
     private async stopProcess(): Promise<void> {
-        this.generation++; this.relay.abort(); this.httpTools.abort(); this.permissions.clear(); clearQuestions(this);
+        this.generation++; this.relay.abort(); this.httpTools.abort(); this.clearPermissionWaits();
         this.adapter?.dispose(); this.adapter = undefined;
         const cli = this.cli;
         await cli?.stop();
@@ -431,18 +480,20 @@ export class EditorChatRuntime {
         if (recovery) { const { originalPrompt: _prompt, lastFailure: _failure, ...state } = recovery; this.post({ type: 'request/recovery', state }); }
         await this.pushSettings(); this.publishUsageBudget(); this.post({ type: 'chat/running', running: this.busy });
         this.post({ type: 'taskFlow/status', snapshot: this.service.getSnapshot() });
-        for (const [requestId, input] of this.permissions) {
-            this.post({ type: 'askUser/request', requestId, route: 'normal', questions: (input as { questions: import('../chat/protocol').AskUserQuestionItem[] }).questions });
+        for (const [id, pending] of this.permissions) if (this.questionIsCurrent(id, pending.viewId)) {
+            this.post({type:'askUser/request',requestId:pending.viewId,route:'normal',questions:parseAskUserQuestions(pending.input)});
         }
     }
     /** Publish only the current eligible models to the owning picker, without persisting settings or touching its CLI. */
     private pushModelChoices(): void {
         const models = this.manager.listProviders().flatMap(provider => provider.models
             .filter(model => isSelectableModel(provider, model))
-            .map(model => ({ providerId: provider.id, providerName: provider.name, modelId: model.modelId, displayName: model.displayName, selected: `${provider.id}/${model.modelId}` === this.data.settings.normalModel })));
+            .map(model => ({ providerId: provider.id, providerName: provider.name, modelId: model.modelId, displayName: model.displayName || model.modelId })));
         const s = this.data.settings;
+        /** Selection is per lane; identical model IDs at different providers are distinct. */
+        const optionsFor = (key: string) => models.map(model => ({...model, selected: `${model.providerId}/${model.modelId}` === key}));
         const split = (value: string) => { const index = value.indexOf('/'); return index > 0 ? { providerId: value.slice(0, index), modelId: value.slice(index + 1) } : null; };
-        this.post({ type: 'models/snapshot', normalModels: models, taskFlowModels: models, compactionModels: models,
+        this.post({ type: 'models/snapshot', normalModels: optionsFor(s.normalModel), taskFlowModels: optionsFor(s.taskFlowModel), compactionModels: optionsFor(s.compactionModel),
             currentNormal: split(s.normalModel), currentTaskFlow: { enabled: !!s.taskFlowModel, modelId: s.taskFlowModel }, currentCompaction: { enabled: !!s.compactionModel, modelId: s.compactionModel } });
     }
     /** Restore this conversation's selectable models and non-model controls on ready or explicit save. */
@@ -452,7 +503,7 @@ export class EditorChatRuntime {
         this.post({ type: 'permissionMode/current', mode: s.permissionMode });
         this.post({ type: 'reasoningEffort/current', effort: s.reasoningEffort }); this.post({ type: 'cacheTtl/current', ttl: s.cacheTtl });
         this.post({ type: 'subagents/current', enabled: s.subagentsEnabled });
-        this.post({ type: 'autoCompact/current', enabled: s.autoCompactEnabled, pending: this.busy && this.applied !== JSON.stringify(this.currentSettings()) });
+        this.post({ type: 'autoCompact/current', enabled: s.autoCompactEnabled, pending: this.busy && this.applied !== cliSettingsKey(this.currentSettings()) });
         this.post({ type: 'codePreview/current', enabled: s.codePreviewEnabled });
         this.post({ type: 'browser/autoApproveState', supported: false, enabled: false });
     }
@@ -464,11 +515,11 @@ export class EditorChatRuntime {
      * @param imageResult Optional completed image task delivered to this conversation.
      * @returns Completion after the message is displayed and sent to the owned CLI.
      */
-    public async send(text: string, attachments?: import('../chat/protocol').ChatComposerAttachment[], continuation = false, imageResult?: { scope: ImageScope; task: ImageTask }): Promise<void> {
-        await this.submitOwned(text, attachments, continuation, imageResult);
+    public async send(text: string, attachments?: import('../chat/protocol').ChatComposerAttachment[], continuation = false, imageResult?: { scope: ImageScope; task: ImageTask }, observe?: CliWriteObserver): Promise<void> {
+        await this.submitOwned(text, attachments, continuation, imageResult, undefined, undefined, observe);
     }
     /** Admit one send, fence all asynchronous stages by cancellation and restore unsent UI state on failure. */
-    private async submitOwned(text: string, attachments?: import('../chat/protocol').ChatComposerAttachment[], continuation = false, imageResult?: { scope: ImageScope; task: ImageTask }, remoteCommandId?: string, stillAuthorized?: () => boolean): Promise<void> {
+    private async submitOwned(text: string, attachments?: import('../chat/protocol').ChatComposerAttachment[], continuation = false, imageResult?: { scope: ImageScope; task: ImageTask }, remoteCommandId?: string, stillAuthorized?: () => boolean, observe?: CliWriteObserver): Promise<void> {
         if (this.sendInProgress || this.cancelling || this.busy || this.closed || this.restarting) throw new Error('Conversation send already in progress');
         const epoch = this.sendEpoch, draftRevision = this.draftRevision;
         this.sendAttempted = false;
@@ -479,7 +530,7 @@ export class EditorChatRuntime {
             else if (this.initializationRequested && !this.initialized) await this.start();
             if (this.closed || epoch !== this.sendEpoch) return;
             if (this.viewReady && this.historyWindow.state(this.data.messages).latest) this.showHistoryPage(true);
-            await this.sendOwned(text, attachments, continuation, imageResult, remoteCommandId, epoch, stillAuthorized);
+            await this.sendOwned(text, attachments, continuation, imageResult, remoteCommandId, epoch, stillAuthorized, observe);
         }
         catch (error) {
             if (epoch !== this.sendEpoch || this.closed) return;
@@ -542,21 +593,37 @@ export class EditorChatRuntime {
     /** Clear a run after durable host-journal persistence. */
     public acknowledgeRun(id:string):void { this.notificationRuns.acknowledge(id); }
     /** Expose only a safe wait flag; remote clients cannot approve or inspect tool parameters. */
-    public remoteWaitingApproval(): boolean { return this.remotePermissionWait || this.permissions.size > 0; }
+    public remoteWaitingApproval(): boolean { return this.permissionWaiters.size > 0 || this.permissions.size > 0; }
     /** Expose only this live parallel conversation's actual AskUserQuestion requests. */
     public remoteQuestions() { return remoteQuestions(this); }
     /** Distinguish bounded question snapshots from complete absence when cancelling queued mail. */
     public questionsComplete(): boolean { return questionsComplete(this); }
     /** Use the same atomic pending request for local and remote answers. */
     public answerRemoteQuestion(id: string, selections: unknown, notes?: unknown): Promise<void> { return answerQuestion(this,id,selections,notes); }
-    /** Consume one pending question and write answers/annotations to its current original adapter. */
-    private async answerQuestionLocally(requestId: string, answers: Record<string,string>, notes?: string, confirmed = false): Promise<void> {
-        const input = this.permissions.get(requestId);
-        if (!input || !this.adapter || this.closed) { if (confirmed) throw new Error('QUESTION_EXPIRED'); return; }
-        this.permissions.delete(requestId); removeQuestion(this,requestId); notifyRemoteChange();
-        const response = {behavior:'allow' as const,updatedInput:questionUpdatedInput(input,answers,notes)};
-        if (confirmed) await this.adapter.respondToToolPermissionConfirmed(requestId,response);
-        else this.adapter.respondToToolPermission(requestId,response);
+    /** Retire local question callbacks and their recovery blockers with the process they belonged to. */
+    private clearPermissionWaits(): void {
+        this.permissionWaiters.clear();
+        const old = [...this.permissions.values()];
+        this.permissions.clear();
+        clearQuestions(this);
+        for (const item of old) item.unblock?.();
+    }
+
+    /** Only the adapter generation and conversation which created this presentation may consume it. */
+    private questionIsCurrent(id: string, viewId: string): boolean {
+        const pending = this.permissions.get(id);
+        return !!pending && pending.viewId === viewId && pending.adapter === this.adapter && pending.generation === this.generation && !this.closed && pending.target === this.remoteTarget();
+    }
+
+    /** Resolve a presentation ID to its original CLI request once. A stale local answer is never sent to a new process. */
+    private async answerQuestionLocally(viewId: string, answers: Record<string,string>, notes?: string, confirmed = false): Promise<void> {
+        const entry = [...this.permissions].find(([,pending])=>pending.viewId === viewId);
+        if (!entry || !this.questionIsCurrent(entry[0],viewId)) { if (confirmed) throw new Error('QUESTION_EXPIRED'); return; }
+        const [id, pending] = entry;
+        this.permissions.delete(id); removeQuestion(this,id); pending.unblock?.(); notifyRemoteChange();
+        const response = {behavior:'allow' as const,updatedInput:questionUpdatedInput(pending.input,answers,notes)};
+        await pending.adapter.respondToToolPermissionConfirmed(id,response);
+        await this.finishTurn();
     }
     /** Expose only current-turn names while this exact parallel runtime is active. */
     public remoteToolNames(): string[] { return recentToolNames(this.data.messages, !this.closed && this.busy); }
@@ -567,7 +634,7 @@ export class EditorChatRuntime {
         if (this.remoteCommand === commandId && (superseded || this.remoteOutcome?.commandId === commandId)) { this.remoteOutcome = undefined; this.remoteCommand = undefined; }
     }
     /** Send only the admitted epoch; storage/CLI waits never let a cancelled operation reach stdin. */
-    private async sendOwned(text: string, attachments?: import('../chat/protocol').ChatComposerAttachment[], continuation = false, imageResult?: { scope: ImageScope; task: ImageTask }, remoteCommandId?: string, epoch = this.sendEpoch, stillAuthorized?: () => boolean): Promise<void> {
+    private async sendOwned(text: string, attachments?: import('../chat/protocol').ChatComposerAttachment[], continuation = false, imageResult?: { scope: ImageScope; task: ImageTask }, remoteCommandId?: string, epoch = this.sendEpoch, stillAuthorized?: () => boolean, observe?: CliWriteObserver): Promise<void> {
         /** Check both cancellation and the exact remote grant after preparation and before writing to stdin. */
         const current = () => { if (stillAuthorized && !stillAuthorized()) throw new Error('STALE_TARGET'); return !this.closed && epoch === this.sendEpoch; };
         if ((await import('../setup/gate')).isCliUpdateInProgress()) throw new Error('CLI update in progress; send again after restart');
@@ -599,7 +666,8 @@ export class EditorChatRuntime {
             await this.ensureCli();
             if (!current()) return;
         }
-        this.recoveryIdentity = this.recovery.beginTurn({ turnId: randomUUID(), sessionId: this.data.cliSessionId ?? '', cliInstanceId: String(this.generation), route: 'normal', originalPrompt: prompt, deliveryState: 'not_sent' });
+        this.requestIdentities.clear();
+        this.recoveryIdentity = this.recovery.beginTurn({ turnId: randomUUID(), sessionId: this.data.cliSessionId ?? '', cliInstanceId: String(this.generation), route: 'normal', originalPrompt: prompt, deliveryState: 'unknown' });
         if (!continuation && !imageResult && !remoteCommandId) this.notificationRuns.begin(this.remoteTarget());
         this.busy = true; this.turnFinished = false; this.turnFailed = false; this.relay.active = true;
         const requestGeneration = this.generation, requestSessionId = this.data.cliSessionId;
@@ -609,7 +677,7 @@ export class EditorChatRuntime {
         this.post({ type: 'chat/running', running: true });
         this.relay.compactionFailures.reset(this.data.cliSessionId ?? '');
         this.sendAttempted = true;
-        await this.adapter!.sendUserMessage(prompt);
+        await this.adapter!.sendUserMessage(prompt, observe);
     }
     /**
      * Merge CLI events and publish tool results to their original message, rejecting stale process generations.
@@ -625,7 +693,14 @@ export class EditorChatRuntime {
             if (!this.data.cliSessionId) this.relay.usageRegistry.bindInitialSession(this.data.conversationId, event.sessionId);
             if (previousSessionId && previousSessionId !== event.sessionId) { this.background.clear(); this.detachedShells.clear(); }
             this.data.cliSessionId = event.sessionId; this.relay.sessionId = event.sessionId;
-            if (this.recoveryIdentity) this.recoveryIdentity = this.recovery.bindSession(this.recoveryIdentity, event.sessionId) ?? this.recoveryIdentity;
+            if (this.recoveryIdentity) {
+                const old = this.recoveryIdentity;
+                const bound = this.recovery.bindSession(old, event.sessionId);
+                if (bound) {
+                    this.recoveryIdentity = bound;
+                    for (const [id, owner] of this.requestIdentities) if (owner === old) this.requestIdentities.set(id, bound);
+                }
+            }
             if (previousSessionId !== event.sessionId) await this.persist();
         }
         if (event.type === 'segments' && event.detachedShellIds && (!event.sessionId || !this.data.cliSessionId || event.sessionId === this.data.cliSessionId)) {
@@ -666,23 +741,45 @@ export class EditorChatRuntime {
         if (event.type === 'api/retry' && this.recoveryIdentity) this.recovery.onCliApiRetry(this.recoveryIdentity, { status: event.errorStatus, code: event.errorCode });
         if (event.type === 'error') { this.turnFailed = true; this.post({ type: 'message/error', error: event.message }); }
         if (event.type === 'tool/permissionRequest') {
-            this.remotePermissionWait = true; notifyRemoteChange();
+            const waiter = Symbol(), owner = this.recoveryIdentity;
+            this.permissionWaiters.add(waiter); notifyRemoteChange();
+            const reason = `permission:${event.requestId}`;
+            if (owner) this.recovery.setBlocked(owner, reason, true);
             try {
-            if (event.toolName === 'AskUserQuestion') {
-                this.permissions.set(event.requestId, event.input);
-                const adapter = this.adapter, generation = this.generation, target = this.remoteTarget();
-                registerQuestion(this,event.requestId,event.input,
-                    () => !this.closed && this.adapter===adapter && this.generation===generation && this.remoteTarget()===target && this.permissions.has(event.requestId),
-                    (answers,notes) => this.answerQuestionLocally(event.requestId,answers,notes,true),
-                    () => this.post({type:'askUser/closed',requestId:event.requestId}));
-                this.post({ type: 'askUser/request', requestId: event.requestId, route: 'normal', questions: (event.input as { questions: import('../chat/protocol').AskUserQuestionItem[] }).questions });
-            } else if (isBuiltinBrowserPermissionTool(event.toolName) || JSON.parse(this.applied || '{}').permissionMode === 'bypassPermissions') this.adapter?.respondToToolPermission(event.requestId, { behavior: 'allow', updatedInput: event.input });
-            else {
-                const generation = this.generation;
-                const allow = await vscode.window.showWarningMessage(`${this.data.title}: ${event.toolName}\n${JSON.stringify(event.input).slice(0, 2000)}`, { modal: true }, 'Allow once');
-                if (!this.closed && generation === this.generation) this.adapter?.respondToToolPermission(event.requestId, allow ? { behavior: 'allow', updatedInput: event.input } : { behavior: 'deny', message: 'Not approved' });
+                if (event.toolName === 'AskUserQuestion') {
+                    const questions = parseAskUserQuestions(event.input), adapter = this.adapter, id = event.requestId;
+                    if (!adapter) return;
+                    if (!questions.length) { adapter.respondToToolPermission(id,{behavior:'deny',message:'Invalid question; no answer was submitted.'}); return; }
+                    const existing = this.permissions.get(id);
+                    if (existing && this.questionIsCurrent(id,existing.viewId)) return;
+                    const viewId = randomUUID();
+                    const unblock = owner ? () => this.recovery.setBlocked(owner, reason, false) : undefined;
+                    this.permissions.set(id,{input:event.input,viewId,adapter,generation:this.generation,target:this.remoteTarget(),unblock});
+                    const current = () => this.questionIsCurrent(id,viewId);
+                    registerQuestion(this,id,event.input,current,(answers,notes)=>this.answerQuestionLocally(viewId,answers,notes,true),
+                        ()=>this.post({type:'askUser/closed',requestId:viewId}));
+                    notifyRemoteChange();
+                    const delivered = await Promise.resolve(this.panel.webview.postMessage({type:'from-extension',message:{type:'askUser/request',requestId:viewId,route:'normal',questions}})).catch(()=>false);
+                    if (!delivered && current()) {
+                        const decline = '拒绝本次提问';
+                        void Promise.resolve(vscode.window.showInformationMessage?.('并行聊天有一条待回答的问题。可重新打开原会话，或在已绑定的远程工作区回答。',decline)).then(choice=>{
+                            if (choice !== decline || !current()) return;
+                            this.permissions.delete(id); removeQuestion(this,id); unblock?.(); notifyRemoteChange();
+                            adapter.respondToToolPermission(id,{behavior:'deny',message:'用户拒绝本次提问。'});
+                            this.queueEvent(() => this.finishTurn());
+                        }).catch(()=>{});
+                    }
+                } else if (isBuiltinBrowserPermissionTool(event.toolName) || JSON.parse(this.applied || '{}').permissionMode === 'bypassPermissions') this.adapter?.respondToToolPermission(event.requestId, { behavior: 'allow', updatedInput: event.input });
+                else {
+                    const generation = this.generation;
+                    const allow = await vscode.window.showWarningMessage(`${this.data.title}: ${event.toolName}\n${(JSON.stringify(event.input) ?? '（无参数）').slice(0, 2000)}`, { modal: true }, 'Allow once').then(choice => choice, () => undefined);
+                    if (!this.closed && generation === this.generation) this.adapter?.respondToToolPermission(event.requestId, allow ? { behavior: 'allow', updatedInput: event.input } : { behavior: 'deny', message: 'Not approved' });
+                }
+            } finally {
+                this.permissionWaiters.delete(waiter);
+                if (owner && !this.permissions.has(event.requestId)) this.recovery.setBlocked(owner, reason, false);
+                notifyRemoteChange();
             }
-            } finally { this.remotePermissionWait = false; notifyRemoteChange(); }
         }
         if ((event.type === 'done' || event.type === 'segments') && event.turnFinished) { this.turnFinished = true; this.turnFailed ||= event.turnResult?.isError === true; }
         await this.finishTurn();
@@ -716,7 +813,7 @@ export class EditorChatRuntime {
      * @returns Completion after owned work settles and the finished state is persisted.
      */
     private async finishTurn(): Promise<void> {
-        if (!this.busy || !this.turnFinished || this.relay.inFlight) return;
+        if (!this.busy || !this.turnFinished || this.relay.inFlight || this.remoteWaitingApproval()) return;
         // A launch receipt confirms that Bash handed back control, not that its process exited.
         // Keep the process tracked for shutdown/restart guards, but do not wait for its lifetime to accept another prompt.
         if (this.background.size && ((this.remoteCommand && !this.remoteOutcome) || this.service.hasActiveWorkflow())) return;
@@ -736,10 +833,15 @@ export class EditorChatRuntime {
             notifyRemoteChange();
         }
         if (!this.continuationTimer && !this.recovery.hasPendingRecovery()) this.notificationRuns.end(this.turnFailed ? 'failed' : 'succeeded', finalAssistantText(this.assistant));
-        if (wakeup && !this.closed) await this.send(wakeup);
+        if (wakeup) { if (this.closed) wakeup.discard(); else await wakeup.run(); }
+    }
+    /** Settle claimed but not yet submitted rounds without marking them written or replaying their prompts. */
+    private discardQueuedWakeups(): void {
+        for (const pending of this.wakeupQueue.splice(0)) pending.discard();
     }
     /** Invalidate admitted/queued sends immediately; stop only this runtime and serialize its final checkpoint. */
     public cancel(reportCancellation = false): Promise<void> {
+        this.discardQueuedWakeups();
         this.sendEpoch++;
         if (this.cancelling) return this.cancelling;
         const target = this.remoteTarget();
@@ -788,7 +890,7 @@ export class EditorChatRuntime {
         this.restarting = true;
         try {
             await this.appendRestartNotice(text[0]);
-            this.wakeupQueue.length = 0;
+            this.discardQueuedWakeups();
             await this.cancel();
             if (this.closed) return;
             await this.appendRestartNotice(text[1]);
@@ -854,11 +956,30 @@ export class EditorChatRuntime {
         this.draftRevision++;
         this.data.draft = { text: typeof text === 'string' ? text : '', attachments: Array.isArray(attachments) ? attachments : [] };
     }
+    /** Settle exactly the current blob placeholder, independent of CLI startup/update and other attachments. */
+    private async receiveUpload(m: Record<string, any>): Promise<void> {
+        if (typeof m.clientId !== 'string' || !m.clientId) return;
+        const result: {clientId:string; attachment?:import('../chat/protocol').ChatComposerAttachment} = {clientId:m.clientId};
+        try {
+            const limit = 20 * 1024 * 1024;
+            if (!Number.isSafeInteger(m.size) || m.size < 0 || m.size > limit || typeof m.base64 !== 'string' || m.base64.length !== 4 * Math.ceil(m.size / 3)) throw Error('Invalid attachment size');
+            const bytes = Buffer.from(m.base64, 'base64');
+            if (bytes.length !== m.size || bytes.toString('base64') !== m.base64) throw Error('Invalid attachment');
+            const directory = path.join(os.tmpdir(), 'lls-ccai-editor-uploads', this.data.conversationId);
+            await fs.mkdir(directory, {recursive:true, mode:0o700});
+            const file = path.join(directory, `${randomUUID()}-${sanitizeUploadFileName(String(m.name), String(m.mime))}`);
+            await fs.writeFile(file,bytes,{flag:'wx',mode:0o600});
+            result.attachment = {path:file, name:m.displayName || m.name};
+        } catch { /* An item without an attachment is the established clientId-scoped failure receipt. */ }
+        this.post({type:'composer/clipboardImagesResult', results:[result]});
+    }
+
     /** Route UI operations; drafts and cancellation bypass queues and cancelled queued sends cannot restart work. */
     public async receive(message: WebviewToExtension | Record<string, any>): Promise<void> {
         if (this.closed) return;
         const m = message as Record<string, any>;
         if (m.type === 'editorHistory/older' || m.type === 'editorHistory/latest') { this.showHistoryPage(m.type === 'editorHistory/latest'); return; }
+        if (m.type === 'file/uploadBlob') return this.receiveUpload(m);
         if (m.type === 'webview/ready') { await this.ready(); return; }
         if (m.type.startsWith('imageGeneration/')) { await receiveImageMessage(this.data.conversationId, m as ImageWebviewRequest); return; }
         if (m.type.startsWith('remoteOffice/')) {
@@ -954,7 +1075,8 @@ export class EditorChatRuntime {
     /** Serialize settings and sends; every saved setting belongs only to this conversation. */
     private async dispatch(m: Record<string, any>): Promise<void> {
         if ((await import('../setup/gate')).isCliUpdateInProgress()) throw new Error('CLI update in progress');
-        const settings = this.data.settings;
+        const previous = this.data.settings;
+        const settings = { ...previous };
         /** Recheck each submitted identity against the same catalog policy used by all three picker lists. */
         const modelKey = (selection: any): string => {
             if (!selection) return '';
@@ -1006,12 +1128,6 @@ export class EditorChatRuntime {
                 const uris = await vscode.window.showOpenDialog({ canSelectFiles: true, canSelectMany: true });
                 if (uris) this.post({ type: 'composer/addAttachments', attachments: uris.map(uri => ({ path: uri.fsPath, name: path.basename(uri.fsPath) })), focus: true }); return;
             }
-            case 'file/uploadBlob': {
-                const bytes = Buffer.from(String(m.base64 ?? ''), 'base64'); if (bytes.length > 20 * 1024 * 1024) throw new Error('Attachment exceeds 20 MiB');
-                const directory = path.join(os.tmpdir(), 'lls-ccai-editor-uploads', this.data.conversationId); await fs.mkdir(directory, { recursive: true });
-                const file = path.join(directory, `${randomUUID()}-${sanitizeUploadFileName(String(m.name), String(m.mime))}`); await fs.writeFile(file, bytes);
-                this.post({ type: 'composer/replaceAttachment', clientId: m.clientId, attachment: { path: file, name: m.displayName || m.name }, focus: false }); return;
-            }
             case 'file/importClipboardImages': {
                 const results = [];
                 for (const image of (Array.isArray(m.images) ? m.images : []).slice(0, 5)) {
@@ -1028,14 +1144,32 @@ export class EditorChatRuntime {
             case 'user/resend': {
                 const original = this.data.messages.find(item => item.id === m.id && item.role === 'user');
                 if (!original) throw new Error('Message not found');
+                const text = m.text === undefined ? original.text : m.text;
+                if (typeof text !== 'string' || !text.trim()) return;
                 if (!await vscode.window.showWarningMessage('Resend may repeat file or command side effects. Continue?', { modal: true }, 'Resend')) return;
-                await this.send(String(m.text ?? original.text ?? '')); return;
+                await this.send(text); return;
             }
             case 'log': return;
             default: return;
         }
-        await this.persist(); await this.pushSettings();
-        if (!this.busy) await this.ensureCli();
+        const processChanged = cliSettingsKey(this.currentSettings(previous)) !== cliSettingsKey(this.currentSettings(settings));
+        try {
+            if (processChanged) await this.prepareCliSettings(this.currentSettings(settings));
+            if (this.closed) return;
+            this.data.settings = settings;
+            await this.persist();
+        } catch (error) {
+            this.data.settings = previous;
+            await this.pushSettings();
+            throw error;
+        }
+        this.relay.updateRequestSettings(settings);
+        await this.pushSettings();
+        if (processChanged && !this.busy) {
+            // A failed initialization disposed the listener. Settings must cross the same start barrier as sends.
+            if (this.initializationRequested && !this.initialized) await this.start();
+            else await this.ensureCli();
+        }
     }
     /** Drain admitted operations before stopping an active process; never replay interrupted prompts. */
     public async prepareCliUpdate(): Promise<boolean> {
@@ -1043,7 +1177,7 @@ export class EditorChatRuntime {
         await this.initialization?.catch(() => {});
         await this.starting?.catch(() => {});
         if (this.closed || !this.cli?.isRunning()) return false;
-        this.wakeupQueue.length = 0;
+        this.discardQueuedWakeups();
         await this.cancel(); return true;
     }
     /** Resume the same saved CLI session using the newly verified executable. */
@@ -1062,25 +1196,38 @@ export class EditorChatRuntime {
     /** Close stops owned HTTP/tool admission and guide updates; await process shutdown before unlocking history. */
     public close(): Promise<void> {
         if (this.closePromise) return this.closePromise;
-        this.detachOfficeGuide();
-        this.closed = true; this.providerSubscription?.dispose(); cancelOfficeDialog(this.panelInstanceId); this.releaseRemoteRuntime?.(); this.httpTools.dispose(); this.imageSubscription.dispose(); clearInterval(this.checkpoint); this.recovery.dispose(); this.flowPaused = true; this.continuation.disposeAll(); this.wakeups.dispose(); this.wakeupQueue.length = 0;
-        for (const requestId of this.permissions.keys()) this.adapter?.respondToToolPermission(requestId, { behavior: 'deny', message: 'Editor conversation closed', interrupt: true });
-        if (this.continuationTimer) clearTimeout(this.continuationTimer);
-        this.relay.abort();
-        this.closePromise = (async () => {
+        if (!this.closed) {
+            this.detachOfficeGuide();
+            this.closed = true; this.providerSubscription?.dispose(); cancelOfficeDialog(this.panelInstanceId); this.releaseRemoteRuntime?.(); this.httpTools.dispose(); this.imageSubscription.dispose(); clearInterval(this.checkpoint); this.recovery.dispose(); this.flowPaused = true; this.continuation.disposeAll(); this.wakeups.dispose(); this.discardQueuedWakeups();
+            for (const requestId of this.permissions.keys()) this.adapter?.respondToToolPermission(requestId, { behavior: 'deny', message: 'Editor conversation closed', interrupt: true });
+            if (this.continuationTimer) clearTimeout(this.continuationTimer);
+            this.relay.abort();
+        }
+        this.closePromise = this.finishClose().catch(error => {
+            if (!this.ownershipReleased) this.closePromise = undefined;
+            throw error;
+        });
+        return this.closePromise;
+    }
+
+    /** Confirm the exact owned child's exit before touching its checkpoint or lock. On release failure retry only release. */
+    private async finishClose(): Promise<void> {
+        const errors: unknown[] = [];
+        if (!this.closeFinalized) {
             if (getImageService()) await this.imageTaskScope().then(scope => getImageService()?.closing(scope)).catch(() => {});
             await this.cancelling?.catch(() => {});
             await this.initialization?.catch(() => {});
             await this.starting?.catch(() => {}); await this.stopProcess(); await this.settingsQueue; await this.events;
             this.data.lastRunState = this.busy || this.background.size ? 'interrupted' : 'closed';
             if (this.assistant) this.assistant.pending = false;
-            // The CLI is confirmed stopped. A failed checkpoint must not leave its relay or history lock alive.
-            const errors: unknown[] = [];
             for (const step of [() => this.service.flush(), () => this.service.dispose(), () => this.persist(),
-                () => this.wakeupStore.saveAll([]), () => this.relay.dispose(), async () => { await this.store.release(); this.ownershipReleased = true; }]) {
+                () => this.wakeupStore.saveAll([]), () => this.relay.dispose()]) {
                 try { await step(); } catch (error) { errors.push(error); }
             }
-            if (errors.length) throw errors[0];
-        })(); return this.closePromise;
+            this.closeFinalized = true;
+        }
+        await this.store.release();
+        this.ownershipReleased = true;
+        if (errors.length) throw errors[0];
     }
 }

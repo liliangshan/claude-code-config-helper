@@ -19,25 +19,27 @@ import { URL } from 'url';
 import { StringDecoder } from 'node:string_decoder';
 
 import { Logger } from '../logger';
-import { applyExtensionUserAgent } from '../userAgent';
+import { InvalidMessagesRequest, rejectInvalidConversion, lastConversationIndex, emptyConvertedTurn } from './requestValidation';
+import { buildAnthropicForwardHeaders } from './anthropicHeaders';
+export { applyAuthHeaders, applyCustomHeaders, applyCliAnthropicBeta } from './anthropicHeaders';
 import { interceptAnthropicResponse } from '../llsTask/interceptor';
 import { LlsTaskStreamingInterceptor } from '../llsTask/streamingInterceptor';
-import type { ApiType, ProviderConfig } from '../types';
+import type { ApiType } from '../types';
 import type { DebugRecorder } from './debugRecorder';
-import { buildForwardHeaders, redactHeaders } from './forwardHeadersCommon';
+import { redactHeaders } from './forwardHeadersCommon';
 import type { UpstreamAdapter, UpstreamRequestContext } from './router';
 import { injectLlsTaskRequestBody, type LlsTaskRequestInjectionDeps } from './taskRequestInjection';
 import type { TokenBudgetService } from './tokenBudget/service';
 import { bindClientAbortToUpstream } from './upstreamAbort';
 import { UPSTREAM_FIRST_BYTE_TIMEOUT_MS, UPSTREAM_STREAM_IDLE_TIMEOUT_MS } from './upstreamTimeouts';
+import { joinUpstreamUrl } from './upstreamUrl';
+import { publicUpstreamHttpFailure } from './converters/openAIErrorToAnthropic';
 import { relayDiagnosticSecrets, safeRelayDiagnostic } from './failureDiagnostics';
+import { readRequestSessionId } from './requestUsage';
 import { getRequestUsageReporter, type UsageSink } from './usageReporter';
 
 /** Anthropic 协议默认转发路径；provider.baseUrl 已自行决定是否包含 /v1。 */
 const ANTHROPIC_MESSAGES_PATH = '/messages';
-
-/** Anthropic Messages API 默认版本号，缺省下传值与官方一致。 */
-const DEFAULT_ANTHROPIC_VERSION = '2023-06-01';
 
 /**
  * 把 provider 的 baseUrl 拼接为完整上游 URL。
@@ -52,101 +54,7 @@ const DEFAULT_ANTHROPIC_VERSION = '2023-06-01';
  * @throws 当 baseUrl 不是合法 URL 时抛出。
  */
 export function buildUpstreamUrl(baseUrl: string): URL {
-    const trimmed = (baseUrl || '').trim();
-    if (!trimmed) {
-        throw new Error('provider.baseUrl 为空');
-    }
-    const url = new URL(trimmed);
-    // 已经显式指向 /messages，则保留原 path。
-    if (url.pathname.endsWith(ANTHROPIC_MESSAGES_PATH)) {
-        return url;
-    }
-    // 去掉末尾多余斜杠后追加 messages 路径。
-    const base = url.pathname.replace(/\/+$/, '');
-    url.pathname = `${base}${ANTHROPIC_MESSAGES_PATH}`;
-    return url;
-}
-
-/**
- * 根据 provider.authMode 在请求头中追加鉴权信息。
- *
- * - `api_key`：使用 `x-api-key: <apiKey>` 并补充 `anthropic-version` 头；
- * - `auth_token`：使用 `authorization: Bearer <apiKey>`；
- * - `none`：不追加任何鉴权头。
- *
- * @param headers 待修改的请求头对象。
- * @param provider 完整 provider 配置（含 apiKey）。
- */
-export function applyAuthHeaders(
-    headers: Record<string, string>,
-    provider: ProviderConfig
-): void {
-    const apiKey = (provider.apiKey || '').trim();
-    switch (provider.authMode) {
-        case 'api_key':
-            if (apiKey) headers['x-api-key'] = apiKey;
-            if (!headers['anthropic-version']) {
-                headers['anthropic-version'] = DEFAULT_ANTHROPIC_VERSION;
-            }
-            break;
-        case 'auth_token':
-            if (apiKey) headers['authorization'] = `Bearer ${apiKey}`;
-            break;
-        case 'none':
-        default:
-            break;
-    }
-}
-
-/**
- * 把 provider.customHeaders 合并到上游请求头中。
- *
- * 用户配置的 customHeaders 优先级高于上游默认头，但永远不会覆盖
- * `host`/`content-length` 等由 Node 控制的字段。
- *
- * @param headers 待修改的请求头对象。
- * @param provider provider 配置。
- */
-export function applyCustomHeaders(
-    headers: Record<string, string>,
-    provider: ProviderConfig
-): void {
-    if (!Array.isArray(provider.customHeaders)) return;
-    for (const entry of provider.customHeaders) {
-        if (!entry || !entry.key) continue;
-        const key = entry.key.trim();
-        if (!key) continue;
-        const lower = key.toLowerCase();
-        if (lower === 'host' || lower === 'content-length') continue;
-        headers[lower] = entry.value ?? '';
-    }
-}
-
-/**
- * 在 Anthropic 出站头中恢复 CLI 声明的全部 beta，不按名称或日期筛选。
- *
- * 未配置自定义 beta 时保留 CLI 字符串，数组仅按 HTTP 列表头连接；有自定义
- * beta 时保留两端全部标记并去重。缺失或全空白的 CLI 头不主动补造标记。
- * 不修改源请求头或请求体，也不影响 OpenAI 转换路径及其他敏感头过滤。
- *
- * @param headers 已过滤且已合并提供商自定义头的 Anthropic 出站头。
- * @param source CLI 原始请求头，Node 的请求头名已归一化为小写。
- */
-export function applyCliAnthropicBeta(
-    headers: Record<string, string>,
-    source: http.IncomingHttpHeaders
-): void {
-    const incoming = source['anthropic-beta'];
-    const values = Array.isArray(incoming) ? incoming : [incoming ?? ''];
-    if (!values.some(value => value.trim())) return;
-    const value = values.join(', ');
-    const configured = headers['anthropic-beta'];
-    if (!configured?.trim()) {
-        headers['anthropic-beta'] = value;
-        return;
-    }
-    const tokens = [configured, value].flatMap(item => item.split(',')).map(item => item.trim()).filter(Boolean);
-    headers['anthropic-beta'] = [...new Set(tokens)].join(', ');
+    return joinUpstreamUrl(baseUrl, ANTHROPIC_MESSAGES_PATH);
 }
 
 /**
@@ -193,15 +101,18 @@ function sanitizeReplayedThinkingBlocks(body: Record<string, unknown>): void {
     const messages = body.messages;
     if (!Array.isArray(messages)) return;
     let mutated = false;
-    const next = messages.map((message) => {
-        if (!isObject(message) || message.role !== 'assistant' || !Array.isArray(message.content)) return message;
+    const last = lastConversationIndex(messages);
+    const next = messages.flatMap((message, index) => {
+        if (!isObject(message) || !Array.isArray(message.content)) return [message];
         const filtered = message.content.filter((block) => {
             if (!isObject(block)) return true;
-            return block.type !== 'thinking' || isLikelyAnthropicSignature(block.signature);
+            if (block.type === 'text' && block.text === '') return false;
+            return message.role !== 'assistant' || block.type !== 'thinking' || isLikelyAnthropicSignature(block.signature);
         });
-        if (filtered.length === message.content.length) return message;
+        if (filtered.length === message.content.length) return [message];
         mutated = true;
-        return { ...message, content: filtered };
+        if (!filtered.length && index === last) emptyConvertedTurn(index);
+        return filtered.length ? [{ ...message, content: filtered }] : [];
     });
     if (mutated) body.messages = next;
 }
@@ -233,44 +144,6 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 /** Anthropic Proxy 可选任务流依赖。 */
 export type AnthropicProxyTaskDeps = LlsTaskRequestInjectionDeps;
-
-/**
- * 从 Anthropic 形态的请求体中提取 CLI 纯 session_id。
- *
- * Claude Code CLI 会把 `{device_id, account_uuid, session_id}` 序列化为 JSON 字符串
- * 再塞到 `metadata.user_id` 里下发；少数实现也可能直接给纯字符串。优先级：
- *   1. metadata.session_id（字符串、UUID 形态）→ 直接返回；
- *   2. metadata.user_id 是 JSON → 解析后取其中的 session_id；
- *   3. metadata.user_id 是纯字符串 → 直接返回。
- *
- * 与 webview 那边从 stream-json `session/init` 事件拿到的 `event.sessionId` 对齐，
- * 避免 relay 与 webview 用不同 key 写同一份 token-count.json。
- *
- * @param parsedBody 已解析的请求体 JSON。
- * @returns CLI 纯 session_id 字符串；取不到时返回空串。
- */
-function extractSessionId(parsedBody: unknown): string {
-    if (!parsedBody || typeof parsedBody !== 'object') return '';
-    const metadata = (parsedBody as { metadata?: unknown }).metadata;
-    if (!metadata || typeof metadata !== 'object') return '';
-    const meta = metadata as Record<string, unknown>;
-    if (typeof meta.session_id === 'string' && meta.session_id) return meta.session_id;
-    if (typeof meta.user_id === 'string' && meta.user_id) {
-        const raw = meta.user_id.trim();
-        if (raw.startsWith('{')) {
-            try {
-                const parsed = JSON.parse(raw) as { session_id?: unknown };
-                if (typeof parsed.session_id === 'string' && parsed.session_id) {
-                    return parsed.session_id;
-                }
-            } catch {
-                // 落到原值兜底。
-            }
-        }
-        return raw;
-    }
-    return '';
-}
 
 /**
  * Anthropic 透传适配器实现。
@@ -315,8 +188,9 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
             const message = err instanceof Error ? err.message : String(err);
             ctx.outcome?.fail('upstream_connect', 'invalid_upstream_url');
             getRequestUsageReporter(ctx, this.usageSink).end('error');
-            this.writeErrorJson(res, 502, 'bad_gateway', `上游 baseUrl 不合法：${message}`);
+            this.writeErrorJson(res, 502, 'bad_gateway', '上游地址格式无效，请检查提供商 URL');
             await this.safeRecord({
+                requestId: ctx.usageContext?.requestId, sessionId: ctx.usageContext?.sessionId,
                 providerId: provider.id,
                 modelId,
                 upstreamUrl: provider.baseUrl,
@@ -333,21 +207,17 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
             return;
         }
 
-        const headers = buildForwardHeaders(req.headers);
-        applyCustomHeaders(headers, provider);
-        applyCliAnthropicBeta(headers, req.headers);
-        applyAuthHeaders(headers, provider);
-        applyExtensionUserAgent(headers);
-        // 始终发 JSON；上游响应类型由上游决定（可能为 SSE）。
-        headers['content-type'] = headers['content-type'] || 'application/json; charset=utf-8';
+        const headers = buildAnthropicForwardHeaders(provider, req.headers);
 
-        const injectedRequest = injectLlsTaskRequestBody(
-            rewriteRequestBody(rawBody, parsedBody, modelId),
-            this.taskDeps,
-            { createTriggered: ctx.llsTaskCreateTriggered === true, modelName: modelId }
-        );
-        let bodyText = injectedRequest.bodyText;
-        if (ctx.reasoningEffort) {
+        let bodyText: string;
+        try {
+            bodyText = injectLlsTaskRequestBody(rewriteRequestBody(rawBody, parsedBody, modelId), this.taskDeps,
+                { createTriggered: ctx.llsTaskCreateTriggered, compactCommandTriggered: ctx.compactCommandTriggered, modelName: modelId }).bodyText;
+        } catch (error) {
+            if (!(error instanceof InvalidMessagesRequest)) throw error;
+            return rejectInvalidConversion(ctx, getRequestUsageReporter(ctx, this.usageSink), error);
+        }
+        if (!ctx.compactCommandTriggered && ctx.reasoningEffort) {
             const body = JSON.parse(bodyText) as Record<string, unknown>;
             const outputConfig = body.output_config && typeof body.output_config === 'object' && !Array.isArray(body.output_config)
                 ? body.output_config as Record<string, unknown> : {};
@@ -357,7 +227,7 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
         }
         // token 预算登记（仅估算 + 登记，不改写 body；阈值触发的压缩走响应侧 afterRecv）
         try {
-            const sessionId = extractSessionId(parsedBody);
+            const sessionId = ctx.usageContext?.sessionId ?? readRequestSessionId(parsedBody);
             if (sessionId) {
                 this.tokenBudget?.beforeSend({
                     sessionId,
@@ -431,31 +301,49 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
                 gotHeaders = true;
                 clearTimeout(firstByteTimer);
                 responseStatus = upstreamRes.statusCode;
+                if ((responseStatus ?? 502) >= 400) usageReporter.markError();
                 responseHeaders = upstreamRes.headers;
                 ctx.outcome?.headers(upstreamRes.statusCode, upstreamRes.headers['retry-after']);
-                upstreamRes.once('aborted', () => { ctx.outcome?.fail('upstream_stream', 'ECONNRESET'); usageReporter.end('aborted'); finish(); });
-                const isStream = this.isEventStream(upstreamRes.headers['content-type']);
+                upstreamRes.once('aborted', () => {
+                    if (settled) return;
+                    ctx.outcome?.fail('upstream_stream', 'ECONNRESET'); usageReporter.end('aborted');
+                    if (!res.destroyed && !res.writableEnded) {
+                        if (!res.headersSent) {
+                            res.removeHeader('content-length'); res.removeHeader('content-encoding');
+                            this.writeErrorJson(res, 502, 'api_error', '上游响应体传输中断');
+                        } else res.end();
+                    }
+                    finish();
+                });
+                const httpFailed = (responseStatus ?? 502) >= 400;
+                const isStream = !httpFailed && this.isEventStream(upstreamRes.headers['content-type']);
                 if (isStream) {
                     upstreamRes.setTimeout(UPSTREAM_STREAM_IDLE_TIMEOUT_MS, () => {
                         const seconds = Math.round(UPSTREAM_STREAM_IDLE_TIMEOUT_MS / 1000);
                         errorMessage = `上游流式响应空闲超时（${seconds}s）`;
                         Logger.error(`Anthropic 透传上游流式响应空闲 ${seconds}s 超时，主动断开：${safeRelayDiagnostic(upstreamUrl.toString(), relayDiagnosticSecrets(ctx))}`);
+                        if (settled) return;
                         ctx.outcome?.fail('upstream_stream', 'stream_idle_timeout');
-            ctx.onUpstreamTimeout?.('stream_idle');
-                        try {
-                            upstreamRes.destroy(new Error(errorMessage));
-                        } catch {
-                            // ignore
-                        }
-                        if (!res.writableEnded) {
-                            res.end();
-                        }
-                        usageReporter.end('timeout');
+                        usageReporter.end('timeout'); // destroy() may synchronously emit aborted.
+                        ctx.onUpstreamTimeout?.('stream_idle');
+                        if (!res.writableEnded) res.end();
                         finish();
+                        upstreamRes.destroy();
                     });
                 }
+                if (!isStream) upstreamRes.setTimeout(UPSTREAM_STREAM_IDLE_TIMEOUT_MS, () => {
+                    if (settled) return;
+                    errorMessage = '上游响应体等待超时';
+                    ctx.outcome?.fail('upstream_stream', 'body_idle_timeout');
+                    usageReporter.end('timeout');
+                    if (!res.destroyed && !res.writableEnded) {
+                        res.removeHeader('content-length'); res.removeHeader('content-encoding');
+                        this.writeErrorJson(res, 504, 'timeout', errorMessage);
+                    }
+                    finish(); upstreamRes.destroy();
+                });
                 const streamDecoder = new StringDecoder('utf8');
-                const streamInterceptor = isStream && this.taskDeps
+                const streamInterceptor = isStream && !ctx.compactCommandTriggered && this.taskDeps
                     ? new LlsTaskStreamingInterceptor({
                         service: this.taskDeps.llsTaskService,
                         autoContinueScheduler: this.taskDeps.autoContinueScheduler,
@@ -465,6 +353,7 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
                 // 将上游状态码与响应头透传给 Claude Code。
                 res.statusCode = upstreamRes.statusCode ?? 502;
                 for (const key of Object.keys(upstreamRes.headers)) {
+                    if (httpFailed && !(key === 'retry-after' && /^\d{1,8}$/.test(String(upstreamRes.headers[key])))) continue;
                     if (isStream && key.toLowerCase() === 'content-length') continue;
                     const value = upstreamRes.headers[key];
                     if (value === undefined) continue;
@@ -503,10 +392,16 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
                 upstreamRes.on('end', () => {
                     if (!res.writableEnded) {
                         const rawResponseBody = Buffer.concat(responseChunks).toString('utf-8');
-                        // 上游非 2xx 时把「实际出站请求体 + 响应」成对落盘，便于定位
-                        // 400（缓存断点 ttl 混用等）对应的确切请求，不依赖二次复现。
+                        // Record opt-in status and byte counts, not the request or upstream error body.
                         if (typeof responseStatus === 'number' && responseStatus >= 400 && this.recorder) {
                             void this.recorder.recordUpstreamError(responseStatus, bodyText, rawResponseBody);
+                        }
+                        if (httpFailed) {
+                            try { ctx.outcome?.json(JSON.parse(rawResponseBody)); } catch { /* HTTP status remains authoritative. */ }
+                            const { error } = publicUpstreamHttpFailure(responseStatus ?? 502, rawResponseBody, relayDiagnosticSecrets(ctx));
+                            this.writeErrorJson(res, responseStatus ?? 502, error.type, error.message);
+                            finish();
+                            return;
                         }
                         if (isStream) {
                             const decodedTail = streamDecoder.end();
@@ -522,7 +417,7 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
                             return;
                         }
                         try { ctx.outcome?.json(JSON.parse(rawResponseBody)); } catch { ctx.outcome?.fail('upstream_inline_error', 'invalid_json'); }
-                        const finalBody = usageReporter.forwardJson(this.taskDeps
+                        const finalBody = usageReporter.forwardJson(!ctx.compactCommandTriggered && this.taskDeps
                             ? interceptAnthropicResponse(rawResponseBody, upstreamRes.headers['content-type'], {
                                 service: this.taskDeps.llsTaskService,
                                 autoContinueScheduler: this.taskDeps.autoContinueScheduler,
@@ -547,7 +442,7 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
                 ctx.outcome?.fail('upstream_connect', (err as NodeJS.ErrnoException).code, false, err.message);
                 errorMessage = err.message;
                 Logger.error(`上游请求错误：${safeRelayDiagnostic(err.message, relayDiagnosticSecrets(ctx))}`);
-                this.writeErrorJson(res, 502, 'bad_gateway', `上游请求失败：${err.message}`);
+                this.writeErrorJson(res, 502, 'bad_gateway', `上游请求失败：${safeRelayDiagnostic(err.message, relayDiagnosticSecrets(ctx))}`);
                 usageReporter.end('error');
                 finish();
             });
@@ -562,6 +457,7 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
         });
 
         await this.safeRecord({
+            requestId: ctx.usageContext?.requestId, sessionId: ctx.usageContext?.sessionId,
             providerId: provider.id,
             modelId,
             upstreamUrl: upstreamUrl.toString(),
@@ -608,10 +504,9 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
      *
      * @param entry 待落盘的快照数据。
      */
-    private async safeRecord(entry: Parameters<DebugRecorder['record']>[0]): Promise<void> {
+    private async safeRecord(entry: Parameters<DebugRecorder['recordChatSnapshot']>[0]): Promise<void> {
         if (!this.recorder) return;
         try {
-            await this.recorder.record(entry);
             await this.recorder.recordChatSnapshot(entry);
         } catch (err) {
             const message = err instanceof Error ? err.message : String(err);

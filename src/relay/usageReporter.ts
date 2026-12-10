@@ -16,6 +16,7 @@
 
 import { requestUsageRegistry, type RequestUsageRegistry } from '../chatRuntime/requestUsage';
 import type { UpstreamRequestContext } from './router';
+import { collectOpenAIUsage, splitOpenAIUsage, type OpenAIUsageCounts } from './converters/openAIUsage';
 import { Logger } from '../logger';
 import { bindJsonResponseIdentity, ResponseIdentityStream } from './responseIdentity';
 import { relayDiagnosticSecrets, safeRelayDiagnostic } from './failureDiagnostics';
@@ -88,6 +89,16 @@ export class UsageReporter {
 
     /** 已聚合的 usage 信息。 */
     private readonly report: UsageReport = {};
+    private upstreamCounts?: OpenAIUsageCounts;
+
+    /** Select upstream usage as the metering source; converted Anthropic frames still carry CLI-compatible numeric defaults.
+     * @param protocol Original upstream schema.
+     * @returns Callback for each original usage object, including output-only stream updates.
+     */
+    public observeOpenAIUsage(protocol: 'chat' | 'responses'): (usage: unknown) => void {
+        const counts = this.upstreamCounts ??= {};
+        return usage => collectOpenAIUsage(usage, protocol, counts);
+    }
 
     /** 是否已经触发过上报，避免 end 时重复上报。 */
     private reported = false;
@@ -127,6 +138,11 @@ export class UsageReporter {
 
     /** 终止状态；错误事件优先于普通流结束。 */
     private status: RequestUsageStatus = 'completed';
+
+    /** Record a known upstream HTTP error without settling early; its body may still supply usage. */
+    public markError(): void {
+        if (!this.reported) this.status = 'error';
+    }
 
     /**
      * 喂入一段 Anthropic SSE 文本（流式专用）。
@@ -251,7 +267,7 @@ export class UsageReporter {
      * @param usageJson Anthropic usage 对象。
      */
     private collectUsage(usageJson: unknown): void {
-        if (!isRecord(usageJson)) return;
+        if (!isRecord(usageJson) || this.upstreamCounts) return;
         const input = readPositiveNumber(usageJson.input_tokens);
         if (input !== undefined) this.report.inputTokens = input;
         const output = readPositiveNumber(usageJson.output_tokens);
@@ -267,6 +283,15 @@ export class UsageReporter {
      */
     private flushReport(): void {
         if (this.reported) return;
+        if (this.upstreamCounts) {
+            const usage = splitOpenAIUsage(this.upstreamCounts);
+            this.report.inputTokens = usage.inputTokens;
+            this.report.outputTokens = usage.outputTokens;
+            this.report.cacheReadInputTokens = usage.cacheReadTokens;
+            // Preserve the existing read-only OpenAI cache convention when the input total is known.
+            this.report.cacheCreationInputTokens = usage.cacheWriteTokens ??
+                (usage.inputTokens !== undefined && usage.cacheReadTokens !== undefined ? 0 : undefined);
+        }
         if (this.report.context) {
             this.report.summary = normalizeRequestUsage(this.report.context, this.report, this.status);
             this.registry.recordRequestUsage(this.report.summary);

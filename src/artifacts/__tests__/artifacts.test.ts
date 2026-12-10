@@ -76,6 +76,25 @@ test("one signed index, live Markdown, immutable screenshots and private grants"
   await fs.writeFile(catalog, JSON.stringify(v));
   await assert.rejects(index.list(0), /INVALID_INDEX/);
 });
+/** R20: a workspace root alias is accepted, without authorizing its siblings or following a retargeted alias. */
+test('R20 alias and canonical root share one artifact index without expanding its boundary', async t => {
+  const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'r20-artifact-')));
+  t.after(() => fs.rm(base,{recursive:true,force:true}));
+  const root=path.join(base,'project'), other=path.join(base,'project-other'), alias=path.join(base,'alias');
+  await fs.mkdir(root); await fs.mkdir(other); await fs.symlink(root,alias,'junction');
+  for(const dir of [root,other]) await fs.writeFile(path.join(dir,'note.md'),'fixture');
+  const idx=new ArtifactIndex(alias,'scope','fixture',()=>{});
+  const capture=(file:string,call:string)=>idx.capture({name:'Write',input:{file_path:file},call,content:null});
+  const id=await capture(path.join(alias,'note.md'),'one'); assert.ok(id);
+  assert.equal(await capture(path.join(root,'note.md'),'two'),id); assert.equal((await idx.read(id,'md')).row.name,'note.md');
+  assert.equal((await new ArtifactIndex(root,'scope','fixture',()=>{}).list(0)).items.length,1);
+  await assert.rejects(capture(path.join(other,'note.md'),'outside'));
+  await fs.symlink(other,path.join(root,'out'),'junction');await assert.rejects(capture('out/note.md','link'));
+  await fs.unlink(alias); await fs.symlink(other,alias,'junction');await assert.rejects(idx.list(0));
+  await assert.rejects(new ArtifactIndex(alias,'scope','fixture',()=>{},root).cleanup(), /STALE_TARGET/);
+  await assert.rejects(fs.stat(path.join(other,'.LLSOAI')),{code:'ENOENT'});
+});
+
 /** Feed the actual CLI event parser used by both desktop runtimes; reject unpaired and failed results. */
 test("artifact observer gets original screenshot only on a matching successful tool result", () => {
   const { StreamJsonCliAdapter } =

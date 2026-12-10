@@ -99,7 +99,7 @@ for (const mode of ['off', 'passthrough'] as const) {
                     assert.equal(result.content.some(block => block.type === 'thinking'), mode === 'passthrough');
                     assert.equal(JSON.stringify(result).includes('NOT_VISIBLE'), false);
                 }
-                assert.deepEqual(requestBody?.reasoning, mode === 'passthrough' ? { summary: 'auto' } : undefined);
+                assert.equal(requestBody?.reasoning, undefined, 'No explicit reasoning request; a provider-supplied summary still follows the display mode');
             } finally {
                 if (timer) clearTimeout(timer);
                 release?.();

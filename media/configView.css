@@ -565,6 +565,8 @@ body {
 
 /* ===== 顶部广告位 ===== */
 .ad-banner {
+    /* Confine the AD badge's stacking level to its own banner, below editor overlays. */
+    isolation: isolate;
     position: relative;
     display: block;
     margin: 0 0 16px;
@@ -1135,6 +1137,9 @@ textarea {
     padding: 16px;
     background: var(--bg);
 }
+
+/* Long model IDs in the deletion review wrap inside the existing modal. */
+.provider-removal { overflow-wrap: anywhere; }
 
 .modal-footer {
     display: flex;

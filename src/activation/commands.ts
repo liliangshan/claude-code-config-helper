@@ -24,20 +24,23 @@ import { SharedOpenApiCopilotSettingsPanel } from '../views/sharedSettingsView';
 import { openBuiltInChat } from './chatEntry';
 import { renameSidebarChat } from '../chatRuntime/webviewMessages';
 import { openHelp } from './help';
+import { recoverImageConfiguration } from '../imageTools/entry';
 
 /**
  * 执行一个可能抛错的命令动作，失败时记日志并弹错误提示。
  *
  * @param label 用于日志与提示的动作名称。
  * @param action 实际执行的异步动作。
+ * @returns 成功时保留动作结果；错误已提示时返回 undefined，调用方不得据此继续启动。
  */
-async function runCommandGuarded(label: string, action: () => Promise<void>): Promise<void> {
+async function runCommandGuarded<T>(label: string, action: () => Promise<T>): Promise<T | undefined> {
     try {
-        await action();
+        return await action();
     } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         Logger.error(`${label}失败：${message}`);
         await vscode.window.showErrorMessage(`${label}失败：${message}`);
+        return undefined;
     }
 }
 
@@ -52,6 +55,8 @@ export function registerAllCommands(context: vscode.ExtensionContext): void {
 
     context.subscriptions.push(
         vscode.commands.registerCommand(COMMANDS.openHelp, openHelp),
+        vscode.commands.registerCommand('claudeRouter.image.recoverConfig', () =>
+            runCommandGuarded('恢复损坏的图像配置', recoverImageConfiguration)),
         vscode.commands.registerCommand(COMMANDS.openConfigPanel, async () => {
             const provider = getConfigViewProvider();
             if (provider) { await provider.focus(); return; }
@@ -77,7 +82,7 @@ export function registerAllCommands(context: vscode.ExtensionContext): void {
             await runCommandGuarded('打开内置 Chat', openBuiltInChat);
         }),
         vscode.commands.registerCommand(COMMANDS.chatSelectCli, async () => {
-            await runCommandGuarded('选择 Chat CLI', selectChatCli);
+            return runCommandGuarded('选择 Chat CLI', selectChatCli);
         }),
         vscode.commands.registerCommand(COMMANDS.chatRestart, async () => {
             await runCommandGuarded('重启本地中转与 Chat CLI', restartChatRelayAndCli);
@@ -107,7 +112,8 @@ export function registerAllCommands(context: vscode.ExtensionContext): void {
             clearLlsCcaiTask();
         }),
         vscode.commands.registerCommand(COMMANDS.testSimulateEnter, async () => {
-            await runCommandGuarded('模拟回车测试', runSimulateEnterTest);
+            // 共享设置页的手动交接测试；保留历史命令 ID，不模拟系统按键。
+            await runCommandGuarded('测试外部聊天输入', runSimulateEnterTest);
         }),
         vscode.commands.registerCommand(COMMANDS.exportConfig, openConfigPanel),
         vscode.commands.registerCommand(COMMANDS.importConfig, openConfigPanel)

@@ -10,11 +10,11 @@
 import { shutdownRemoteWorkspace } from '../remoteWorkspace/entry';
 import { shutdownImages } from '../imageTools/entry';
 import { shutdownEditorChat } from '../editorChat/entry';
-import { flushPersistedChatSession } from '../chatRuntime/chatSession';
+import { flushPersistedChatSession, getTokenBudgetServiceRef, setTokenBudgetServiceRef } from '../chatRuntime/chatSession';
 import { Logger } from '../logger';
 import { disposeCliLifecycleServices } from '../chatRuntime/cliLifecycle';
 import type { ChatRoute } from '../chat/protocol';
-import { routes } from '../chatRuntime/routeState';
+import { clearMainQuestions, routes } from '../chatRuntime/routeState';
 import { cancelPendingResend, clearHttpExpectation, requestRecoveryController } from '../chatRuntime/selfHealing';
 import * as runtime from '../runtime';
 import { getAutoContinueScheduler, setAutoContinueScheduler } from '../taskFlow/taskFlowCommands';
@@ -34,13 +34,17 @@ function disposeRouteAdapters(): void {
     }
 }
 
-/** 释放全部路由的 CLI 子进程。 */
-function disposeRouteProcesses(): void {
-    for (const kind of ROUTE_DISPOSE_ORDER) {
-        const route = routes[kind];
-        route.process?.dispose();
-        route.process = undefined;
-    }
+/** Await owned children (a synchronous VS Code dispose may already have started the same shutdown).
+ * Release handles only after confirmation. Other routes still clean up if one cannot stop.
+ */
+export async function closeRouteProcesses(): Promise<void> {
+    const failures = await Promise.allSettled(ROUTE_DISPOSE_ORDER.map(async kind => {
+        const route = routes[kind], child = route.process;
+        if (!child) return;
+        await child.close();
+        if (route.process === child) route.process = undefined;
+    }));
+    if (failures.some(result => result.status === 'rejected')) throw new Error('停用时未能确认 CLI 子进程退出');
 }
 
 /**
@@ -70,11 +74,13 @@ export async function shutdownExtension(): Promise<void> {
     getWakeupScheduler()?.dispose();
     setWakeupScheduler(undefined);
 
-    runtime.getRelayServer()?.dispose();
-    runtime.setRelayServer(undefined);
-
     disposeRouteAdapters();
-    disposeRouteProcesses();
+    clearMainQuestions();
+    // Do not abandon other resources on a failed stop; surface it after all disposals.
+    let stopFailure: unknown;
+    try { await closeRouteProcesses(); } catch (error) { stopFailure = error; }
+    await runtime.getRelayServer()?.dispose();
+    runtime.setRelayServer(undefined);
 
     runtime.getChatViewHost()?.dispose();
     runtime.setChatViewHost(undefined);
@@ -82,10 +88,16 @@ export async function shutdownExtension(): Promise<void> {
 
     runtime.getConfigViewProvider()?.dispose();
     runtime.setConfigViewProvider(undefined);
-    runtime.getLlsTaskService()?.dispose();
+    const taskService = runtime.getLlsTaskService();
+    let checkpointFailure: unknown;
+    try { await getTokenBudgetServiceRef()?.dispose(); setTokenBudgetServiceRef(undefined); } catch (error) { checkpointFailure = error; }
+    try { await taskService?.flush(); } catch (error) { checkpointFailure ??= error; }
+    taskService?.dispose();
     runtime.setLlsTaskService(undefined);
     runtime.getConfigManager()?.dispose();
     runtime.setConfigManager(undefined);
     runtime.setExtensionContext(undefined);
     runtime.setSettingsWriter(undefined);
+    if (stopFailure) throw stopFailure;
+    if (checkpointFailure) throw checkpointFailure;
 }

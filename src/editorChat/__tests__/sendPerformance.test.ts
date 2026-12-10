@@ -19,9 +19,9 @@ function fixture() {
     const owner = Object.create(EditorChatRuntime.prototype) as any;
     const saves: Array<() => void> = [], posts: any[] = [], sent: string[] = [];
     const data = { conversationId: 'fixture', cwd: '/fixture', settings: {}, messages: [], draft: { text: '', attachments: [] }, revision: 0 };
-    Object.assign(owner, { data, closed: false, busy: false, restarting: false, sendInProgress: false, sendEpoch: 0,
+    Object.assign(owner, { data, wakeupQueue: [], closed: false, busy: false, restarting: false, sendInProgress: false, sendEpoch: 0,
         generation: 1, draftRevision: 0, settingsQueue: Promise.resolve(), manager: { getResolvedUiLanguage: () => 'en' },
-        recovery: { beginTurn: () => ({}), cancelRecovery() {} }, notificationRuns: { begin() {}, unknown() {}, end() {} },
+        requestIdentities: new Map(), recovery: { beginTurn: () => ({}), cancelRecovery() {} }, notificationRuns: { begin() {}, unknown() {}, end() {} },
         relay: { active: false, compactionFailures: { reset() {} } }, continuation: { cancel() {} }, background: new Set(),
         post: (message: unknown) => posts.push(message), ensureCli: async () => {},
         store: { save: () => new Promise<void>(resolve => saves.push(resolve)) },

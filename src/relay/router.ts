@@ -11,21 +11,21 @@
  * Vendored from liliangshan.openapi-compatible-copilot@3.0.3, last-sync 2026-05-20。
  */
 
-import * as fs from 'fs/promises';
+import type { DebugRecorder } from './debugRecorder';
 import * as http from 'http';
-import * as path from 'path';
-import * as vscode from 'vscode';
 
 import type { ChatRoute } from '../chat/protocol';
 import type { ConfigManager } from '../configManager';
 import { readCompactionConfigFromVscode } from '../chatRuntime/compactionConfig';
 import { Logger } from '../logger';
+import { parseMessagesRequest, InvalidMessagesRequest, writeInvalidMessages } from './requestValidation';
 import { refreshImageToolsForRequest } from '../imageTools/entry';
 import type { AutoContinueScheduler } from '../llsTask/autoContinue';
 import { isLlsCcaiTaskTriggered } from '../llsTask/detector';
 import type { LlsTaskService } from '../llsTask/service';
 import { requestUsageRegistry, type RequestUsageRegistry } from '../chatRuntime/requestUsage';
 import { createRequestUsageContext, readRequestSessionId, type RequestUsageContext } from './requestUsage';
+import { isClaudeCodeSideTrackRequest } from './taskRequestInjection';
 import { isClaudeCompactCommandRequest } from './summCommand';
 import { CompactionFailureGuard, forwardDedicatedCompaction, writeCompactionFailure } from './compactionFailure';
 import type {
@@ -135,6 +135,8 @@ export function parseLocalCliPath(path: string): ParsedLocalCliPath | undefined 
 
 /** 创建路由器所需的依赖。 */
 export interface RelayRouterDeps {
+    /** Only the main relay is wired to the opt-in metadata recorder. */
+    debugRecorder?: DebugRecorder;
     /** 配置管理器，提供 provider/currentModel 读取能力。 */
     configManager: ConfigManager;
     /** 上游适配器列表，按 apiType 选择匹配。 */
@@ -142,6 +144,8 @@ export interface RelayRouterDeps {
     /** 上游超时通知回调，用于宿主层触发自动续发。 */
     onUpstreamTimeout?: (kind: UpstreamTimeoutKind) => void;
     /** 上游请求生命周期回调，用于宿主按 normal/taskFlow 路由维护执行中状态。 */
+    /** Capture the recovery observer at HTTP admission, before potentially slow body and provider reads. */
+    captureRecoveryStart?: () => (info: RelayUpstreamRequestInfo) => void;
     onUpstreamRequestStart?: (info: RelayUpstreamRequestInfo) => void;
     onUpstreamRequestEnd?: (info: RelayUpstreamRequestInfo) => void;
     /** 结构化请求终态；不同于 adapter 返回通知。 */
@@ -312,70 +316,6 @@ function buildTaskFlowCompactSummary(service: LlsTaskService | undefined): strin
     return '<summary>Task-flow pre-continue compaction completed. Continue with the next user message.</summary>';
 }
 
-interface CompactRequestSnapshotInput {
-    req: http.IncomingMessage;
-    route: ChatRoute;
-    providerId: string;
-    modelId: string;
-    apiType: ApiType;
-    rawBody: string;
-    parsedBody: unknown | null;
-}
-
-/**
- * 将压缩前的完整请求保存到工作区 `.LLSOAI/chat/yyyy-MM-dd/`。
- *
- * @param input 压缩请求及路由信息。
- * @returns 快照保存完成；IO 错误仅记录日志，不影响压缩流程。
- */
-async function saveCompactRequestSnapshot(input: CompactRequestSnapshotInput): Promise<void> {
-    try {
-        const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri;
-        const workspacePath = workspaceFolder?.fsPath ?? process.cwd();
-        const now = new Date();
-        const dateText = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-        const dir = path.join(workspacePath, '.LLSOAI', 'chat', dateText);
-        await fs.mkdir(dir, { recursive: true });
-        const timestamp = now.toISOString();
-        const safeStamp = timestamp.replace(/[:.]/g, '-');
-        const filename = `compact-request-${safeStamp}-${Math.random().toString(36).slice(2, 8)}.json`;
-        const parsed = input.parsedBody && typeof input.parsedBody === 'object'
-            ? input.parsedBody as { stream?: unknown; model?: unknown; messages?: unknown }
-            : undefined;
-        const payload = {
-            timestamp,
-            method: input.req.method ?? '',
-            url: input.req.url ?? '',
-            route: input.route,
-            path: (input.req.url ?? '').split('?', 1)[0],
-            providerId: input.providerId,
-            modelId: input.modelId,
-            apiType: input.apiType,
-            stream: typeof parsed?.stream === 'boolean' ? parsed.stream : undefined,
-            requestModel: typeof parsed?.model === 'string' ? parsed.model : undefined,
-            headers: sanitizeHeaders(input.req.headers),
-            rawBody: input.rawBody,
-            parsedBody: input.parsedBody
-        };
-        const filePath = path.join(dir, filename);
-        await fs.writeFile(filePath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-        Logger.info(`[compact] 已保存压缩请求快照：${filePath}`);
-    } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        Logger.warn(`[compact] 保存压缩请求快照失败：${message}`);
-    }
-}
-
-function sanitizeHeaders(headers: http.IncomingHttpHeaders): Record<string, string | string[]> {
-    const safe: Record<string, string | string[]> = {};
-    for (const [key, value] of Object.entries(headers)) {
-        const normalized = key.toLowerCase();
-        if (/authorization|api[-_]?key|token|secret|cookie/.test(normalized)) continue;
-        if (typeof value === 'string' || Array.isArray(value)) safe[key] = value;
-    }
-    return safe;
-}
-
 /**
  * 创建 Relay 路由处理函数。
  *
@@ -412,6 +352,7 @@ export function createRelayRouter(deps: RelayRouterDeps): RelayRequestHandler {
         }
         const route = parsedPath.route;
         const usageGeneration = requestUsageRegistry.generationToken();
+        const observeRecovery = deps.captureRecoveryStart?.();
 
         let rawBody = '';
         try {
@@ -423,19 +364,16 @@ export function createRelayRouter(deps: RelayRouterDeps): RelayRequestHandler {
             return;
         }
 
-        let parsedBody: unknown | null = null;
-        try {
-            parsedBody = rawBody ? JSON.parse(rawBody) : null;
-        } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            writeJsonError(res, 400, 'invalid_request_error', `请求体不是合法 JSON：${message}`);
+        let parsedBody: unknown;
+        try { parsedBody = parseMessagesRequest(rawBody); }
+        catch (error) {
+            if (!(error instanceof InvalidMessagesRequest)) throw error;
+            writeInvalidMessages(res, error);
             return;
         }
-
-        const messages = parsedBody && typeof parsedBody === 'object'
-            ? (parsedBody as { messages?: unknown }).messages
-            : undefined;
-        const llsTaskCreateTriggered = !!llsTaskService
+        const compactCommandTriggered = isClaudeCompactCommandRequest(parsedBody);
+        const messages = (parsedBody as { messages?: unknown }).messages;
+        const llsTaskCreateTriggered = !compactCommandTriggered && !!llsTaskService
             && !llsTaskService.hasActiveWorkflow()
             && isLlsCcaiTaskTriggered(messages);
         if (llsTaskCreateTriggered) {
@@ -445,8 +383,6 @@ export function createRelayRouter(deps: RelayRouterDeps): RelayRequestHandler {
             // create 工具与系统规则。
             llsTaskService.markWorkflowCreationPending();
         }
-
-        const compactCommandTriggered = isClaudeCompactCommandRequest(parsedBody);
 
         // 解析目标模型：优先取请求体中的 model 字段，否则回退到当前模型选择。
         // Claude CLI 原生 /compact 走普通模型配置，避免专家/方案/审查路由抢走压缩。
@@ -459,6 +395,7 @@ export function createRelayRouter(deps: RelayRouterDeps): RelayRequestHandler {
             compactionFailures.fail(compactionSessionId);
             const usageContext = createRequestUsageContext(parsedBody, route, compactionModel?.providerId ?? '', compactionModel?.modelId ?? '', true);
             const info = { route, providerId: usageContext.providerId, modelId: usageContext.modelId, usageContext };
+            observeRecovery?.(info);
             onUpstreamRequestStart?.(info);
             const outcome = new RequestOutcomeReporter(usageContext, deps.onUpstreamRequestOutcome);
             try { writeCompactionFailure(res, reason, outcome); }
@@ -467,7 +404,7 @@ export function createRelayRouter(deps: RelayRouterDeps): RelayRequestHandler {
                 finally { onUpstreamRequestEnd?.(info); }
             }
         };
-        if (compactCommandTriggered && compactionFailures.hasFailed(compactionSessionId)) {
+        if (compactionConfig?.enabled && compactionFailures.hasFailed(compactionSessionId)) {
             failCompaction('This compaction already failed; automatic upstream retries are disabled.'); return;
         }
         if (compactCommandTriggered && compactionConfig?.enabled && !compactionModel) {
@@ -529,16 +466,9 @@ export function createRelayRouter(deps: RelayRouterDeps): RelayRequestHandler {
             return;
         }
 
+        const usageContext = createRequestUsageContext(parsedBody, route, providerId, modelId, compactCommandTriggered, provider.apiType);
         if (compactCommandTriggered) {
-            void saveCompactRequestSnapshot({
-                req,
-                route,
-                providerId,
-                modelId,
-                apiType: provider.apiType,
-                rawBody,
-                parsedBody
-            });
+            void deps.debugRecorder?.recordCompactRequest(route, provider.apiType, usageContext.requestId);
             const localTaskFlowSummary = buildTaskFlowCompactSummary(llsTaskService);
             if (localTaskFlowSummary) {
                 Logger.info('[compact] 任务流本地压缩：直接返回任务流摘要 SSE，不请求上游模型');
@@ -550,16 +480,19 @@ export function createRelayRouter(deps: RelayRouterDeps): RelayRequestHandler {
         Logger.info(
             `Relay 转发：${providerId}/${modelId} -> ${safeRelayDiagnostic(provider.baseUrl, relayDiagnosticSecrets({ provider, req }))}（apiType=${provider.apiType}）`
         );
-        const usageContext = createRequestUsageContext(parsedBody, route, providerId, modelId, compactCommandTriggered, provider.apiType);
         const requestInfo = { route, providerId, modelId, usageContext };
+        // A title/structured side request is activity, not proof of delivery of a main-chat prompt.
+        if (observeRecovery && (compactCommandTriggered || !isClaudeCodeSideTrackRequest(parsedBody as Record<string, unknown>))) observeRecovery(requestInfo);
         onUpstreamRequestStart?.(requestInfo);
+        // Summary traffic counts as busy, but is not a normal tool-result round that disarms the idle watchdog.
+        if (!compactCommandTriggered && route === 'normal') deps.autoContinueScheduler?.notifyRequestStarted();
         const outcome = new RequestOutcomeReporter(usageContext, deps.onUpstreamRequestOutcome, relayDiagnosticSecrets({ provider, req }));
-        const selectedEffort = configManager.getChatReasoningEffort?.() ?? 'auto';
+        const selectedEffort = compactCommandTriggered ? 'auto' : configManager.getChatReasoningEffort?.() ?? 'auto';
         const reasoningEffort = selectedEffort === 'auto' ? undefined : selectedEffort;
         try {
-            const refreshedBody = await refreshImageToolsForRequest(parsedBody);
+            const refreshedBody = compactCommandTriggered ? parsedBody : await refreshImageToolsForRequest(parsedBody);
             if (refreshedBody !== parsedBody) { parsedBody = refreshedBody; rawBody = JSON.stringify(refreshedBody); }
-            const context = { req, res, provider, modelId, rawBody, parsedBody, reasoningEffort, usageContext, usageGeneration, outcome, llsTaskCreateTriggered, compactCommandTriggered, onUpstreamTimeout };
+            const context = { req, res, provider, modelId, rawBody, parsedBody, reasoningEffort, usageContext, usageGeneration, outcome, llsTaskCreateTriggered, compactCommandTriggered, onUpstreamTimeout: compactCommandTriggered ? undefined : onUpstreamTimeout };
             if (compactionModel) await compactionFailures.forward(compactionSessionId, res, outcome, () => forwardDedicatedCompaction(adapter, context));
             else await adapter.handle(context);
         } catch (error) {

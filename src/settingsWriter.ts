@@ -6,22 +6,17 @@
  *
  * 1. 清理历史 Relay 版本写入的 ANTHROPIC_* 等环境变量条目；
  * 2. 用 {@link stripManagedVars} 剥离上一次本扩展写过的条目，保留用户手加的变量；
- * 3. 根据任务流配置同步官方 Claude Code 危险权限开关。
+ * 不触碰 CLI 全局模型与用户自设权限。
  */
 
 import * as vscode from 'vscode';
 
-import { applyCurrentModelToClaudeCli } from './claudeCliSettings';
 import {
-    CONFIG_NAMESPACE,
-    CLAUDE_CODE_ALLOW_DANGEROUSLY_SKIP_PERMISSIONS_KEY,
     CLAUDE_CODE_DISABLE_LOGIN_PROMPT_KEY,
     CLAUDE_CODE_ENV_VARS_KEY,
-    CLAUDE_CODE_INITIAL_PERMISSION_MODE_KEY,
     CLAUDE_CODE_NAMESPACE,
     MANAGED_ENV_KEYS,
-    MANAGED_MARKER,
-    TASK_FLOW_BYPASS_PERMISSIONS_KEY
+    MANAGED_MARKER
 } from './constants';
 import { Logger } from './logger';
 import type { CurrentModelSelection } from './types';
@@ -112,18 +107,6 @@ export function buildManagedVars(
  * 所有写入均落到 {@link vscode.ConfigurationTarget.Global}。
  */
 export class SettingsWriter {
-    /**
-     * 把当前模型同步到 Claude Code CLI 全局配置文件。
-     *
-    * CLI 原生命令会读取 `~/.claude/settings.json` 中的 `model` 字段；
-    * 这里写入带提供商前缀的中转模型 ID，便于后端按 `providerId/modelId` 路由。
-     *
-     * @param currentModel 当前模型选择；为空时删除 CLI settings 中的 model 字段。
-     */
-    public async applyClaudeCliModel(currentModel: CurrentModelSelection | null): Promise<void> {
-        await applyCurrentModelToClaudeCli(currentModel);
-    }
-
     /** Remove only the legacy marker block from the global layer; never promote workspace overrides. */
     private async cleanGlobalEnv(cfg: vscode.WorkspaceConfiguration): Promise<void> {
         const stored = cfg.inspect<EnvVar[]>(CLAUDE_CODE_ENV_VARS_KEY)?.globalValue;
@@ -135,20 +118,10 @@ export class SettingsWriter {
         await cfg.update(CLAUDE_CODE_ENV_VARS_KEY, kept.length ? kept : undefined, vscode.ConfigurationTarget.Global);
     }
 
-    /**
-     * 清理历史 HTTP Relay 写入的 Claude Code 配置。
-     *
-     * 新版内置 Chat 已不再启动本地 HTTP Relay，因此启动时只移除旧版 managed
-     * 环境变量块，避免官方 Claude Code 继续指向已不存在的 127.0.0.1 端口。
-    * 同时继续同步任务流权限设置；模型由内置 Chat 启动参数 `--model` 控制，不再写入 Claude CLI settings.json。
-     *
-     * @param currentModel 当前模型选择；为空时清空 Claude CLI 模型配置。
-     */
-    public async cleanupLegacyRelaySettings(currentModel: CurrentModelSelection | null): Promise<void> {
+    /** Remove only marked legacy environment entries; the global CLI model is owned by its user. */
+    public async cleanupLegacyRelaySettings(): Promise<void> {
         const cfg = vscode.workspace.getConfiguration(CLAUDE_CODE_NAMESPACE);
         await this.cleanGlobalEnv(cfg);
-        await this.applyTaskFlowPermissionMode();
-        await this.applyClaudeCliModel(currentModel);
 
         Logger.info('已检查历史 Relay settings');
     }
@@ -162,7 +135,6 @@ export class SettingsWriter {
     public async deactivate(): Promise<void> {
         const cfg = vscode.workspace.getConfiguration(CLAUDE_CODE_NAMESPACE);
         await this.cleanGlobalEnv(cfg);
-        await this.applyClaudeCliModel(null);
 
         Logger.info('已清除本扩展写入的 Claude Code 环境变量');
     }
@@ -187,48 +159,4 @@ export class SettingsWriter {
         };
     }
 
-    /**
-     * 根据本扩展任务流全局开关联动写入官方 Claude Code 的危险权限配置。
-     *
-     * 官方扩展只有同时满足：
-     * - `claudeCode.initialPermissionMode = "bypassPermissions"`
-     * - `claudeCode.allowDangerouslySkipPermissions = true`
-     * 才会真正让新会话进入绕过权限确认模式；否则会降级为 default。
-     */
-    private async applyTaskFlowPermissionMode(): Promise<void> {
-        const enabled = vscode.workspace
-            .getConfiguration(CONFIG_NAMESPACE)
-            .get<boolean>(TASK_FLOW_BYPASS_PERMISSIONS_KEY, false);
-        const cfg = vscode.workspace.getConfiguration(CLAUDE_CODE_NAMESPACE);
-        if (enabled) {
-            await cfg.update(
-                CLAUDE_CODE_INITIAL_PERMISSION_MODE_KEY,
-                'bypassPermissions',
-                vscode.ConfigurationTarget.Global
-            );
-            await cfg.update(
-                CLAUDE_CODE_ALLOW_DANGEROUSLY_SKIP_PERMISSIONS_KEY,
-                true,
-                vscode.ConfigurationTarget.Global
-            );
-            return;
-        }
-
-        const initialInspect = cfg.inspect<string>(CLAUDE_CODE_INITIAL_PERMISSION_MODE_KEY);
-        const skipInspect = cfg.inspect<boolean>(CLAUDE_CODE_ALLOW_DANGEROUSLY_SKIP_PERMISSIONS_KEY);
-        if (initialInspect?.globalValue === 'bypassPermissions') {
-            await cfg.update(
-                CLAUDE_CODE_INITIAL_PERMISSION_MODE_KEY,
-                'default',
-                vscode.ConfigurationTarget.Global
-            );
-        }
-        if (skipInspect?.globalValue === true) {
-            await cfg.update(
-                CLAUDE_CODE_ALLOW_DANGEROUSLY_SKIP_PERMISSIONS_KEY,
-                false,
-                vscode.ConfigurationTarget.Global
-            );
-        }
-    }
 }

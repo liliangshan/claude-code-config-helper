@@ -26,45 +26,52 @@ export interface McpToolHttpRequestBody<TName extends string = string> {
     arguments?: Record<string, unknown>;
 }
 
-/**
- * 发送 JSON POST 请求并解析 JSON 响应。
- *
- * @param port 目标端口。
- * @param path relay HTTP 路径。
- * @param body 请求体。
- * @returns 解析后的响应体。
- */
-function postJson<T>(port: number, path: string, body: unknown): Promise<T> {
+/** Response allowance includes encoded browser screenshots; aligned with the independent editor bridge. */
+export const MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
+/** Absolute deadline, including a stalled connection or a response which never reaches EOF. */
+export const BRIDGE_TIMEOUT_MS = 120_000;
+
+/** Forward once to loopback. Consume bounded raw bytes, and cancel the transport on every unfinished exit. */
+async function postJson<T>(port: number, path: string, body: unknown, signal?: AbortSignal): Promise<T> {
     const payload = JSON.stringify(body);
-    return new Promise<T>((resolve, reject) => {
-        const req = http.request({
-            host: '127.0.0.1',
-            port,
-            path,
-            method: 'POST',
-            headers: {
-                'content-type': 'application/json',
-                'content-length': Buffer.byteLength(payload)
-            }
-        }, (res) => {
-            let data = '';
-            res.setEncoding('utf-8');
-            res.on('data', (chunk) => { data += chunk; });
-            res.on('end', () => {
-                if ((res.statusCode ?? 500) >= 400) {
-                    reject(new Error(data || `HTTP ${res.statusCode}`));
-                    return;
-                }
-                try {
-                    resolve(JSON.parse(data) as T);
-                } catch (err) {
-                    reject(err);
-                }
-            });
+    if (Buffer.byteLength(payload) > MAX_BODY_BYTES) throw new Error('MCP request too large');
+    const controller = new AbortController();
+    const cancel = () => controller.abort(new Error('MCP request cancelled'));
+    if (signal?.aborted) cancel();
+    controller.signal.throwIfAborted();
+    signal?.addEventListener('abort', cancel, {once:true});
+    const timer = setTimeout(() => controller.abort(new Error('MCP relay timeout')), BRIDGE_TIMEOUT_MS);
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let complete = false;
+    try {
+        const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+            method:'POST', redirect:'error', signal:controller.signal,
+            headers:{'content-type':'application/json'}, body:payload
         });
-        req.on('error', reject);
-        req.end(payload);
-    });
+        if (!response.ok) throw new Error(`MCP relay HTTP ${response.status}`);
+        if (Number(response.headers.get('content-length')) > MAX_RESPONSE_BYTES) throw new Error('MCP response too large');
+        reader = response.body?.getReader();
+        if (!reader) throw new Error('Empty MCP response');
+        const chunks: Uint8Array[] = []; let length = 0;
+        for (;;) {
+            const part = await reader.read();
+            if (part.done) break;
+            length += part.value.length;
+            if (length > MAX_RESPONSE_BYTES) throw new Error('MCP response too large');
+            if (part.value.length) chunks.push(part.value);
+        }
+        complete = true;
+        try { return JSON.parse(Buffer.concat(chunks, length).toString('utf8')) as T; }
+        catch { throw new Error('Invalid MCP relay JSON'); }
+    } catch (error) {
+        if (controller.signal.aborted) throw controller.signal.reason;
+        throw error;
+    } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', cancel);
+        if (!complete) { controller.abort(); void reader?.cancel().catch(() => {}); }
+        reader?.releaseLock();
+    }
 }
 
 /**
@@ -76,20 +83,29 @@ function postJson<T>(port: number, path: string, body: unknown): Promise<T> {
  */
 function readRequestBody(req: http.IncomingMessage, tooLargeMessage: string): Promise<string> {
     return new Promise((resolve, reject) => {
-        let body = '';
-        let size = 0;
-        req.setEncoding('utf-8');
-        req.on('data', (chunk: string) => {
-            size += Buffer.byteLength(chunk);
-            if (size > MAX_BODY_BYTES) {
-                reject(new Error(tooLargeMessage));
-                req.destroy();
-                return;
-            }
-            body += chunk;
-        });
-        req.on('end', () => resolve(body));
-        req.on('error', reject);
+        const chunks: Buffer[] = [];
+        let size = 0, settled = false;
+        const finish = (error?: Error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            req.off('data', data).off('end', end).off('error', failed).off('aborted', failed).off('close', failed);
+            if (error) reject(error);
+            else resolve(Buffer.concat(chunks, size).toString('utf8'));
+            chunks.length = 0;
+        };
+        const stop = (message: string) => { finish(new Error(message)); req.destroy(); };
+        const data = (chunk: Buffer | string) => {
+            const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            size += part.length;
+            if (size > MAX_BODY_BYTES) stop(tooLargeMessage);
+            else if (part.length) chunks.push(part);
+        };
+        const end = () => finish();
+        const failed = () => finish(new Error('MCP request interrupted'));
+        const timer = setTimeout(() => stop('MCP request body timeout'), BRIDGE_TIMEOUT_MS);
+        req.on('error', failed).on('aborted', failed).on('close', failed).on('end', end).on('data', data);
+        if (req.destroyed || req.aborted) failed();
     });
 }
 
@@ -101,9 +117,32 @@ function readRequestBody(req: http.IncomingMessage, tooLargeMessage: string): Pr
  * @param body 响应体。
  */
 function writeJson(res: http.ServerResponse, statusCode: number, body: unknown): void {
+    if (res.destroyed || res.writableEnded || res.headersSent) return;
     res.statusCode = statusCode;
     res.setHeader('content-type', 'application/json; charset=utf-8');
     res.end(JSON.stringify(body));
+}
+
+/** Stop waiting on disconnect or deadline, even for hosts which cannot cancel their operation. Never replay it. */
+async function runWhileConnected<T>(res: http.ServerResponse, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const controller = new AbortController();
+    const closed = () => controller.abort(new Error('MCP response disconnected'));
+    const timer = setTimeout(() => controller.abort(new Error('MCP host timeout')), BRIDGE_TIMEOUT_MS);
+    let interrupted!: () => void;
+    const stop = new Promise<never>((_, reject) => {
+        interrupted = () => reject(controller.signal.reason);
+        controller.signal.addEventListener('abort', interrupted, {once:true});
+    });
+    try {
+        res.on?.('close', closed); res.on?.('error', closed);
+        if (res.destroyed || res.writableEnded) closed();
+        return await Promise.race([stop, Promise.resolve().then(() => {
+            controller.signal.throwIfAborted(); return run(controller.signal);
+        })]);
+    } finally {
+        clearTimeout(timer); controller.signal.removeEventListener('abort', interrupted);
+        res.off?.('close', closed); res.off?.('error', closed);
+    }
 }
 
 /**
@@ -118,8 +157,8 @@ export function createHttpForwardingHost<TName extends string, TResult>(
     port: number
 ): McpToolExecutor<TName, TResult> {
     return {
-        execute: (name: TName, args: Record<string, unknown> = {}) =>
-            postJson<TResult>(port, descriptor.httpPath, { name, arguments: args })
+        execute: (name: TName, args: Record<string, unknown> = {}, signal?: AbortSignal) =>
+            postJson<TResult>(port, descriptor.httpPath, { name, arguments: args }, signal)
     };
 }
 
@@ -157,8 +196,8 @@ export function createToolRelayHandler<TName extends string>(
             const args = (body.arguments && typeof body.arguments === 'object')
                 ? body.arguments as Record<string, unknown>
                 : {};
-            host ??= resolveHost();
-            writeJson(res, 200, await host.execute(body.name, args));
+            const executor = host ??= resolveHost();
+            writeJson(res, 200, await runWhileConnected(res, signal => executor.execute(body.name as TName, args, signal)));
         } catch (err) {
             writeJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
         }

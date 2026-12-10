@@ -14,24 +14,26 @@ import { isBuiltinBrowserPermissionTool } from '../browserTools/tools';
 import { getImageService, imageScope } from '../imageTools/entry';
 import { observeMainRemoteEvent } from '../remoteWorkspace/mainRuntime';
 import { notifyRemoteChange } from '../remoteWorkspace/registry';
+import { restoreMainModelAfterTaskFlow } from './modelSelection';
 import { registerQuestion, removeQuestion } from '../remoteWorkspace/questions';
 
 import type { ParsedCliEvent, ToolPermissionRequestEvent } from '../chat/cli/cliAdapter';
 import { buildAskUserUpdatedInput, parseAskUserQuestions as parseAskUserQuestionsPure } from '../chat/askUserQuestion';
-import type { AskUserQuestionItem, ChatRoute, ChatSegment, WebviewToExtension } from '../chat/protocol';
+import type { AskUserQuestionItem, ChatRoute, WebviewToExtension } from '../chat/protocol';
 import { Logger } from '../logger';
-import { getChatViewHost } from '../runtime';
+import { getChatViewHost, getConfigManager } from '../runtime';
+import { permissionLabels } from './permissionLabels';
 import { applyPendingNativeCompactionPolicy, getChatCliConfigService, getChatCliSessionStore } from './cliLifecycle';
 import type { RecoveryIdentity, RequestRecoveryController } from './requestRecovery';
 import { requestUsageRegistry } from './requestUsage';
 import { appendAssistantSegments, chatSessionState, finishActiveAssistantMessage, getTokenBudgetServiceRef, pushSessionTitleToWebview, schedulePersistChatSession } from './chatSession';
 import {
-    assistantTurnTextBySource,
     chatSessionRouteById,
     getSessionIdForRoute,
     getStreamAdapterForRoute,
     hiddenCliResponseTurnsByRoute,
     pendingAskUserRequests,
+    type PendingMainQuestion,
     noteCliTurn,
     routes
 } from './routeState';
@@ -46,8 +48,6 @@ export interface CliEventHandlerDeps {
 
 /** 已注入的协作函数集合，未装配前访问会抛错。 */
 let deps: CliEventHandlerDeps | undefined;
-/** 等待问题答案的原始回合身份，不能在答案到达时反推。 */
-const pendingRecoveryPermissions = new Map<string, RecoveryIdentity>();
 
 /** 装配 cliEventHandlers 依赖，必须在 activate 早期调用一次。 */
 export function configureCliEventHandlers(value: CliEventHandlerDeps): void {
@@ -58,28 +58,6 @@ export function configureCliEventHandlers(value: CliEventHandlerDeps): void {
 function requireDeps(): CliEventHandlerDeps {
     if (!deps) throw new Error('cliEventHandlers 尚未装配');
     return deps;
-}
-
-export function formatLogPreview(text: string, limit = 1000): string {
-    const compact = text.replace(/\s+/g, ' ').trim();
-    return compact.length > limit ? `${compact.slice(0, limit)}…` : compact;
-}
-
-export function getSegmentLogText(segment: ChatSegment): string {
-    if (segment.kind === 'usage' || segment.kind === 'tool' || segment.kind === 'permission' || segment.kind === 'task' || segment.kind === 'image') {
-        return '';
-    }
-    return typeof segment.text === 'string'
-        ? segment.text
-        : typeof segment.sourceText === 'string'
-            ? segment.sourceText
-            : '';
-}
-
-export async function handleFinalAssistantText(source: ChatRoute, finalText: string): Promise<boolean> {
-    if (!finalText) return false;
-    Logger.info(`模型最终回复(${source})：${formatLogPreview(finalText)}`);
-    return false;
 }
 
 /**
@@ -93,15 +71,12 @@ export async function handleFinalAssistantText(source: ChatRoute, finalText: str
  */
 export function notifyPermissionDeniedToUser(resultText: string): void {
     const preview = resultText.length > 200 ? `${resultText.slice(0, 200)}…` : resultText;
-    const message =
-        'Claude CLI 拦截了一次工具调用（可能因为非交互模式下默认权限策略不允许该操作）：\n\n' +
-        preview +
-        '\n\n可在设置中将 “claudeCodeConfigHelper.chat.permissionMode” 调整为 ' +
-        '“acceptEdits”（放行编辑）或 “bypassPermissions”（完全放行）。';
+    const labels = permissionLabels(getConfigManager()?.getResolvedUiLanguage?.());
+    const message = `${labels.blocked}\n\n${preview}\n\n${labels.hint}`;
     void vscode.window
-        .showWarningMessage(message, '打开设置', '忽略')
+        .showWarningMessage(message, labels.open, labels.ignore)
         .then((action) => {
-            if (action === '打开设置') {
+            if (action === labels.open) {
                 void vscode.commands.executeCommand(
                     'workbench.action.openSettings',
                     'claudeCodeConfigHelper.chat.permissionMode'
@@ -135,30 +110,24 @@ export async function handleParsedCliEvent(event: ParsedCliEvent, source: ChatRo
                     }
                     requestUsageRegistry.bindSegment(getSessionIdForRoute(source), segment);
                 }
-                const chunkText = event.segments.map(getSegmentLogText).filter(Boolean).join('');
-                if (chunkText) assistantTurnTextBySource[source] += chunkText;
-                if (event.done) {
-                    const finalText = assistantTurnTextBySource[source].trim();
-                    assistantTurnTextBySource[source] = '';
-                    await handleFinalAssistantText(source, finalText);
-                }
             }
             if (hiddenCliResponseTurnsByRoute[source] > 0) {
-                if (event.done) hiddenCliResponseTurnsByRoute[source] = Math.max(0, hiddenCliResponseTurnsByRoute[source] - 1);
+                if (event.turnFinished) hiddenCliResponseTurnsByRoute[source] = Math.max(0, hiddenCliResponseTurnsByRoute[source] - 1);
                 return;
             }
-            await appendAssistantSegments(event.segments, event.done ?? false);
+            // message_stop ends an API message, not the CLI turn. Keep tool results, final prose and usage on the same reply.
+            if (event.segments.length) {
+                const patch = appendAssistantSegments(event.segments, false);
+                // The patch selects/creates its owner before its first I/O wait. Never finish a replacement turn.
+                const ownerId = chatSessionState.activeAssistantMessageId;
+                await patch;
+                if (event.turnFinished && ownerId) await finishActiveAssistantMessage(ownerId);
+            } else if (event.turnFinished) await finishActiveAssistantMessage();
             // Invalidate only the changed event; publishing already coalesces and deduplicates bounded snapshots.
             if (event.segments.some(segment => segment.kind === 'tool')) notifyRemoteChange();
             return;
         case 'done':
-            {
-                const finalText = assistantTurnTextBySource[source].trim();
-                if (finalText) {
-                    await handleFinalAssistantText(source, finalText);
-                }
-                assistantTurnTextBySource[source] = '';
-            }
+            if (!event.turnFinished) return;
             if (hiddenCliResponseTurnsByRoute[source] > 0) {
                 hiddenCliResponseTurnsByRoute[source] = Math.max(0, hiddenCliResponseTurnsByRoute[source] - 1);
                 return;
@@ -166,7 +135,6 @@ export async function handleParsedCliEvent(event: ParsedCliEvent, source: ChatRo
             await finishActiveAssistantMessage();
             return;
         case 'error':
-            assistantTurnTextBySource[source] = '';
             await finishActiveAssistantMessage();
             Logger.error(`Chat CLI 事件错误：${event.message}${event.detail ? ` :: ${event.detail}` : ''}`);
             await requireDeps().showChatToast('error', event.detail ? `${event.message}：${event.detail}` : event.message);
@@ -196,11 +164,9 @@ export async function handleParsedCliEvent(event: ParsedCliEvent, source: ChatRo
         case 'tool/permissionRequest':
             if (identity) recovery?.setBlocked(identity, `permission:${event.requestId}`, true);
             try {
-                await handleToolPermissionRequest(event, source);
+                await handleToolPermissionRequest(event, source, identity);
             } finally {
-                if (identity && pendingAskUserRequests.has(event.requestId)) {
-                    pendingRecoveryPermissions.set(event.requestId, identity);
-                } else if (identity) recovery?.setBlocked(identity, `permission:${event.requestId}`, false);
+                if (identity && !pendingAskUserRequests.has(event.requestId)) recovery?.setBlocked(identity, `permission:${event.requestId}`, false);
             }
             return;
         default:
@@ -218,6 +184,7 @@ export async function handleParsedCliEvent(event: ParsedCliEvent, source: ChatRo
             if (getTokenBudgetServiceRef()?.isCompactionInFlight(getSessionIdForRoute(source))) {
                 getTokenBudgetServiceRef()?.finishNativeCompaction(getSessionIdForRoute(source), false, 'CLI turn ended without compact result');
             }
+            await restoreMainModelAfterTaskFlow('cli-result');
             await applyPendingNativeCompactionPolicy();
         }
     }
@@ -256,7 +223,7 @@ export function handleCliCompactStatus(
  *
  * @param event 适配器解析出的工具授权请求事件。
  */
-export async function handleToolPermissionRequest(event: ToolPermissionRequestEvent, source: ChatRoute): Promise<void> {
+export async function handleToolPermissionRequest(event: ToolPermissionRequestEvent, source: ChatRoute, recovery?: RecoveryIdentity): Promise<void> {
     const adapter = getStreamAdapterForRoute(source);
     if (!adapter) {
         Logger.warn(`收到 ${source} 工具授权请求但 stream-json 适配器不存在：requestId=${event.requestId}`);
@@ -264,27 +231,36 @@ export async function handleToolPermissionRequest(event: ToolPermissionRequestEv
     }
     if (event.toolName === 'AskUserQuestion') {
         const questions = parseAskUserQuestions(event.input);
-        const viewHost = getChatViewHost();
-        if (questions.length > 0) {
-            const pending = { route: source, input: event.input };
-            pendingAskUserRequests.set(event.requestId, pending);
-            const target = chatSessionState.remoteTargetEpoch;
-            registerQuestion(pendingAskUserRequests, event.requestId, event.input,
-                () => pendingAskUserRequests.get(event.requestId) === pending && getStreamAdapterForRoute(source) === adapter && chatSessionState.remoteTargetEpoch === target,
-                (answers, notes) => submitAskUserAnswers({ type:'askUser/answers', requestId:event.requestId, route:source, answers, notes }, true),
-                () => { void getChatViewHost()?.postMessage({type:'askUser/closed',requestId:event.requestId}); });
-            notifyRemoteChange();
-            Logger.info(`AskUserQuestion 授权请求已转发 Webview 弹窗：requestId=${event.requestId}, questions=${questions.length}`);
-            await viewHost?.postMessage({
-                type: 'askUser/request',
-                requestId: event.requestId,
-                route: source,
-                questions
-            });
+        if (!questions.length) {
+            adapter.respondToToolPermission(event.requestId, {behavior:'deny', message:'提问格式无效，未提交答案。'});
             return;
         }
-        // questions 解析失败或 webview 不可用时退回通用确认框，避免 CLI 永久阻塞。
-        Logger.warn(`AskUserQuestion 无法走弹窗（questions=${questions.length}, webview=${Boolean(getChatViewHost())}），退回通用授权框：requestId=${event.requestId}`);
+        const existing = pendingAskUserRequests.get(event.requestId);
+        if (existing && isLiveQuestion(event.requestId, existing)) return;
+        if (existing) consumeMainQuestion(event.requestId, existing);
+        const pending = { route: source, input: event.input, adapter, viewId:randomUUID(), epoch: chatSessionState.remoteTargetEpoch,
+            releaseRecovery: recovery ? () => deps?.recoveryController?.setBlocked(recovery,`permission:${event.requestId}`,false) : undefined };
+        pendingAskUserRequests.set(event.requestId, pending);
+        registerQuestion(pendingAskUserRequests, event.requestId, event.input,
+            () => isLiveQuestion(event.requestId, pending),
+            (answers, notes) => submitAskUserAnswers({ type:'askUser/answers', requestId:pending.viewId, route:source, answers, notes }, true),
+            () => { void getChatViewHost()?.postMessage({type:'askUser/closed',requestId:pending.viewId}); });
+        notifyRemoteChange();
+        if (!await postPendingQuestion(event.requestId, pending) && isLiveQuestion(event.requestId, pending)) {
+            // No text/parameters in the native notification. Dismissing it leaves ready/remote answers available.
+            const open = '打开主聊天', deny = '拒绝本次提问';
+            void Promise.resolve(vscode.window.showInformationMessage?.('主聊天有一条待回答的问题，尚未提交答案。', open, deny)).then(async choice => {
+                if (!isLiveQuestion(event.requestId, pending)) return;
+                if (choice === open) {
+                    await getChatViewHost()?.ensureVisible(false);
+                    await postPendingQuestion(event.requestId, pending);
+                } else if (choice === deny) {
+                    consumeMainQuestion(event.requestId, pending);
+                    adapter.respondToToolPermission(event.requestId, {behavior:'deny',message:'用户拒绝本次提问。'});
+                }
+            }).catch(() => Logger.warn('主聊天问题仍待回答，可重新打开聊天。'));
+        }
+        return;
     }
     if (isBuiltinBrowserPermissionTool(event.toolName)) {
         adapter.respondToToolPermission(event.requestId, {
@@ -303,18 +279,19 @@ export async function handleToolPermissionRequest(event: ToolPermissionRequestEv
         });
         return;
     }
-    const allow = '允许本次执行';
-    const deny = '拒绝';
-    const message = buildToolPermissionPromptMessage(event);
+    const labels = permissionLabels(getConfigManager()?.getResolvedUiLanguage?.());
+    const {allow, deny} = labels;
+    const message = buildToolPermissionPromptMessage(event, labels);
     Logger.info(`等待用户确认工具授权：requestId=${event.requestId}, tool=${event.toolName}`);
-    const choice = await vscode.window.showWarningMessage(message, { modal: true }, allow, deny);
+    const choice = await vscode.window.showWarningMessage(message, { modal: true }, allow, deny).then(value => value, () => undefined);
+    if (getStreamAdapterForRoute(source) !== adapter) return;
     if (choice === allow) {
         adapter.respondToToolPermission(event.requestId, {
             behavior: 'allow',
             updatedInput: event.input,
             updatedPermissions: []
         });
-        await requireDeps().showChatToast('success', `已允许 ${event.toolName} 本次执行`);
+        await requireDeps().showChatToast('success', `${labels.allowed}: ${event.toolName}`);
         return;
     }
     adapter.respondToToolPermission(event.requestId, {
@@ -322,7 +299,7 @@ export async function handleToolPermissionRequest(event: ToolPermissionRequestEv
         message: '用户拒绝了本次工具调用。',
         interrupt: false
     });
-    await requireDeps().showChatToast('warn', `已拒绝 ${event.toolName} 本次执行`);
+    await requireDeps().showChatToast('warn', `${labels.denied}: ${event.toolName}`);
 }
 
 /**
@@ -332,14 +309,15 @@ export async function handleToolPermissionRequest(event: ToolPermissionRequestEv
  * `command` 字段，方便用户快速判断是否允许。
  *
  * @param event 工具授权请求事件。
+ * @param labels Dialog labels captured for the UI language when this request opened.
  * @returns 可直接传给 showWarningMessage 的提示文本。
  */
-export function buildToolPermissionPromptMessage(event: ToolPermissionRequestEvent): string {
-    const title = event.title || event.displayName || `${event.toolName} 需要授权`;
-    const reason = event.decisionReason || event.description || 'Claude CLI 请求确认是否允许执行该工具。';
+export function buildToolPermissionPromptMessage(event: ToolPermissionRequestEvent, labels = permissionLabels(getConfigManager()?.getResolvedUiLanguage?.())): string {
+    const title = event.title || event.displayName || `${event.toolName}: ${labels.title}`;
+    const reason = event.decisionReason || event.description || labels.reason;
     const inputPreview = formatToolPermissionInput(event.input);
-    const blockedPath = event.blockedPath ? `\n\n路径：${event.blockedPath}` : '';
-    return `${title}\n\n工具：${event.toolName}\n原因：${reason}${blockedPath}\n\n参数：\n${inputPreview}`;
+    const blockedPath = event.blockedPath ? `\n\n${labels.path}: ${event.blockedPath}` : '';
+    return `${title}\n\n${labels.tool}: ${event.toolName}\n${labels.why}: ${reason}${blockedPath}\n\n${labels.input}:\n${inputPreview}`;
 }
 
 /**
@@ -392,29 +370,46 @@ export function handleAskUserAnswers(message: Extract<WebviewToExtension, { type
     void submitAskUserAnswers(message, false).catch(() => Logger.warn('AskUserQuestion answer delivery failed'));
 }
 
+/** Check the exact pending object, adapter and workspace-bound conversation before displaying or answering. */
+function isLiveQuestion(id: string, pending: PendingMainQuestion): boolean {
+    return pendingAskUserRequests.get(id) === pending && getStreamAdapterForRoute(pending.route) === pending.adapter
+        && chatSessionState.remoteTargetEpoch === pending.epoch;
+}
+
+/** Post a presentation only. Failure never dispatches a reply or substitutes a generic approval. */
+async function postPendingQuestion(requestId: string, pending: PendingMainQuestion): Promise<boolean> {
+    const view = getChatViewHost();
+    if (!view || !isLiveQuestion(requestId,pending)) return false;
+    return view.postMessage({ type:'askUser/request',requestId:pending.viewId,route:pending.route,questions:parseAskUserQuestions(pending.input) }).catch(() => false);
+}
+
+/** Rehydrate only outstanding questions when the view is recreated; the UI deduplicates by requestId. */
+export async function replayMainQuestions(): Promise<void> {
+    for (const [id,pending] of pendingAskUserRequests) {
+        if (isLiveQuestion(id,pending)) await postPendingQuestion(id,pending);
+        else consumeMainQuestion(id,pending);
+    }
+}
+
+/** Consume before any asynchronous write, so remote, desktop and fallback actions have one winner. */
+function consumeMainQuestion(id: string, pending: PendingMainQuestion): void {
+    if (pendingAskUserRequests.get(id) !== pending) return;
+    pendingAskUserRequests.delete(id); removeQuestion(pendingAskUserRequests,id);
+    pending.releaseRecovery?.();
+    notifyRemoteChange();
+}
+
 /** Consume the original main-chat request once; remote replies await stdin delivery rather than assuming success. */
 async function submitAskUserAnswers(message: Extract<WebviewToExtension, { type: 'askUser/answers' }>, confirmed: boolean): Promise<void> {
-    const pending = pendingAskUserRequests.get(message.requestId);
-    if (!pending) {
+    const entry = [...pendingAskUserRequests].find(([, value]) => value.viewId === message.requestId);
+    if (!entry || entry[1].route !== message.route || !isLiveQuestion(entry[0],entry[1])) {
         if (confirmed) throw new Error('QUESTION_EXPIRED');
-        Logger.warn(`收到未登记的 askUser/answers：requestId=${message.requestId}，已忽略`);
         return;
     }
-    pendingAskUserRequests.delete(message.requestId);
-    removeQuestion(pendingAskUserRequests, message.requestId);
-    notifyRemoteChange();
-    const recoveryIdentity = pendingRecoveryPermissions.get(message.requestId);
-    pendingRecoveryPermissions.delete(message.requestId);
-    if (recoveryIdentity) deps?.recoveryController?.setBlocked(recoveryIdentity, `permission:${message.requestId}`, false);
-    const adapter = getStreamAdapterForRoute(pending.route);
-    if (!adapter) {
-        if (confirmed) throw new Error('QUESTION_EXPIRED');
-        Logger.warn(`askUser/answers 对应路由 ${pending.route} 的适配器已不存在：requestId=${message.requestId}`);
-        return;
-    }
+    const [requestId, pending] = entry;
+    const adapter = pending.adapter;
+    consumeMainQuestion(requestId,pending);
     const updatedInput = buildAskUserUpdatedInput(pending.input, message.answers, message.notes);
-    Logger.info(`AskUserQuestion 答案已写回 CLI：requestId=${message.requestId}, route=${pending.route}`);
     const response = { behavior: 'allow' as const, updatedInput, updatedPermissions: [] };
-    if (confirmed) await adapter.respondToToolPermissionConfirmed(message.requestId, response);
-    else adapter.respondToToolPermission(message.requestId, response);
+    await adapter.respondToToolPermissionConfirmed(requestId, response);
 }

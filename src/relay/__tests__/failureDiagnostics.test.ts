@@ -30,6 +30,19 @@ test('diagnostic excerpts redact secrets before truncation', () => {
     assert.doesNotMatch(safeRelayDiagnostic('Bad request: messages=[{"content":"PRIVATE_PROMPT"}]'), /PRIVATE_PROMPT/);
 });
 
+test('public HTTP failures preserve safe validation details without returning raw provider bodies', () => {
+    const { publicUpstreamHttpFailure } = require('../converters/openAIErrorToAnthropic') as typeof import('../converters/openAIErrorToAnthropic');
+    const secret = 'fixture/secret?value';
+    for (const value of [secret, encodeURIComponent(secret)]) {
+        const body = JSON.stringify({ error: { message: `Invalid parameter: ${value}` }, extra: 'not public' });
+        const result = publicUpstreamHttpFailure(400, body, [secret]);
+        assert.equal(result.error.message, 'Invalid parameter: [REDACTED]');
+        assert.equal(publicUpstreamHttpFailure(429, body, [secret]).error.type, 'rate_limit_error');
+        assert.equal(publicUpstreamHttpFailure(429, body, [secret]).error.message, '上游请求失败：HTTP 429');
+    }
+    assert.equal(publicUpstreamHttpFailure(400, secret, [secret]).error.message, '上游请求失败：HTTP 400');
+});
+
 /** Missing usage alone is not a failure; known request model and local request ID survive an empty response. */
 test('usage log falls back to requested model without inventing tokens', t => {
     const events: string[] = [];

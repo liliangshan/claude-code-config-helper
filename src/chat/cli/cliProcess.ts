@@ -4,10 +4,11 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import { EventEmitter, once } from 'events';
 import * as vscode from 'vscode';
 
+import { buildCliCommand } from './cliCommand';
 import { Logger } from '../../logger';
 import { buildCliChildEnv } from '../../nativeCompactionPolicy';
 import { HTTP_MCP_SERVER_NAME } from '../../httpTools/tools';
-import type { ChatCliConfig, CliChunk, CliExitEvent, CliProcessStatus } from './types';
+import type { ChatCliConfig, CliChunk, CliExitEvent, CliProcessStatus, CliWriteObserver } from './types';
 
 /** CliProcess 输出 chunk 事件名。 */
 const CHUNK_EVENT = 'chunk';
@@ -37,8 +38,21 @@ export class CliProcess implements vscode.Disposable {
     /** 当前进程状态。 */
     private status: CliProcessStatus = 'idle';
 
-    /** 被主动清理的子进程 pid 集合；这些退出不应上报为 CLI 错误。 */
-    private readonly expectedExitPids = new Set<number>();
+    /** Lifecycle operations serialize on this instance only, not across independent chats. */
+    private lifecycle: Promise<void> = Promise.resolve();
+    private disposed = false;
+    private closing?: Promise<void>;
+    /** A stop is expected only for the exact child owned by that stop operation. */
+    private readonly stopping = new WeakSet<ChildProcessWithoutNullStreams>();
+    /** An interrupt is not exit evidence. Only a matching SIGINT exit is attributed to cancellation. */
+    private readonly interrupted = new WeakSet<ChildProcessWithoutNullStreams>();
+
+    /** Sequence a lifecycle operation; a failed predecessor must not prevent an explicit retry. */
+    private enqueue(operation: () => Promise<void>): Promise<void> {
+        const run = this.lifecycle.then(operation);
+        this.lifecycle = run.catch(() => undefined);
+        return run;
+    }
 
     /**
      * 当前子进程是否已真正退出（由 exit 事件置位）。
@@ -54,19 +68,29 @@ export class CliProcess implements vscode.Disposable {
      *
      * @param config 已规范化的 Chat CLI 配置。
      * @param stillCurrent 远程重启的授权守卫；停止旧进程后、启动新进程前再次检查。
+     * @param beforeSpawn Optional parser handoff after the preceding child exits and before new output can arrive.
      * @throws 当 transport 不支持、路径为空、授权变化或 spawn 失败时抛出错误。
      */
-    public async start(config: ChatCliConfig, stillCurrent?: () => boolean): Promise<void> {
+    public start(config: ChatCliConfig, stillCurrent?: () => boolean, beforeSpawn?: () => void): Promise<void> {
+        return this.enqueue(() => this.startOwned(config, stillCurrent, beforeSpawn));
+    }
+
+    /** Replace only a confirmed-stopped child; attach the new parser before spawn can produce any output. */
+    private async startOwned(config: ChatCliConfig, stillCurrent?: () => boolean, beforeSpawn?: () => void): Promise<void> {
+        if (this.disposed) throw new Error('Chat CLI 已释放');
         if (stillCurrent && !stillCurrent()) throw new Error('STALE_TARGET');
         if (!config.cliPath) throw new Error('Chat CLI 路径未配置');
         if (config.transport !== 'streamJsonStdio') {
             throw new Error(`当前阶段仅支持 streamJsonStdio，实际配置为：${config.transport}`);
         }
+        // Validate/construct argv before interrupting a working process. This never runs a connection probe.
+        const args = this.buildStreamJsonArgs(config.cliArgs, config.resumeSessionId, config);
+        const childEnv = buildCliChildEnv(process.env, config.cliEnv, config.nativeCompactionEnv);
+        const command = buildCliCommand(config.cliPath, args, process.platform, childEnv);
         await this.disposeRunningChild('重新启动前清理旧 CLI 进程');
-        if (stillCurrent && !stillCurrent()) { this.setStatus('idle'); throw new Error('STALE_TARGET'); }
+        if (this.disposed || (stillCurrent && !stillCurrent())) { this.setStatus('idle'); throw new Error('STALE_TARGET'); }
         this.currentConfig = config;
         this.setStatus('starting');
-        const args = this.buildStreamJsonArgs(config.cliArgs, config.resumeSessionId);
         const argValue = (name: string) => {
             const index = args.indexOf(name);
             return index >= 0 ? args[index + 1] || '' : '';
@@ -94,22 +118,31 @@ export class CliProcess implements vscode.Disposable {
         if (config.nativeCompaction) {
             Logger.info('Chat CLI 原生压缩策略（阈值为估算）：' + JSON.stringify(config.nativeCompaction));
         }
-        // 配置每次从原始环境生成；托管值显式覆盖父环境，不修改 process.env。
-        // 冲突时保留用户原值，禁止移除用户 DISABLE_COMPACT。
-        const childEnv = buildCliChildEnv(process.env, config.cliEnv, config.nativeCompactionEnv);
-        // Allow room for preparation and a ten-minute controller upload; preserve longer configured MCP timeouts.
         // 新进程一律从「未退出」开始，避免上一个进程的退出状态串味。
         this.childExited = false;
-        this.child = spawn(config.cliPath, args, {
-            cwd: config.cwd,
-            env: childEnv,
-            stdio: 'pipe',
-            windowsHide: true
-        });
-        this.bindChildEvents(this.child);
-        // A remote success acknowledges an actual spawn, not merely a ChildProcess handle.
-        if (stillCurrent) await once(this.child, 'spawn');
-        this.setStatus('running');
+        let spawned = false;
+        let child: ChildProcessWithoutNullStreams | undefined;
+        try {
+            beforeSpawn?.();
+            child = spawn(command.file, command.args, { cwd: config.cwd, env: childEnv, stdio: 'pipe', windowsHide: true,
+                windowsVerbatimArguments: command.windowsVerbatimArguments });
+            this.child = child;
+            this.bindChildEvents(child);
+            await once(child, 'spawn');
+            spawned = true;
+            if (this.disposed || (stillCurrent && !stillCurrent())) {
+                await this.disposeRunningChild('启动期间目标已改变');
+                this.setStatus('idle');
+                throw new Error('STALE_TARGET');
+            }
+            if (this.child !== child || this.childExited) throw new Error('CLI 启动时已退出');
+            this.setStatus('running');
+        } catch (error) {
+            // A pre-spawn error may have no exit event. A post-spawn error is not evidence that a child is gone.
+            if (!spawned && this.child === child) { this.child = undefined; this.childExited = true; }
+            if (this.status !== 'idle') this.setStatus('error');
+            throw error;
+        }
     }
 
     /**
@@ -118,10 +151,11 @@ export class CliProcess implements vscode.Disposable {
      * 用回调形式写入，把异步写失败（EPIPE 等）经 Promise 交回上层处理，
      * 避免错误只落在 stdin 的 error 事件里、调用方却以为写成功。
      *
+     * @param observe Optional transport observer; receives no message content and must not throw.
      * @param jsonLine 已由上层适配器包装好的单行 JSON 字符串。
      * @returns 写入完成后 resolve；进程未运行或写入失败时 reject。
      */
-    public send(jsonLine: string): Promise<void> {
+    public send(jsonLine: string, observe?: CliWriteObserver): Promise<void> {
         const child = this.child;
         if (!child) {
             return Promise.reject(new Error('Chat CLI 进程未运行，无法写入 stdin（进程句柄为空）'));
@@ -129,48 +163,33 @@ export class CliProcess implements vscode.Disposable {
         if (this.childExited) {
             return Promise.reject(new Error('Chat CLI 进程未运行，无法写入 stdin（进程已退出）'));
         }
+        if (this.disposed || this.status !== 'running' || this.stopping.has(child)) {
+            return Promise.reject(new Error('Chat CLI 尚未就绪或正在关闭，未写入 stdin'));
+        }
         const line = jsonLine.endsWith('\n') ? jsonLine : `${jsonLine}\n`;
-        // stdin 可能在进程刚启动或管道短暂抖动时不可写；直接拒绝会误报
-        // 「进程未运行」。这里等待流就绪或超时后再决定，超时错误带上诊断信息。
-        return this.writeLineWithRetry(child, line);
+        return this.writeLine(child, line, observe);
     }
 
     /**
-     * 在 stdin 上写一行，若当前不可写则等待最多 1 秒后重试一次。
-     *
-     * @param child 子进程句柄。
-     * @param line 要写入的带换行文本。
-     * @returns 写入成功后 resolve；超时仍不可写或写入出错时 reject。
+     * Write one JSONL record. A false write() return means the bytes were queued, not that they need resending.
+     * @param child Child captured at admission; a later process must never receive this line.
+     * @param line Complete JSONL record.
+     * @returns Resolves on the write callback, rejects if the pipe or process closes first.
      */
-    private writeLineWithRetry(child: ChildProcessWithoutNullStreams, line: string): Promise<void> {
+    private writeLine(child: ChildProcessWithoutNullStreams, line: string, observe?: CliWriteObserver): Promise<void> {
+        const stdin = child.stdin;
+        if (!stdin.writable || stdin.destroyed || stdin.writableEnded) return Promise.reject(new Error('Chat CLI stdin 已关闭，未写入'));
         return new Promise<void>((resolve, reject) => {
             let settled = false;
-            const onWriteDone = (err?: Error | null) => {
+            const finish = (err?: Error | null) => {
                 if (settled) return;
                 settled = true;
-                if (err) reject(err);
-                else resolve();
+                stdin.off('close', closed); stdin.off('error', finish); child.off('exit', closed);
+                if (err) reject(err); else { observe?.('confirmed'); resolve(); }
             };
-            const attemptWrite = () => {
-                child.stdin.write(line, (err) => onWriteDone(err));
-            };
-            if (child.stdin.writable) {
-                attemptWrite();
-                return;
-            }
-            const timeout = setTimeout(() => {
-                if (settled) return;
-                if (!child.stdin.writable) {
-                    settled = true;
-                    return reject(new Error('Chat CLI stdin 未就绪（等待超时），无法写入'));
-                }
-                attemptWrite();
-            }, 1000);
-            child.stdin.once('writable', () => {
-                clearTimeout(timeout);
-                if (settled) return;
-                attemptWrite();
-            });
+            const closed = () => finish(new Error('CLI 在写入完成前关闭，投递结果未知，不自动重发'));
+            stdin.once('close', closed); stdin.once('error', finish); child.once('exit', closed);
+            try { observe?.('attempted'); stdin.write(line, finish); } catch (error) { finish(error instanceof Error ? error : new Error('CLI stdin 写入失败')); }
         });
     }
 
@@ -207,25 +226,11 @@ export class CliProcess implements vscode.Disposable {
         return { dispose: () => this.emitter.off(STATUS_EVENT, listener) };
     }
 
-    /**
-     * 取消当前请求，当前阶段优先向子进程发送 SIGINT。
-     *
-     * 取消语义上属于"预期退出"——若 CLI 在收到 SIGINT 后直接退出（典型 Node CLI
-     * 行为），宿主端不应再弹「Chat CLI 异常退出」提示。因此这里把当前 pid 加入
-     * {@link expectedExitPids}，由 `bindChildEvents` 直接静默吸收退出事件，
-     * 不再依赖宿主侧 `chatCliCancelRequested` 与 EXIT 事件之间的时序。
-     * 同样保留 30s 自动清理，防止 CLI 实际不退出时永久占位。
-     *
-     * 后续接入 `CliAdapter` 后，可在适配器中优先发送协议级取消消息。
-     */
+    /** Request interruption of this child, not its removal. If the CLI handles SIGINT it is still alive. */
     public cancel(): void {
-        if (!this.child || this.childExited) return;
-        const pid = typeof this.child.pid === 'number' ? this.child.pid : undefined;
-        if (pid !== undefined) {
-            this.expectedExitPids.add(pid);
-            setTimeout(() => this.expectedExitPids.delete(pid), 30_000).unref?.();
-        }
-        this.child.kill('SIGINT');
+        const child = this.child;
+        if (!child || this.childExited || this.stopping.has(child)) return;
+        if (child.kill('SIGINT')) this.interrupted.add(child);
     }
 
     /**
@@ -246,18 +251,22 @@ export class CliProcess implements vscode.Disposable {
      * 复用既有订阅与配置。聊天区"重启 HTTP+CLI"流程会先调用本方法，再单独
      * 重启 Relay。
      */
-    public async stop(): Promise<void> {
-        await this.disposeRunningChild('Chat CLI 显式停止');
-        this.setStatus('idle');
+    public stop(): Promise<void> {
+        // Reject new writes immediately, even before the per-instance queue reaches termination.
+        if (this.child) this.stopping.add(this.child);
+        return this.enqueue(async () => {
+            await this.disposeRunningChild('Chat CLI 显式停止');
+            this.setStatus('idle');
+        });
     }
 
     /**
-     * 判断 CLI 子进程是否处于可写运行状态。
+     * 判断已启动的 CLI 是否尚未退出。stdin 是否可写由 send 单独检查。
      *
-     * @returns 进程存在、未被 kill 且状态为 running 时返回 true。
+     * @returns spawn 已确认且没有退出证据时返回 true；信号已送达不等于退出。
      */
     public isRunning(): boolean {
-        return !!this.child && !this.child.killed && this.status === 'running';
+        return !!this.child && !this.childExited && this.child.exitCode == null && this.child.signalCode == null && this.status === 'running';
     }
 
     /** Bind a fresh process to its own first init, so its second turn need not stop and re-spawn it. */
@@ -274,7 +283,7 @@ export class CliProcess implements vscode.Disposable {
      * @returns 进程正在运行且关键启动参数一致时返回 true。
      */
     public isRunningWithConfig(config: ChatCliConfig): boolean {
-        return this.isRunning() && !!this.currentConfig && this.isSameConfig(this.currentConfig, config);
+        return this.isRunning() && !this.stopping.has(this.child!) && !this.interrupted.has(this.child!) && !!this.currentConfig && this.isSameConfig(this.currentConfig, config);
     }
 
     /**
@@ -401,9 +410,18 @@ export class CliProcess implements vscode.Disposable {
      * 释放 CLI 子进程和事件监听资源。
      */
     public dispose(): void {
-        void this.disposeRunningChild('CliProcess dispose');
-        this.emitter.removeAllListeners();
-        this.setStatus('idle');
+        void this.close().catch(() => Logger.warn('CLI 未能确认退出'));
+    }
+
+    /** Await disposal of this owner only. Duplicate shutdown callers share the same bounded stop operation. */
+    public close(): Promise<void> {
+        this.disposed = true;
+        if (!this.closing) {
+            this.closing = this.stop().then(() => { this.emitter.removeAllListeners(); }, error => {
+                this.closing = undefined; throw error;
+            });
+        }
+        return this.closing;
     }
 
     /**
@@ -438,7 +456,7 @@ export class CliProcess implements vscode.Disposable {
      * @param resumeSessionId 需要恢复的 Claude CLI session_id。
      * @returns spawn 参数数组。
      */
-    private buildStreamJsonArgs(cliArgs: string[], resumeSessionId?: string): string[] {
+    private buildStreamJsonArgs(cliArgs: string[], resumeSessionId?: string, config = this.currentConfig): string[] {
         const args = [
             '--print',
             '--output-format',
@@ -449,8 +467,8 @@ export class CliProcess implements vscode.Disposable {
             'stream-json',
             ...cliArgs
         ];
-        if (this.currentConfig?.model && !this.hasModelArgument(args)) args.push('--model', this.currentConfig.model);
-        const permissionMode = this.currentConfig?.permissionMode;
+        if (config?.model && !this.hasModelArgument(args)) args.push('--model', config.model);
+        const permissionMode = config?.permissionMode;
         if (permissionMode === 'bypassPermissions') {
             // 非交互（--print）模式下，仅传 `--permission-mode bypassPermissions` 在部分
             // CLI 版本上仍会对工具要求授权（无应答通道时甚至卡住）。改用官方
@@ -470,11 +488,11 @@ export class CliProcess implements vscode.Disposable {
             }
             this.appendPermissionPromptToolArgs(args);
         }
-        const injectHttpTool = !!this.currentConfig?.mcpServers?.[HTTP_MCP_SERVER_NAME] && !this.hasMcpConfigArgument(args);
-        this.appendMcpArgs(args);
+        const injectHttpTool = !!config?.mcpServers?.[HTTP_MCP_SERVER_NAME] && !this.hasMcpConfigArgument(args);
+        this.appendMcpArgs(args, config);
         if (injectHttpTool) this.disableNativeWebFetch(args);
-        this.appendSkillArgs(args);
-        this.appendAppendSystemPromptArgs(args);
+        this.appendSkillArgs(args, config);
+        this.appendAppendSystemPromptArgs(args, config);
         if (resumeSessionId) args.push('--resume', resumeSessionId);
         return args;
     }
@@ -507,8 +525,8 @@ export class CliProcess implements vscode.Disposable {
      *
      * @param args 已构造的启动参数数组（原地修改）。
      */
-    private appendAppendSystemPromptArgs(args: string[]): void {
-        const text = (this.currentConfig?.appendSystemPrompt ?? '').trim();
+    private appendAppendSystemPromptArgs(args: string[], config = this.currentConfig): void {
+        const text = (config?.appendSystemPrompt ?? '').trim();
         if (!text) return;
         if (this.hasAppendSystemPromptArgument(args)) return;
         args.push('--append-system-prompt', text);
@@ -555,8 +573,7 @@ export class CliProcess implements vscode.Disposable {
      *
      * @param args 已构造的启动参数数组（原地修改）。
      */
-    private appendMcpArgs(args: string[]): void {
-        const config = this.currentConfig;
+    private appendMcpArgs(args: string[], config = this.currentConfig): void {
         const servers = config?.mcpServers;
         if (servers && Object.keys(servers).length > 0 && !this.hasMcpConfigArgument(args)) {
             args.push('--mcp-config', JSON.stringify({ mcpServers: servers }));
@@ -578,8 +595,8 @@ export class CliProcess implements vscode.Disposable {
      *
      * @param args 已构造的启动参数数组（原地修改）。
      */
-    private appendSkillArgs(args: string[]): void {
-        const skills = this.currentConfig?.skills;
+    private appendSkillArgs(args: string[], config = this.currentConfig): void {
+        const skills = config?.skills;
         if (!skills) return;
         const skillTokens: string[] = skills === 'all'
             ? ['Skill']
@@ -690,9 +707,11 @@ export class CliProcess implements vscode.Disposable {
         child.stdout.setEncoding('utf8');
         child.stderr.setEncoding('utf8');
         child.stdout.on('data', (text: string) => {
+            if (this.child !== child || this.stopping.has(child)) return;
             this.emitter.emit(CHUNK_EVENT, { source: 'stdout', text, receivedAt: Date.now() } satisfies CliChunk);
         });
         child.stderr.on('data', (text: string) => {
+            if (this.child !== child || this.stopping.has(child)) return;
             this.emitter.emit(CHUNK_EVENT, { source: 'stderr', text, receivedAt: Date.now() } satisfies CliChunk);
         });
         // stdin 是独立的 Writable，进程先退出时写入会走它自己的 error 事件（EPIPE）；
@@ -700,58 +719,32 @@ export class CliProcess implements vscode.Disposable {
         child.stdin.on('error', (err) => {
             Logger.warn(`Chat CLI stdin 写入错误（进程可能已退出）：${err instanceof Error ? err.message : String(err)}`);
         });
-        child.on('error', (err) => {
-            Logger.error('Chat CLI 进程错误', err);
-            this.setStatus('error');
+        child.on('error', (err: NodeJS.ErrnoException) => {
+            if (this.child !== child) return;
+            // Node also emits error for unsuccessful kills/IPC. It is not a terminal event.
+            Logger.warn(`Chat CLI 子进程错误：${err.code ?? 'unknown'}`);
         });
         child.on('exit', (code, signal) => {
-            // 重启场景下旧进程的退出事件可能晚于新进程 spawn 才到达（SIGKILL
-            // 后退出事件偶有延迟）。此时 child 已指向新进程，绝不能把旧的退出
-            // 当成新进程的状态，否则新进程明明在跑，send() 却被误报「进程未运行」。
-            const isCurrent = this.child === child;
-            if (typeof child.pid === 'number' && this.expectedExitPids.delete(child.pid)) {
-                Logger.info(`Chat CLI 已按预期退出：pid=${child.pid}, code=${code ?? 'null'}, signal=${signal ?? 'null'}`);
-                if (isCurrent) {
-                    this.childExited = true;
-                    this.setStatus('idle');
-                }
-                return;
-            }
-            if (!isCurrent) {
-                Logger.info(`Chat CLI 旧进程退出事件迟到，已忽略：code=${code ?? 'null'}, signal=${signal ?? 'null'}`);
-                return;
+            if (this.child !== child) return;
+            if (this.stopping.has(child)) {
+                this.childExited = true;
+                return; // stop() has its own exit waiter; it publishes idle after cleanup.
             }
             this.childExited = true;
             Logger.info(`Chat CLI 已退出：code=${code ?? 'null'}, signal=${signal ?? 'null'}`);
-            this.setStatus(code === 0 ? 'exited' : 'error');
-            this.emitter.emit(EXIT_EVENT, { code, signal, exitedAt: Date.now() } satisfies CliExitEvent);
+            const cancelled = this.interrupted.delete(child) && signal === 'SIGINT';
+            this.setStatus(code === 0 || cancelled ? 'exited' : 'error');
+            this.emitter.emit(EXIT_EVENT, { code, signal, exitedAt: Date.now(), cancelled } satisfies CliExitEvent);
         });
     }
 
-    /**
-     * 清理当前正在运行的子进程。
-     *
-     * 退出流程分两段保证子进程一定收到强制终止：
-     * 1. 先发 `SIGTERM`，给 CLI 一次机会做优雅清理（保存历史、关闭流等）。
-     * 2. 1500ms 内未退出则补发 `SIGKILL`，避免被卡住的网络 IO / osascript 等
-     *    导致子进程留下变成孤儿进程。
-     *
-     * 同时把 pid 加入 {@link expectedExitPids}，并保留 30s 自动清理；这样即便
-     * SIGKILL 后退出事件迟到（典型 macOS 下被 syscall 卡死的进程），也不会被
-     * `bindChildEvents` 误判为异常退出。
-     *
-     * @param reason 日志记录用的清理原因。
-     */
     /** Stop the owned child and confirm exit before any replacement may start; reject if termination fails. */
     private async disposeRunningChild(reason: string): Promise<void> {
         const child = this.child;
         if (!child) return;
         Logger.info(`停止 Chat CLI：${reason}`);
         const pid = typeof child.pid === 'number' ? child.pid : undefined;
-        if (pid !== undefined) {
-            this.expectedExitPids.add(pid);
-            setTimeout(() => this.expectedExitPids.delete(pid), 30_000).unref?.();
-        }
+        this.stopping.add(child);
         await new Promise<void>((resolve, reject) => {
             let settled = false;
             let escalation: NodeJS.Timeout | undefined;
@@ -759,7 +752,7 @@ export class CliProcess implements vscode.Disposable {
                 if (settled) return;
                 settled = true; clearTimeout(timer); if (escalation) clearTimeout(escalation);
                 child.off('exit', onExit);
-                if (error) { this.child = child; reject(error); }
+                if (error) { this.stopping.delete(child); reject(error); }
                 else { if (this.child === child) this.child = undefined; resolve(); }
             };
             const onExit = () => finish();

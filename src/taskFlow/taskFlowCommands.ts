@@ -14,7 +14,7 @@ import { appendUserMessageAndSend, fillBuiltInChatComposer } from '../chatRuntim
 import { AutoContinueScheduler } from '../llsTask/autoContinue';
 import { getLlsCcaiTaskTexts } from '../llsTask/messages';
 import { openTaskFlowMenu } from '../llsTask/menu';
-import { pasteToClaudeCode } from '../llsTask/paster';
+import { prepareExternalPrompt } from '../llsTask/paster';
 import type { LlsTaskItem } from '../llsTask/types';
 import { Logger } from '../logger';
 import { getChatViewHost, getConfigManager, getLlsTaskService } from '../runtime';
@@ -65,7 +65,9 @@ export function setPendingRestorePrompt(value: boolean): void {
  * @returns 需要粘贴到 Claude Code 聊天框的任务流提示词。
  */
 export function buildTaskFlowPrompt(): string {
-    return '@lls-task 请根据当前任务流继续推进：先检查未完成项，再给出下一步执行计划。';
+    const service = getLlsTaskService();
+    return service?.hasActiveWorkflow() ? service.buildContinuePrompt()
+        : getLlsCcaiTaskTexts(getConfigManager()?.getResolvedUiLanguage() ?? 'en').startPrompt;
 }
 
 /**
@@ -202,14 +204,14 @@ export interface TaskFlowPromptSendOptions {
  */
 export async function sendTaskFlowPrompt(prompt: string, options: TaskFlowPromptSendOptions): Promise<void> {
     if (getConfigManager()?.getTaskFlowTarget() === 'builtinChat') {
-        if (await trySendTaskFlowPromptToBuiltInChat(prompt, options)) return;
-        Logger.warn('taskFlow.target=builtinChat 但内置 Chat 不可用，降级到 externalClaudeCode');
+        await sendTaskFlowPromptToBuiltInChat(prompt, options);
+        return;
     }
     if (options.autoSubmit) {
         await requireDeps().pasteTaskFlowToExternalClaudeCode(prompt);
         return;
     }
-    await pasteToClaudeCode(prompt, { autoSubmit: false });
+    await prepareExternalPrompt(prompt);
 }
 
 /**
@@ -220,20 +222,11 @@ export async function sendTaskFlowPrompt(prompt: string, options: TaskFlowPrompt
  *
  * @param prompt 任务流提示词。
  * @param options 发送选项。
- * @returns 成功使用内置 Chat 时返回 true；需要降级时返回 false。
+ * @returns 完成后只表示该内置入口已处理；失败时不切目标或重发。
  */
-export async function trySendTaskFlowPromptToBuiltInChat(prompt: string, options: TaskFlowPromptSendOptions): Promise<boolean> {
-    try {
-        if (options.autoSubmit) {
-            await appendUserMessageAndSend(prompt, { forceRoute: 'taskFlow' });
-        } else {
-            await fillBuiltInChatComposer(prompt, true);
-        }
-        return true;
-    } catch (err) {
-        Logger.error('任务流发送到内置 Chat 失败', err);
-        return false;
-    }
+async function sendTaskFlowPromptToBuiltInChat(prompt: string, options: TaskFlowPromptSendOptions): Promise<void> {
+    if (options.autoSubmit) await appendUserMessageAndSend(prompt, { forceRoute: 'taskFlow' });
+    else await fillBuiltInChatComposer(prompt, true);
 }
 
 /**

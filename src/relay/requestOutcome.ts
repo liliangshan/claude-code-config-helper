@@ -1,4 +1,5 @@
 /** @file 独立于用量统计的请求故障证据与单次终态报告。 */
+import type { ApiType } from '../types';
 import type { RequestUsageContext } from './requestUsage';
 import { SseStreamPrefix } from './sseStreamPrefix';
 import { safeRelayDiagnostic } from './failureDiagnostics';
@@ -7,7 +8,7 @@ import { safeRelayDiagnostic } from './failureDiagnostics';
 export interface RelayRequestOutcome {
     context?: RequestUsageContext;
     status: 'completed' | 'error' | 'aborted' | 'unknown';
-    stage?: 'upstream_connect' | 'upstream_first_byte' | 'upstream_stream' | 'upstream_http' | 'upstream_inline_error';
+    stage?: 'request_validation' | 'upstream_connect' | 'upstream_first_byte' | 'upstream_stream' | 'upstream_http' | 'upstream_inline_error';
     upstreamStatus?: number;
     mappedStatus?: number;
     code?: string;
@@ -23,6 +24,10 @@ export class RequestOutcomeReporter {
     private buffer = '';
     private readonly streamPrefix = new SseStreamPrefix();
     private streamTerminal = false;
+    /** Dedicated summaries require native completion, not merely a converted end_turn. */
+    private summaryProtocol?: ApiType;
+    private summaryComplete = false;
+    private summaryInvalid = false;
     private secrets: string[] = [];
     private failureMessage?: string;
     private finalDiagnostics?: Record<string, unknown>;
@@ -79,11 +84,12 @@ export class RequestOutcomeReporter {
         this.value.status = aborted && this.value.status !== 'error' ? 'aborted' : 'error';
     }
     /** Extract protocol failure codes plus bounded error.message only; successful response content is never logged. */
-    public json(payload: unknown): void {
+    public json(payload: unknown, streamEvent = false): void {
         if (this.reported || !payload || typeof payload !== 'object') return;
         const p = payload as Record<string, unknown>;
         if (p.type === 'message_stop' || p.type === 'response.completed' || p.type === 'response.incomplete') this.streamTerminal = true;
         const response = p.response && typeof p.response === 'object' ? p.response as Record<string, unknown> : p;
+        if (this.summaryProtocol) this.observeSummary(p, response, streamEvent);
         const error = response.error;
         if ((error !== undefined && error !== null) || p.type === 'error' || response.status === 'failed') {
             const e = error && typeof error === 'object' ? error as Record<string, unknown> : {};
@@ -91,6 +97,57 @@ export class RequestOutcomeReporter {
             this.detail(typeof error === 'string' ? error : typeof e.message === 'string' ? e.message : typeof response.message === 'string' ? response.message : undefined);
         }
     }
+    /** Opt in to protocol-specific summary validation without changing ordinary chat truncation policy. */
+    public expectSummary(protocol: ApiType): void { this.summaryProtocol = protocol; }
+
+    /** Record only native completion flags; converted placeholders, text deltas and HTTP 200 are not terminals. */
+    private observeSummary(p: Record<string, unknown>, response: Record<string, unknown>, streamEvent: boolean): void {
+        switch (this.summaryProtocol) {
+            case 'openai-compatible': {
+                const choice = Array.isArray(p.choices) ? p.choices[0] : undefined;
+                const reason = choice?.finish_reason;
+                if (reason === 'stop') this.summaryComplete = true;
+                else if (typeof reason === 'string' && reason.trim()) this.summaryInvalid = true;
+                if (choice?.message?.refusal || choice?.delta?.refusal) this.summaryInvalid = true;
+                break;
+            }
+            case 'v1-response': {
+                if ((streamEvent && p.type === 'response.completed' && (response.status === undefined || response.status === 'completed')) ||
+                    (!streamEvent && p.status === 'completed')) this.summaryComplete = true;
+                if (p.type === 'response.incomplete' || p.type === 'response.failed' || response.status === 'incomplete' || response.status === 'failed'
+                    || p.type === 'response.refusal.delta' || p.type === 'response.refusal.done') this.summaryInvalid = true;
+                if (Array.isArray(response.output) && response.output.some(item => item?.type === 'function_call' ||
+                    (Array.isArray(item?.content) && item.content.some((part: {type?: string} | null) => part?.type === 'refusal')))) this.summaryInvalid = true;
+                break;
+            }
+            case 'anthropic': {
+                const reason = p.type === 'message_delta' ? (p.delta as {stop_reason?:unknown} | undefined)?.stop_reason : p.stop_reason;
+                if (p.type === 'message_stop' || (p.type === 'message' && (reason === 'end_turn' || reason === 'stop_sequence'))) this.summaryComplete = true;
+                if (reason != null && reason !== 'end_turn' && reason !== 'stop_sequence') this.summaryInvalid = true;
+                break;
+            }
+        }
+    }
+
+    /** A valid summary also needs real converted text; this flag only covers native completion evidence. */
+    public hasSummaryTerminal(): boolean { return this.summaryComplete && !this.summaryInvalid; }
+
+    /** Parse one raw SSE event, including a final event terminated by EOF instead of a blank line. */
+    private streamEvent(event: string): void {
+        const data = event.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trim()).join('\n');
+        if (!data) return;
+        if (data === '[DONE]') {
+            this.streamTerminal = true;
+            if (this.summaryProtocol === 'openai-compatible') this.summaryComplete = true;
+            return;
+        }
+        try {
+            const p = JSON.parse(data);
+            if (p?.choices?.[0]?.finish_reason === 'stop') this.streamTerminal = true;
+            this.json(p, true);
+        } catch { /* Non-JSON data is not evidence of completion. */ }
+    }
+
     /** 分片 SSE 只去除流首 BOM，解析完整事件并保留错误/[DONE] 终态，限制异常行缓存。 */
     public feed(chunk: string): void {
         if (this.reported) return;
@@ -99,12 +156,17 @@ export class RequestOutcomeReporter {
         while ((marker = /\r?\n\r?\n/.exec(this.buffer)) !== null) {
             const event = this.buffer.slice(0, marker.index);
             this.buffer = this.buffer.slice(marker.index + marker[0].length);
-            const data = event.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trim()).join('\n');
-            if (data === '[DONE]') this.streamTerminal = true;
-            else try { this.json(JSON.parse(data)); } catch { /* 非 JSON 心跳不构成故障。 */ }
+            this.streamEvent(event);
         }
         if (this.buffer.length > 1024 * 1024) this.buffer = '';
     }
+    /** Consume a final SSE frame at EOF once, including errors after a previously observed terminal. */
+    public endStream(): void {
+        const tail = this.buffer;
+        this.buffer = '';
+        if (tail && !this.reported) this.streamEvent(tail);
+    }
+
     /** Whether the raw upstream protocol provided its own terminal event, not one synthesized by a converter. */
     public hasStreamTerminal(): boolean { return this.streamTerminal; }
     /** Mark this request's terminal failure non-retryable without losing its original upstream status/code. */
@@ -114,6 +176,7 @@ export class RequestOutcomeReporter {
     /** Publish one terminal outcome and a correlated failure log; keep existing recovery evidence unchanged. */
     public end(mappedStatus?: number): void {
         if (this.reported) return;
+        this.endStream();
         this.reported = true;
         this.value.mappedStatus = mappedStatus;
         if (this.value.status === 'unknown') {

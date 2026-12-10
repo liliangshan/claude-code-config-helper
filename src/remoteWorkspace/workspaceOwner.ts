@@ -1,5 +1,5 @@
 /** @file Canonical VS Code folder ownership for the main remote chat; never derive a grant from a shell path alone. */
-import { realpathSync } from 'node:fs';
+import { physicalDirectorySync } from '../sharedFiles/workspaceRoots';
 import * as path from 'node:path';
 
 /**
@@ -14,10 +14,11 @@ import * as path from 'node:path';
 export function mainWorkspaceOwner(roots: readonly string[], launchCwd: string, sessionCwd?: string): string {
     if (!roots.length || !path.isAbsolute(launchCwd) || (sessionCwd && !path.isAbsolute(sessionCwd))) return '';
     try {
-        const canonical = roots.map(root => realpathSync.native(root));
+        const canonical = roots.map(physicalDirectorySync).filter(Boolean);
         /** Identify the most specific open root containing the physical directory, not a prefix lookalike. */
         const ownerOf = (cwd: string): string => {
-            const actual = realpathSync.native(cwd);
+            const actual = physicalDirectorySync(cwd);
+            if (!actual) return '';
             let owner = '';
             for (const root of canonical) {
                 const relative = path.relative(root, actual);

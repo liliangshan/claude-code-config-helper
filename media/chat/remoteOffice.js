@@ -197,6 +197,16 @@
             wrapper.append(input, group);
             return wrapper;
         }
+        /** Translate only a code carried by an error prompt; leave every other detail verbatim. */
+        function detailText(prompt) {
+            const code = prompt.errorCode;
+            if (prompt.kind !== 'error' || typeof code !== 'string' || !/^[A-Z_0-9]{3,80}$/.test(code)) return prompt.detail;
+            const special = code === 'REMOTE_OFFICE_BUSY' ? t(7)
+                : code === 'LOCAL_COMPUTER_CREDENTIAL_REQUIRED' || code === 'COMPUTER_ONLINE' ? savedText(2)
+                : code === 'PASSWORD_REQUIRED' ? savedText(3) : undefined;
+            const hint = errors[language]?.[code] || special || errors.en[code] || t(8);
+            return `${hint} (${code})`;
+        }
         /** Render bounded fields and route buttons, preserving non-secret selection across language redraws. */
         function render() {
             if (!dialog) return;
@@ -207,11 +217,9 @@
             dismissScan(); scanSlot.replaceChildren();
             clearPasswords(); body.replaceChildren(); actions.replaceChildren();
             if (waiting || !prompt) { body.append(node('p', 'remote-office-dialog__notice', t(4))); return; }
-            if (prompt.detail) {
-                const details = prompt.detail;
-                const code = details.match(/(?:^|: )([A-Z_0-9]{3,80})$/)?.[1];
-                const safeCode = code ? (errors[language]?.[code] || (code === 'REMOTE_OFFICE_BUSY' ? t(7) : code === 'LOCAL_COMPUTER_CREDENTIAL_REQUIRED' || code === 'COMPUTER_ONLINE' ? savedText(2) : code === 'PASSWORD_REQUIRED' ? savedText(3) : t(8))) + ' (' + code + ')' : details;
-                body.append(node('p', prompt.kind === 'error' ? 'remote-office-dialog__detail remote-office-dialog__error' : 'remote-office-dialog__detail', safeCode));
+            const detail = detailText(prompt);
+            if (detail) {
+                body.append(node('p', prompt.kind === 'error' ? 'remote-office-dialog__detail remote-office-dialog__error' : 'remote-office-dialog__detail', detail));
             }
             if (prompt.kind === 'input') {
                 const form = node('form'); form.id = 'remote-office-form';

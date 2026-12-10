@@ -107,12 +107,12 @@ const DEFAULT_DISPATCHER_APPEND_SYSTEM_PROMPT = [
     WRITE_TOOL_USAGE_RULE
 ].join('\n');
 
-/**
- * 管理 Chat CLI 配置读取、默认值解析与持久化更新。
- *
- * 该类只访问 VS Code configuration，不启动进程；典型调用方为
- * `CliResolver`、`CliProcess` 和后续 `ChatController`。
- */
+/** A saved multi-root workspace can have project settings even with no folders. */
+export function hasProjectSettings(): boolean {
+    return !!(vscode.workspace.workspaceFile || vscode.workspace.workspaceFolders?.length);
+}
+
+/** Read and persist Chat CLI configuration without starting a process. */
 export class ChatCliConfigService {
     /**
      * 创建 Chat CLI 配置读取器。
@@ -281,6 +281,7 @@ export class ChatCliConfigService {
      * @param enabled 是否启用内置 Chat。
      */
     public async updateEnabled(enabled: boolean): Promise<void> {
+        if (!hasProjectSettings()) return; // A machine path can be selected without enabling Chat for other projects.
         await vscode.workspace
             .getConfiguration(CONFIG_NAMESPACE)
             .update(CHAT_ENABLED_KEY, enabled, vscode.ConfigurationTarget.Workspace);
@@ -295,6 +296,7 @@ export class ChatCliConfigService {
      * @param mode Claude CLI 权限模式。
      */
     public async updatePermissionMode(mode: ChatCliPermissionMode): Promise<void> {
+        if (!hasProjectSettings()) throw new Error('请先打开工作区，再设置项目 CLI 权限。');
         await vscode.workspace
             .getConfiguration(CONFIG_NAMESPACE)
             .update(CHAT_CLI_PERMISSION_MODE_KEY, mode, vscode.ConfigurationTarget.Workspace);
@@ -644,7 +646,7 @@ function injectBuiltinMcpServer(
             type: 'stdio',
             command: process.execPath,
             args: ['-e', buildBuiltinMcpEntrypointScript(descriptor)],
-            env: relayPort ? { [relayPortEnv]: String(relayPort) } : undefined
+            env: { ELECTRON_RUN_AS_NODE: '1', ...(relayPort ? { [relayPortEnv]: String(relayPort) } : {}) }
         };
     } else if (relayPort) {
         next[serverName] = {

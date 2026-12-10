@@ -44,9 +44,15 @@ export function validateConversation(raw: unknown): EditorConversation {
 
 /** One file queue and exclusive lock per conversation; sidebar files are never touched. */
 export class EditorConversationStore {
+    /** A live in-process reservation remains authoritative even if the on-disk directory entry vanishes. */
+    private static readonly localOwners = new Map<string, EditorConversationStore>();
     private queue: Promise<void> = Promise.resolve();
     private owner?: fs.FileHandle;
-    private readonly ownerToken = randomUUID();
+    private ownerToken = randomUUID();
+    /** Keep the original file identity across a failed unlink, including on platforms requiring close before unlink. */
+    private releaseIdentity?: {dev: bigint; ino: bigint};
+    private releasing = false;
+    private releasePromise?: Promise<void>;
     private heartbeat?: NodeJS.Timeout;
     private directory = '';
     /** @param cwd Explicit workspace root; @param id Stable conversation UUID. */
@@ -62,9 +68,23 @@ export class EditorConversationStore {
     }
     /** Acquire process ownership before restoring a CLI history. */
     public async acquire(): Promise<void> {
-        await this.resolveDirectory();
-        this.owner = await fs.open(path.join(this.directory, 'runtime.lock'), 'wx', 0o600);
-        await this.owner.writeFile(JSON.stringify({ ownerToken: this.ownerToken, pid: process.pid, createdAt: Date.now() }));
+        if (this.owner || this.releasing) throw new Error('Conversation ownership is not yet released');
+        const directory = await this.resolveDirectory();
+        if (EditorConversationStore.localOwners.has(directory)) {
+            throw Object.assign(new Error('EEXIST: conversation has an unreleased local owner'), { code: 'EEXIST' });
+        }
+        EditorConversationStore.localOwners.set(directory, this);
+        try { this.owner = await fs.open(path.join(directory, 'runtime.lock'), 'wx', 0o600); }
+        catch (error) { EditorConversationStore.localOwners.delete(directory); throw error; }
+        this.ownerToken = randomUUID();
+        try {
+            await this.owner.writeFile(JSON.stringify({ ownerToken: this.ownerToken, pid: process.pid, createdAt: Date.now() }));
+        } catch (error) {
+            // No CLI was admitted. Close the descriptor but leave incomplete identity evidence for inspection.
+            await this.owner.close(); this.owner = undefined;
+            EditorConversationStore.localOwners.delete(directory);
+            throw error;
+        }
         this.heartbeat = setInterval(() => { if (this.owner) void this.owner.utimes(new Date(), new Date()).catch(() => {}); }, 10000);
     }
     /** Load a recoverable atomic checkpoint, never silently replace a broken record. */
@@ -80,6 +100,7 @@ export class EditorConversationStore {
     }
     /** Serialize once without transient drafts; validate identity and atomically commit before acknowledging success. */
     public save(value: EditorConversation): Promise<void> {
+        if (this.releasing) return Promise.reject(new Error('Session ownership is being released'));
         validateConversation(value);
         if (value.conversationId !== this.id) return Promise.reject(new Error('Wrong conversation store'));
         const revision = value.revision;
@@ -101,25 +122,65 @@ export class EditorConversationStore {
         });
         this.queue = operation.catch(() => {}); return operation;
     }
-    /** Release ownership only after pending writes finish; crashed locks remain visible for inspection. */
-    public async release(): Promise<void> {
-        if (this.heartbeat) clearInterval(this.heartbeat); await this.queue;
-        if (!this.owner) return;
-        await this.owner.close(); this.owner = undefined;
-        const file = path.join(this.directory, 'runtime.lock');
-        const owner = JSON.parse(await fs.readFile(file, 'utf8'));
-        if (owner.ownerToken === this.ownerToken) await fs.unlink(file);
+    /** Drain previously admitted writes, then release only this acquisition. A failed cleanup remains retryable. */
+    public release(): Promise<void> {
+        if (this.releasePromise) return this.releasePromise;
+        if (!this.owner && !this.releaseIdentity) return Promise.resolve();
+        this.releasing = true;
+        if (this.heartbeat) clearInterval(this.heartbeat);
+        this.releasePromise = this.releaseOwned().then(() => {
+            if (EditorConversationStore.localOwners.get(this.directory) === this) EditorConversationStore.localOwners.delete(this.directory);
+            this.releaseIdentity = undefined; this.releasing = false;
+        }).finally(() => { this.releasePromise = undefined; });
+        return this.releasePromise;
     }
-    /** Automatically reclaim a dead host's lock; live, inaccessible or malformed owners remain blocked. */
+
+    /** Close the acquired descriptor before unlink (Windows); retain its identity if close/read/unlink fails. */
+    private async releaseOwned(): Promise<void> {
+        await this.queue;
+        if (this.owner) {
+            this.releaseIdentity ??= await this.owner.stat({bigint:true});
+            await this.owner.close(); this.owner = undefined;
+        }
+        const file = path.join(this.directory, 'runtime.lock');
+        try {
+            const stat = await fs.lstat(file, {bigint:true});
+            const identity = this.releaseIdentity;
+            if (!identity || !stat.isFile() || stat.dev !== identity.dev || stat.ino !== identity.ino) throw new Error('Session owner changed');
+            const lock = JSON.parse(await fs.readFile(file, 'utf8'));
+            if (lock?.ownerToken !== this.ownerToken || lock.pid !== process.pid) throw new Error('Session owner changed');
+            await fs.unlink(file);
+        } catch (error) {
+            // A missing pathname is sufficient ONLY here: this instance owned the descriptor and has closed it.
+            // Runtime.close also requires confirmed CLI exit before it ever calls release().
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+    }
+    /** Reclaim an unchanged, identified dead-host lock. A live/unknown PID, bad record or competing recovery never authorizes unlink. */
     public async recover(): Promise<void> {
-        const directory = await this.resolveDirectory(); const file = path.join(directory, 'runtime.lock');
-        if ((await fs.lstat(file)).isSymbolicLink()) throw new Error('Lock symlink rejected');
-        const raw = await fs.readFile(file, 'utf8'); const owner = JSON.parse(raw);
-        if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0 || typeof owner.ownerToken !== 'string') throw new Error('Invalid session lock');
+        const directory = await this.resolveDirectory(), file = path.join(directory, 'runtime.lock');
+        if (EditorConversationStore.localOwners.has(directory)) throw new Error('Conversation still has a local owner');
+        const before = await fs.lstat(file, {bigint:true});
+        if (!before.isFile()) throw new Error('Invalid session lock file');
+        const raw = await fs.readFile(file, 'utf8');
+        let owner;
+        try { owner = JSON.parse(raw); } catch { throw new Error('Invalid session lock'); }
+        if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 || !Number.isSafeInteger(owner.createdAt)
+            || typeof owner.ownerToken !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(owner.ownerToken)) throw new Error('Invalid session lock');
         try { process.kill(owner.pid, 0); throw new Error('Session owner is still running'); }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
-        if (await fs.readFile(file, 'utf8') !== raw) throw new Error('Session owner changed');
-        await fs.unlink(file);
+        // Two recovering windows must not both pass a read/compare and then unlink a newly acquired lock.
+        // Pin the inspected inode with an exclusive per-owner hard link; if unsupported or already claimed, fail closed.
+        const claim = path.join(directory, `.recover-${owner.ownerToken}`);
+        await fs.link(file, claim);
+        try {
+            const pinned = await fs.lstat(claim, {bigint:true});
+            if (!pinned.isFile() || pinned.dev !== before.dev || pinned.ino !== before.ino
+                || await fs.readFile(claim, 'utf8') !== raw) throw new Error('Session owner changed');
+            const current = await fs.lstat(file, {bigint:true});
+            if (current.dev !== pinned.dev || current.ino !== pinned.ino) throw new Error('Session owner changed');
+            await fs.unlink(file);
+        } finally { await fs.unlink(claim); }
     }
     /** Check one saved identity without parsing any histories or creating storage directories. */
     public static async exists(cwd: string, id: string): Promise<boolean> {

@@ -22,7 +22,7 @@ export function imageCompletion(message: ChatMessage): RemoteImageRecord | undef
         const src = publicImageUrl(image.url) || generatedDataUrl(image.dataUrl, image.mimeType);
         if (src) images.push({ src, mimeType: image.mimeType });
     }
-    return { text: summary.slice(0, 2000), images };
+    return { text: summary, images };
 }
 
 /** Strip inline bytes before snapshot serialization; failures preserve a readable result without ever replaying generation. */
@@ -35,5 +35,5 @@ export async function projectImageCompletion(message: ChatMessage, upload: (data
         try { images.push(image.src.startsWith('data:') ? await upload(image.src, image.mimeType) : image); }
         catch { unavailable = true; }
     }
-    return { text: result.text + (unavailable ? '\nIMAGE_OUTPUT_UNAVAILABLE' : ''), images };
+    return { text: result.text.slice(0, 2000) + (unavailable ? '\nIMAGE_OUTPUT_UNAVAILABLE' : ''), images };
 }

@@ -40,6 +40,18 @@ import type {
 /** 导入导出 JSON 的版本号。 */
 const EXPORT_VERSION = 1;
 
+/** Export routing information, not URL credentials. Invalid URLs can contain arbitrary pasted secrets. */
+function publicEndpoint(value: string): string {
+    if (!value) return '';
+    try {
+        const url = new URL(value);
+        if (!['http:', 'https:'].includes(url.protocol)) return '';
+        const stripped = !!(url.username || url.password || url.search || url.hash);
+        url.username = ''; url.password = ''; url.search = ''; url.hash = '';
+        return stripped ? url.toString() : value;
+    } catch { return ''; }
+}
+
 /** 与 liliangshan.openapi-compatible-copilot 保持一致的配置命名空间。 */
 const OPENAPI_COPILOT_NAMESPACE = 'openapicopilot';
 
@@ -72,7 +84,7 @@ export interface ExportedConfig {
     /** 导出时间戳。 */
     exportedAt: number;
     /** 不含密钥的提供商配置。 */
-    providers: ProviderConfigWithoutSecrets[];
+    providers: Array<ProviderConfigWithoutSecrets & {customHeadersOmitted?: boolean}>;
     /** 当前模型选择。 */
     currentModel: CurrentModelSelection | null;
 }
@@ -327,16 +339,50 @@ export class ConfigManager implements vscode.Disposable {
         return { ...rest, apiKey: apiKey ?? '' };
     }
 
-    /** 新增或更新提供商；完整密钥仅写入 SecretStorage，展示值仅由宿主生成。 */
-    public async saveProvider(provider: ProviderConfigWithoutSecrets, apiKey?: string): Promise<void> {
+    /** All catalog writers in this extension host read their baseline only after the previous commit. */
+    private catalogTail: Promise<void> = Promise.resolve();
+    // A model's enabled flag does not invalidate discovery; replacing the connection or catalog does.
+    private readonly discoveryVersions = new Map<string, symbol>();
+
+    /** Capture a provider-specific discovery generation, independent of unrelated row edits. */
+    public discoveryVersion(providerId: string): symbol {
+        let version = this.discoveryVersions.get(providerId);
+        if (!version) this.discoveryVersions.set(providerId, version = Symbol());
+        return version;
+    }
+
+    /** Serialize read/modify/write, including key and selection changes; a rejected edit never poisons the queue. */
+    private catalogWrite<T>(operation: () => Promise<T>): Promise<T> {
+        const result = this.catalogTail.then(operation);
+        this.catalogTail = result.then(() => {}, () => {});
+        return result;
+    }
+
+    /** Save provider settings. A view edit applies only changed fields to the current row, not its old catalog. */
+    public saveProvider(provider: ProviderConfigWithoutSecrets, apiKey?: string, original?: Partial<ProviderConfigWithoutSecrets>): Promise<void> {
+        return this.catalogWrite(() => this.commitProvider(provider, apiKey, original));
+    }
+
+    /** Merge connection fields and update SecretStorage while holding the catalog write slot. */
+    private async commitProvider(provider: ProviderConfigWithoutSecrets, apiKey?: string, original?: Partial<ProviderConfigWithoutSecrets>): Promise<void> {
         const now = Date.now();
         const providers = this.listProviders();
         const previous = providers.find((item) => item.id === provider.id);
+        if (original && !previous) throw new Error('提供商已删除，请重新打开编辑器。');
+        if (previous && original) {
+            if (apiKey !== undefined && original.baseUrl !== previous.baseUrl && provider.baseUrl !== previous.baseUrl) {
+                throw new Error('提供商地址已变更，请重新核对地址后再保存密钥。');
+            }
+            const patch = Object.fromEntries((['name','baseUrl','apiType','authMode','enabled','autoFetchModels'] as const)
+                .filter(key => original[key] !== provider[key]).map(key => [key,provider[key]]));
+            provider = { ...previous, ...patch };
+        }
         const normalized = this.normalizeProvider({
             ...provider,
+            models: previous?.models ?? provider.models,
             updatedAt: Math.max(now, (previous?.updatedAt ?? 0) + 1),
-            createdAt: provider.createdAt || now,
-            hasApiKey: provider.hasApiKey || !!apiKey,
+            createdAt: previous?.createdAt || provider.createdAt || now,
+            hasApiKey: previous?.hasApiKey || !!apiKey,
             maskedApiKey: previous?.maskedApiKey
         });
         const index = providers.findIndex((item) => item.id === normalized.id);
@@ -345,6 +391,7 @@ export class ConfigManager implements vscode.Disposable {
         } else {
             providers.push(normalized);
         }
+        this.discoveryVersions.delete(provider.id);
         if (apiKey !== undefined) {
             normalized.maskedApiKey = await this.saveProviderApiKey(normalized.id, apiKey);
             normalized.hasApiKey = apiKey.trim().length > 0;
@@ -352,45 +399,79 @@ export class ConfigManager implements vscode.Disposable {
         await this.updateProviders(providers);
     }
 
-    /** 删除提供商及其密钥，并在必要时清空当前模型。 */
-    public async deleteProvider(providerId: string): Promise<void> {
-        const providers = this.listProviders().filter((provider) => provider.id !== providerId);
-        await this.context.secrets.delete(this.secretKey(providerId));
-        const currentModel = this.getCurrentModel();
-        if (currentModel?.providerId === providerId) {
-            await this.setCurrentModel(null);
-        }
-        await this.updateProviders(providers);
+    /** Apply a single switch to the latest catalog rather than replacing a Webview snapshot. */
+    public setCatalogEnabled(providerId: string, modelId: string | undefined, enabled: boolean): Promise<void> {
+        return this.catalogWrite(async () => {
+            if (typeof enabled !== 'boolean') throw new Error('无效的开关值');
+            const providers = this.listProviders(), provider = providers.find(p => p.id === providerId);
+            const row = modelId === undefined ? provider : provider?.models.find(m => m.modelId === modelId);
+            if (!row || !provider) throw new Error('目标已删除，请重新选择。');
+            if (row.enabled === enabled) return;
+            if (modelId === undefined) this.discoveryVersions.delete(providerId);
+            row.enabled = enabled;
+            provider.updatedAt = Math.max(Date.now(), provider.updatedAt + 1);
+            await this.updateProviders(providers);
+        });
     }
 
-    /** 保存某个提供商的模型配置。 */
-    public async saveModel(providerId: string, model: ModelConfig): Promise<void> {
-        const providers = this.listProviders();
-        const provider = providers.find((item) => item.id === providerId);
-        if (!provider) throw new Error(`提供商不存在：${providerId}`);
-        const normalized = this.normalizeModel(model);
-        const index = provider.models.findIndex((item) => item.modelId === normalized.modelId);
-        if (index >= 0) {
-            provider.models[index] = normalized;
-        } else {
-            provider.models.push(normalized);
+    /** Remove only matching current-model references, retaining independent workspace/global defaults. */
+    private async clearRemovedSelection(removed: (value: CurrentModelSelection) => boolean): Promise<void> {
+        const matches = (raw: unknown) => { const value = this.normalizeCurrentModelSelection(raw); return !!value && removed(value); };
+        const config = vscode.workspace.getConfiguration(CCAI_NAMESPACE);
+        const scopes = config.inspect<CurrentModelSelection | null>(CHAT_CURRENT_MODEL_KEY);
+        for (const folder of vscode.workspace.workspaceFolders ?? []) {
+            const local = vscode.workspace.getConfiguration(CCAI_NAMESPACE, folder.uri);
+            if (matches(local.inspect<CurrentModelSelection | null>(CHAT_CURRENT_MODEL_KEY)?.workspaceFolderValue)) {
+                await local.update(CHAT_CURRENT_MODEL_KEY, undefined, vscode.ConfigurationTarget.WorkspaceFolder);
+            }
         }
-        provider.updatedAt = Date.now();
-        await this.updateProviders(providers);
+        if (matches(scopes?.workspaceValue)) await config.update(CHAT_CURRENT_MODEL_KEY, undefined, vscode.ConfigurationTarget.Workspace);
+        if (matches(scopes?.globalValue)) await config.update(CHAT_CURRENT_MODEL_KEY, undefined, vscode.ConfigurationTarget.Global);
+        if (matches(this.context.globalState.get(CURRENT_MODEL_STATE_KEY))) await this.context.globalState.update(CURRENT_MODEL_STATE_KEY, null);
     }
 
-    /** 删除某个提供商下的模型，并在必要时清空当前模型。 */
-    public async deleteModel(providerId: string, modelId: string): Promise<void> {
-        const providers = this.listProviders();
-        const provider = providers.find((item) => item.id === providerId);
-        if (!provider) return;
-        provider.models = provider.models.filter((model) => model.modelId !== modelId);
-        provider.updatedAt = Date.now();
-        const currentModel = this.getCurrentModel();
-        if (currentModel?.providerId === providerId && currentModel.modelId === modelId) {
-            await this.setCurrentModel(null);
-        }
-        await this.updateProviders(providers);
+    /** Delete only the reviewed provider revision. Check before touching the key or selection. */
+    public deleteProvider(providerId: string, expectedRevision: number): Promise<void> {
+        return this.catalogWrite(async () => {
+            const providers = this.listProviders(), target = providers.find(p => p.id === providerId);
+            if (!target || expectedRevision !== target.updatedAt) throw new Error('提供商已变更，请取消并重新确认删除范围。');
+            this.discoveryVersions.delete(providerId);
+            await this.context.secrets.delete(this.secretKey(providerId));
+            await this.clearRemovedSelection(value => value.providerId === providerId);
+            await this.updateProviders(providers.filter(p => p.id !== providerId));
+        });
+    }
+
+    /** Merge an edited model into the latest provider, retaining fields unchanged since the form opened. */
+    public saveModel(providerId: string, model: ModelConfig, create?: boolean, original?: ModelConfig): Promise<void> {
+        return this.catalogWrite(async () => {
+            const providers = this.listProviders(), provider = providers.find(p => p.id === providerId);
+            if (!provider) throw new Error('提供商已删除。');
+            const index = provider.models.findIndex(item => item.modelId === model.modelId);
+            if (create !== undefined && create === (index >= 0)) throw new Error('模型列表已变更，请重新打开编辑器。');
+            const patch = original && index >= 0 ? Object.fromEntries(Object.entries(model).filter(([k,v]) => v !== original[k as keyof ModelConfig])) : model;
+            const normalized = this.normalizeModel({...provider.models[index], ...patch, modelId:model.modelId});
+            if (index >= 0) provider.models[index] = normalized;
+            else {
+                this.discoveryVersions.delete(providerId); // An older list must not erase a newly added model.
+                provider.models.push(normalized);
+            }
+            provider.updatedAt = Math.max(Date.now(), provider.updatedAt + 1);
+            await this.updateProviders(providers);
+        });
+    }
+
+    /** Remove one model, never the similarly named model of a different provider. */
+    public deleteModel(providerId: string, modelId: string): Promise<void> {
+        return this.catalogWrite(async () => {
+            const providers = this.listProviders(), provider = providers.find(p => p.id === providerId);
+            if (!provider?.models.some(m => m.modelId === modelId)) return;
+            this.discoveryVersions.delete(providerId); // Do not restore a manually removed model from an earlier response.
+            provider.models = provider.models.filter(m => m.modelId !== modelId);
+            provider.updatedAt = Math.max(Date.now(), provider.updatedAt + 1);
+            await this.clearRemovedSelection(value => value.providerId === providerId && value.modelId === modelId);
+            await this.updateProviders(providers);
+        });
     }
 
     /**
@@ -406,10 +487,14 @@ export class ConfigManager implements vscode.Disposable {
      * @param models 本次从上游拉取到的模型列表。
      * @returns 合并统计：added 新增数量，kept 沿用旧配置的数量，removed 移除数量，total 合并后总数。
      */
-    public async replaceProviderModels(
-        providerId: string,
-        models: ModelConfig[]
-    ): Promise<ProviderModelsMergeStats> {
+    public replaceProviderModels(providerId: string, models: ModelConfig[]): Promise<ProviderModelsMergeStats>;
+    public replaceProviderModels(providerId: string, models: ModelConfig[], current: () => boolean): Promise<ProviderModelsMergeStats | undefined>;
+    public replaceProviderModels(providerId: string, models: ModelConfig[], current?: () => boolean): Promise<ProviderModelsMergeStats | undefined> {
+        return this.catalogWrite(async () => current && !current() ? undefined : this.commitDiscovery(providerId, models));
+    }
+
+    /** Merge only after earlier writes and the discovery's final ownership check. */
+    private async commitDiscovery(providerId: string, models: ModelConfig[]): Promise<ProviderModelsMergeStats> {
         const providers = this.listProviders();
         const provider = providers.find((item) => item.id === providerId);
         if (!provider) throw new Error(`提供商不存在：${providerId}`);
@@ -428,16 +513,10 @@ export class ConfigManager implements vscode.Disposable {
             .map((model) => this.mergeFetchedModel(undefined, model));
 
         provider.models = [...merged, ...appended];
-        provider.updatedAt = Date.now();
+        provider.updatedAt = Math.max(Date.now(), provider.updatedAt + 1);
         await this.updateProviders(providers);
 
-        const currentModel = this.getCurrentModel();
-        if (
-            currentModel?.providerId === providerId &&
-            !provider.models.some((model) => model.modelId === currentModel.modelId)
-        ) {
-            await this.setCurrentModel(null);
-        }
+        if (removed) await this.clearRemovedSelection(value => value.providerId === providerId && !fetchedById.has(value.modelId));
         return { added: appended.length, kept, removed, total: provider.models.length };
     }
 
@@ -461,10 +540,20 @@ export class ConfigManager implements vscode.Disposable {
      *
      * 项目级配置用于当前仓库优先命中，全局配置用于其它仓库兜底；旧版 globalState 也同步更新以兼容配置页导入导出。
      */
-    public async setCurrentModel(selection: CurrentModelSelection | null): Promise<void> {
+    public setCurrentModel(selection: CurrentModelSelection | null): Promise<void> {
+        return this.catalogWrite(async () => {
+            if (selection && !this.getProviderModel(selection.providerId, selection.modelId)) throw new Error('所选模型已不存在。');
+            await this.writeCurrentModel(selection);
+        });
+    }
+
+    /** Write the selection within an admitted catalog operation, without queuing a nested write. */
+    private async writeCurrentModel(selection: CurrentModelSelection | null): Promise<void> {
         const normalized = this.normalizeCurrentModelSelection(selection);
         const config = vscode.workspace.getConfiguration(CCAI_NAMESPACE);
-        await config.update(CHAT_CURRENT_MODEL_KEY, normalized, vscode.ConfigurationTarget.Workspace);
+        if (vscode.workspace.workspaceFolders?.length || vscode.workspace.workspaceFile) {
+            await config.update(CHAT_CURRENT_MODEL_KEY, normalized, vscode.ConfigurationTarget.Workspace);
+        }
         await config.update(CHAT_CURRENT_MODEL_KEY, normalized, vscode.ConfigurationTarget.Global);
         await this.context.globalState.update(CURRENT_MODEL_STATE_KEY, selection);
         this.changeEmitter.fire();
@@ -513,8 +602,9 @@ export class ConfigManager implements vscode.Disposable {
         this.changeEmitter.fire();
     }
 
-    /** 写入 openapicopilot.systemPrompt 的工作区值。 */
+    /** Save a workspace prompt only to an actual workspace; never fall back to global configuration. */
     public async updateWorkspaceSystemPrompt(prompt: string): Promise<void> {
+        if (!vscode.workspace.workspaceFile && !vscode.workspace.workspaceFolders?.length) throw new Error('请先打开工作区，再保存工作区提示词。');
         await vscode.workspace
             .getConfiguration(OPENAPI_COPILOT_NAMESPACE)
             .update(SHARED_SYSTEM_PROMPT_KEY, prompt, vscode.ConfigurationTarget.Workspace);
@@ -526,33 +616,63 @@ export class ConfigManager implements vscode.Disposable {
         return {
             version: EXPORT_VERSION,
             exportedAt: Date.now(),
-            providers: this.listProviders(),
+            providers: this.listProviders().map(p => ({...p, baseUrl:publicEndpoint(p.baseUrl),
+                hasApiKey:false, maskedApiKey:undefined, customHeaders:[], customHeadersOmitted:true})),
             currentModel: this.getCurrentModel()
         };
     }
 
     /** 导入不含密钥的配置 JSON。 */
-    public async importConfig(config: ExportedConfig): Promise<void> {
+    public importConfig(config: ExportedConfig): Promise<void> {
+        return this.catalogWrite(() => this.commitImport(config));
+    }
+
+    /** Perform an explicitly requested full import under the same write slot as editor mutations. */
+    private async commitImport(config: ExportedConfig): Promise<void> {
         if (!config || !Array.isArray(config.providers)) {
             throw new Error('配置文件格式不正确');
         }
-        await this.context.globalState.update(
-            PROVIDERS_STATE_KEY,
-            config.providers.map((provider) => this.normalizeProvider(provider))
-        );
-        await this.context.globalState.update(CURRENT_MODEL_STATE_KEY, config.currentModel ?? null);
+        const local = new Map(this.listProviders().map(p => [p.id,p]));
+        const providers = await Promise.all(config.providers.map(async item => {
+            const provider = this.normalizeProvider(item);
+            const current = local.get(provider.id);
+            const key = await this.context.secrets.get(this.secretKey(provider.id));
+            const localEndpoint = current && publicEndpoint(current.baseUrl);
+            const sameEndpoint = current && localEndpoint && ((!item.customHeadersOmitted && current.baseUrl === provider.baseUrl) ||
+                (item.customHeadersOmitted === true && localEndpoint === provider.baseUrl));
+            // An imported file cannot redirect credentials already held here. Resolve intentional endpoint changes in the editor.
+            if (key && !sameEndpoint) throw new Error('导入未应用：该提供商已有本地密钥，地址不匹配。请在提供商编辑器核对地址。');
+            if (item.customHeadersOmitted === true) {
+                provider.customHeaders = sameEndpoint ? current.customHeaders : [];
+                if (sameEndpoint) provider.baseUrl = current.baseUrl;
+            }
+            provider.updatedAt = Math.max(Date.now(), (current?.updatedAt ?? 0) + 1);
+            provider.hasApiKey = !!key;
+            provider.maskedApiKey = key && key.length > 4 ? `*${key.slice(-4)}` : undefined;
+            return provider;
+        }));
+        this.discoveryVersions.clear();
+        await this.context.globalState.update(PROVIDERS_STATE_KEY, providers);
+        await this.writeCurrentModel(config.currentModel ?? null);
         this.providersChanged.fire();
-        this.changeEmitter.fire();
     }
 
     /** 批量替换提供商；未更新密钥时保留宿主已有脱敏值，不采信 Webview 提交的展示值。 */
-    public async replaceProviders(
+    public replaceProviders(providers: ProviderConfigWithoutSecrets[], providerApiKeys?: Record<string, string>): Promise<void> {
+        return this.catalogWrite(() => this.commitReplacement(providers, providerApiKeys));
+    }
+
+    /** Apply an explicit bulk replacement, never a stale Webview action. */
+    private async commitReplacement(
         providers: ProviderConfigWithoutSecrets[],
         providerApiKeys?: Record<string, string>
     ): Promise<void> {
         const previous = new Map(this.listProviders().map((provider) => [provider.id, provider]));
         const previousProviderIds = new Set(previous.keys());
-        const normalizedProviders = providers.map((provider) => this.normalizeProvider({ ...provider, maskedApiKey: previous.get(provider.id)?.maskedApiKey }));
+        this.discoveryVersions.clear();
+        const normalizedProviders = providers.map((provider) => this.normalizeProvider({ ...provider,
+            updatedAt: Math.max(Date.now(), (previous.get(provider.id)?.updatedAt ?? 0) + 1),
+            maskedApiKey: previous.get(provider.id)?.maskedApiKey }));
         const nextProviderIds = new Set(normalizedProviders.map((provider) => provider.id));
         for (const providerId of previousProviderIds) {
             if (!nextProviderIds.has(providerId)) {
@@ -571,7 +691,7 @@ export class ConfigManager implements vscode.Disposable {
         }
         const currentModel = this.getCurrentModel();
         if (currentModel && !nextProviderIds.has(currentModel.providerId)) {
-            await this.setCurrentModel(null);
+            await this.writeCurrentModel(null);
         }
         await this.updateProviders(normalizedProviders);
     }

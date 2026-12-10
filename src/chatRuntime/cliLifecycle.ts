@@ -6,11 +6,10 @@
  * {@link configureCliLifecycle} 注入的回调完成，避免形成循环 import。
  */
 import * as vscode from 'vscode';
-import { clearQuestions } from '../remoteWorkspace/questions';
 import { issueImageCapability } from '../imageTools/entry';
 import { isCliUpdateInProgress } from '../setup/gate';
 import { StreamJsonCliAdapter, type ParsedCliEvent } from '../chat/cli/cliAdapter';
-import { getRecoveryAdapterIdentity, bindRecoveryAdapter, requestRecoveryController } from './selfHealing';
+import { getRecoveryAdapterIdentity, bindFirstRecoverySession, requestRecoveryController } from './selfHealing';
 import type { RecoveryContext, RecoveryIdentity } from './requestRecovery';
 import { ChatCliConfigService } from '../chat/cli/cliConfig';
 import { clearCliVersionCache } from '../chat/cli/nativeCompactionProbe';
@@ -30,7 +29,7 @@ import {
     getSessionIdForRoute,
     isAnyRouteBusy,
     mainComposerRunID,
-    pendingAskUserRequests,
+    clearMainQuestions, pendingAskUserRequests,
     resetAllRouteBusy,
     routes
 } from './routeState';
@@ -39,8 +38,6 @@ import {
 export interface CliLifecycleDeps {
     /** 启动（或复用）本地中转 HTTP 服务并返回实际端口。 */
     ensureRelayServerStarted: () => Promise<number>;
-    /** 把当前模型选择同步写入 Claude CLI settings.json，失败只记日志。 */
-    syncClaudeCliModelSettingsSafely: () => Promise<void>;
     /** Append a standalone maintenance notice; never stream it into the model's active reply. */
     appendRestartNotice: (text: string, kind?: 'markdown' | 'error') => Promise<void>;
     /** Read the identity, not the contents, of the workspace-scoped transcript. */
@@ -84,6 +81,8 @@ let chatCliSessionStore: ChatCliSessionStore | undefined;
  * 会互相清理刚创建的新进程。队列保证任意时刻只有一个启动流程在改写进程与 adapter。
  */
 let cliStartQueue: Promise<void> = Promise.resolve();
+/** Per-adapter output barrier; exit callbacks wait for the final synchronous parser flush to enter this queue. */
+const outputBarriers = new WeakMap<StreamJsonCliAdapter, Promise<void>>();
 
 /** 已应用策略与待重启状态；仅当前 CLI 实例生效，配置不强杀活动工具链。 */
 let appliedNativePolicy: NativeCompactionPolicy | undefined;
@@ -189,7 +188,11 @@ function requireDeps(): CliLifecycleDeps {
 /** 创建 CLI 配置服务、路径解析器、session 存储与 normal CLI 进程实例。 */
 export function createCliLifecycleServices(configService: ChatCliConfigService): void {
     chatCliConfigService = configService;
-    cliResolver = new CliResolver(configService);
+    cliResolver = new CliResolver(configService, async () => {
+        const setup = (await import('../setup/entry')).getSetupController();
+        if (!setup) throw new Error('CLI setup is not initialized');
+        return setup.verifyExisting(true);
+    });
     chatCliSessionStore = new ChatCliSessionStore();
     routes.normal.process = new CliProcess();
 }
@@ -225,15 +228,17 @@ export function disposeCliLifecycleServices(): void {
 /**
  * 让用户选择或更换内置 Chat 使用的 Claude CLI 路径。
  *
- * 选择成功后会写入配置并立即按 stream-json 长连接参数启动 CLI，
- * 方便用户尽早发现路径或权限问题。
+ * 选择由引导协调器统一验证和应用。已经运行的会话沿用协调器的切换结果，不重复启动。
+ * @returns 验证和应用成功时为 true；取消或未接纳的切换为 false。
  */
-export async function selectChatCli(): Promise<void> {
-    if (!cliResolver || !chatCliConfigService || !routes.normal.process) return;
+export async function selectChatCli(): Promise<boolean> {
+    if (!cliResolver || !chatCliConfigService || !routes.normal.process) return false;
     const cliPath = await cliResolver.selectCliPath();
-    if (!cliPath) return;
-    await startChatCliFromCurrentConfig();
+    if (!cliPath) return false;
+    // The setup coordinator already switched previously live sessions. Do not restart them again.
+    if (!routes.normal.process.isRunning()) await startChatCliFromCurrentConfig();
     await requireDeps().showChatToast('success', `已选择并启动 Claude CLI：${cliPath}`);
+    return true;
 }
 
 /**
@@ -281,7 +286,18 @@ export function currentChatCliSessionIdSync(): string {
 /** Restart the main chat relay and CLI, reporting each stage as local status rather than a model reply.
  * @param options.silent Suppress the final success toast without hiding progress or errors.
  */
-export async function restartChatRelayAndCli(options: { silent?: boolean } = {}): Promise<void> {
+export function restartChatRelayAndCli(options: { silent?: boolean } = {}): Promise<void> {
+    const run = cliStartQueue.then(async () => {
+        if (!await (await import('../setup/gate')).requireSetup()) throw new Error('请先完成扩展安装引导');
+        if (isCliUpdateInProgress()) throw new Error('CLI update in progress');
+        await restartRelayAndCliOwned(options);
+    });
+    cliStartQueue = run.catch(() => undefined);
+    return run;
+}
+
+/** Restart on the lifecycle queue. If CLI termination fails, leave its relay and transcript intact. */
+async function restartRelayAndCliOwned(options: { silent?: boolean }): Promise<void> {
     const relayServer = getRelayServer();
     if (!routes.normal.process || !chatCliConfigService || !relayServer) return;
     const { appendRestartNotice, getActiveAssistantId, finishActiveAssistantMessage } = requireDeps();
@@ -290,17 +306,6 @@ export async function restartChatRelayAndCli(options: { silent?: boolean } = {})
     requireDeps().cancelPendingResend('manual_restart');
 
     const oldPort = relayServer.getActualPort();
-    await appendRestartNotice(`\n> 正在停止本地中转 HTTP 服务${typeof oldPort === 'number' ? `（旧端口 ${oldPort}）` : ''}…\n`);
-    try {
-        await relayServer.stop();
-        Logger.info(`手动重启：Relay 已停止${typeof oldPort === 'number' ? `（旧端口 ${oldPort}）` : ''}`);
-    } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        Logger.error(`手动重启：Relay 停止失败：${message}`);
-        await appendRestartNotice(`\n本地中转 HTTP 服务停止失败：${message}\n`, 'error');
-        throw err;
-    }
-
     await appendRestartNotice('\n> 正在停止 Claude CLI 子进程…\n');
     const interruptedId = getActiveAssistantId();
     try {
@@ -314,6 +319,14 @@ export async function restartChatRelayAndCli(options: { silent?: boolean } = {})
         throw err;
     }
 
+    await appendRestartNotice(`\n> 正在停止本地中转 HTTP 服务${typeof oldPort === 'number' ? `（旧端口 ${oldPort}）` : ''}…\n`);
+    try {
+        await relayServer.stop();
+    } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        await appendRestartNotice(`\n本地中转 HTTP 服务停止失败：${message}\n`, 'error');
+        throw err;
+    }
     await appendRestartNotice('\n> 正在启动本地中转 HTTP 服务…\n');
     try {
         const newPort = await requireDeps().ensureRelayServerStarted();
@@ -328,7 +341,9 @@ export async function restartChatRelayAndCli(options: { silent?: boolean } = {})
 
     await appendRestartNotice('\n> 正在启动 Claude CLI 子进程…\n');
     try {
-        await startChatCliFromCurrentConfig({ forceRestart: true });
+        // Already on cliStartQueue; enqueueing a public start here would wait on this very operation.
+        if (isCliUpdateInProgress()) throw new Error('CLI update in progress');
+        await performStartChatCliPair({ forceRestart: true });
         Logger.info('手动重启：Chat CLI 已启动完成');
         await appendRestartNotice('\n> Claude CLI 已重启完成\n');
     } catch (err) {
@@ -406,7 +421,7 @@ export async function stopSidebarForHistorySwitch(): Promise<void> {
         requireDeps().clearHttpExpectation('session_resume');
         routes.normal.adapterSubscription?.dispose(); routes.normal.adapterSubscription = undefined;
         routes.normal.adapter?.dispose(); routes.normal.adapter = undefined;
-        pendingAskUserRequests.clear(); clearQuestions(pendingAskUserRequests);
+        clearMainQuestions();
         await routes.normal.process.stop();
         resetAllRouteBusy();
         await requireDeps().finishActiveAssistantMessage();
@@ -420,14 +435,17 @@ export function stopMainCliTurn(stillCurrent: () => boolean, beforeStop: () => v
     const action = cliStartQueue.then(async () => {
         if (!stillCurrent() || !routes.normal.process?.isRunning()) throw new Error('STALE_TARGET');
         beforeStop();
-        const process = routes.normal.process;
+        const process = routes.normal.process, replyId = requireDeps().getActiveAssistantId();
+        const runId = mainComposerRunID();
         await process.stop();
+        const now = mainComposerRunID();
+        if (routes.normal.process !== process || (now && now !== runId)) throw new Error('STALE_TARGET');
         routes.normal.adapterSubscription?.dispose(); routes.normal.adapterSubscription = undefined;
         routes.normal.adapter?.dispose(); routes.normal.adapter = undefined;
-        pendingAskUserRequests.clear(); clearQuestions(pendingAskUserRequests);
+        clearMainQuestions();
         afterStop();
         resetAllRouteBusy();
-        await requireDeps().finishActiveAssistantMessage();
+        if (replyId) await requireDeps().finishActiveAssistantMessage(replyId);
     });
     cliStartQueue = action.catch(() => undefined);
     return action;
@@ -445,7 +463,7 @@ export async function prepareSidebarCliUpdate(): Promise<boolean> {
     requireDeps().clearHttpExpectation('CLI update');
     routes.normal.adapterSubscription?.dispose();
     routes.normal.adapter?.dispose(); routes.normal.adapter = undefined;
-    pendingAskUserRequests.clear(); clearQuestions(pendingAskUserRequests);
+    clearMainQuestions();
     await routes.normal.process.stop();
     resetAllRouteBusy();
     await requireDeps().finishActiveAssistantMessage();
@@ -478,7 +496,6 @@ async function performStartChatCliPair(options: { forceRestart?: boolean; onDefe
     }
     const relayPort = await requireDeps().ensureRelayServerStarted();
     const { normal } = await chatCliConfigService.getRoutedConfigsWithRelayEnv(relayPort);
-    await requireDeps().syncClaudeCliModelSettingsSafely();
 
     // Fail closed on a conflicting saved identity even if busy settings would defer a restart.
     const normalPersistedSessionId = await mainResumeId(normal.cwd);
@@ -522,8 +539,7 @@ async function performStartChatCliPair(options: { forceRestart?: boolean; onDefe
         deps?.getCompactionService?.()?.releaseCliCompactions(getSessionIdForRoute('normal'), 'CLI restarted');
         const imageBridge = normalLaunchConfig.mcpServers?.llsccaiImage;
         if (imageBridge) imageBridge.env = { ...imageBridge.env, LLS_IMAGE_TOOL_CAPABILITY: issueImageCapability('main', normalLaunchConfig.cwd ?? '') };
-        await routes.normal.process.start(normalLaunchConfig, options.stillCurrent && (() => options.stillCurrent!() && canApplyNativePolicy()));
-        rebuildNormalAdapter();
+        await routes.normal.process.start(normalLaunchConfig, options.stillCurrent && (() => options.stillCurrent!() && canApplyNativePolicy()), rebuildNormalAdapter);
     }
     appliedNativePolicy = normal.nativeCompaction;
     appliedNativeModel = normal.model || '';
@@ -554,9 +570,9 @@ async function performRecoveryCliStart(context: Readonly<RecoveryContext>, signa
     const process = routes.normal.process;
     const service = chatCliConfigService;
     if (!process || !service || !context.sessionId || getSessionIdForRoute('normal') !== context.sessionId) throw new Error('Original recovery session unavailable');
-    routes.normal.adapterSubscription?.dispose();
-    routes.normal.adapter?.dispose();
-    await process.stop();
+    await process.stop(); // A failed stop retains the adapter of the still-owned CLI.
+    routes.normal.adapterSubscription?.dispose(); routes.normal.adapterSubscription = undefined;
+    routes.normal.adapter?.dispose(); routes.normal.adapter = undefined;
     signal.throwIfAborted();
     if (restartRelay) {
         const relay = getRelayServer();
@@ -573,15 +589,15 @@ async function performRecoveryCliStart(context: Readonly<RecoveryContext>, signa
     resetAllRouteBusy();
     const imageBridge = configs.normal.mcpServers?.llsccaiImage;
     if (imageBridge) imageBridge.env = { ...imageBridge.env, LLS_IMAGE_TOOL_CAPABILITY: issueImageCapability('main', configs.normal.cwd ?? '') };
-    await process.start({ ...configs.normal, resumeSessionId: context.sessionId });
+    await process.start({ ...configs.normal, resumeSessionId: context.sessionId },
+        () => !signal.aborted && routes.normal.process === process && getSessionIdForRoute('normal') === context.sessionId, rebuildNormalAdapter);
     appliedNativePolicy = configs.normal.nativeCompaction;
     appliedNativeModel = configs.normal.model || '';
     appliedCliPath = configs.normal.cliPath;
     pendingNativePolicy = false;
     showNativeCompactionNotice(configs.normal);
     await postNativeCompactionState();
-    signal.throwIfAborted();
-    rebuildNormalAdapter();
+    signal.throwIfAborted(); // No replay; the new adapter was attached before spawn.
 }
 
 export async function restartChatCliPair(options: { silent?: boolean } = {}): Promise<void> {
@@ -608,7 +624,7 @@ export async function stopChatCliPair(): Promise<void> {
     await routes.normal.process?.stop(); // Propagate failure: do not report idle or start a replacement that may interrupt a live turn.
     const currentRun = mainComposerRunID();
     if (currentRun && currentRun !== interruptedRun) throw new Error('已有新任务开始，本次重启已终止');
-    pendingAskUserRequests.clear(); clearQuestions(pendingAskUserRequests);
+    clearMainQuestions();
     resetAllRouteBusy();
 }
 
@@ -617,7 +633,7 @@ export async function stopChatCliPair(): Promise<void> {
  * 启动 / 重启时本函数会被调用，确保订阅指向最新子进程。
  */
 export function rebuildNormalAdapter(): void {
-    pendingAskUserRequests.clear(); clearQuestions(pendingAskUserRequests);
+    clearMainQuestions();
     if (!routes.normal.process) throw new Error('Chat CLI 进程尚未初始化');
     routes.normal.adapterSubscription?.dispose();
     routes.normal.adapter?.dispose();
@@ -625,18 +641,20 @@ export function rebuildNormalAdapter(): void {
         requireDeps().notifyPermissionDeniedToUser(resultText);
     }, event => { if(routes.normal.adapter===adapter) require('../remoteWorkspace/entry').captureArtifact(require('../remoteWorkspace/mainRuntime').mainRemoteRuntime,event); });
     const adapter = routes.normal.adapter;
+    let outputQueue = Promise.resolve();
     routes.normal.adapterSubscription = adapter.onParsedEvent((event) => {
-        // 旧 adapter 的异步/迟到事件不能复位新进程的压缩状态。
         if (routes.normal.adapter !== adapter) return;
         if (event.type === 'session/init') routes.normal.process?.bindInitialSession(event.launchCwd, event.sessionId);
         let identity = getRecoveryAdapterIdentity(adapter);
-        if (identity && event.type === 'session/init' && !identity.sessionId) {
-            const bound = requestRecoveryController.bindSession(identity, event.sessionId);
-            if (bound) { bindRecoveryAdapter(adapter, bound); identity = bound; }
-        }
-        void requireDeps().handleParsedCliEvent(event, 'normal', identity).catch((err: unknown) => {
-            Logger.error('处理 normal CLI 流式事件失败', err);
-        });
+        if (event.type === 'session/init') identity = bindFirstRecoverySession(adapter, identity, event.sessionId) ?? identity;
+        const dispatch = async () => {
+            if (routes.normal.adapter !== adapter) return;
+            try { await requireDeps().handleParsedCliEvent(event, 'normal', identity); }
+            catch { Logger.error('处理 normal CLI 事件失败'); }
+        };
+        // Preserve parser order while posting/patching final content, but never wait on a modal user decision here.
+        if (event.type === 'tool/permissionRequest') void outputQueue.then(dispatch); // Observe prior init; the modal itself is outside the barrier.
+        else { outputQueue = outputQueue.then(dispatch); outputBarriers.set(adapter, outputQueue); }
     });
 }
 
@@ -680,42 +698,43 @@ export function bindNormalCliStatusHandlers(): void {
  * @param status CLI 内部状态。
  * @returns Webview 可展示状态。
  */
-export function mapCliStatusForWebview(status: ReturnType<CliProcess['getStatus']>): 'idle' | 'running' | 'exited' | 'error' {
-    if (status === 'starting') return 'running';
+export function mapCliStatusForWebview(status: ReturnType<CliProcess['getStatus']>): 'idle' | 'starting' | 'running' | 'exited' | 'error' {
     return status;
 }
 
 /**
  * 处理 Chat CLI 退出：主动取消只更新状态，异常退出则提示并提供一键重启。
  *
- * 注：扩展不再维护宿主侧的「预期退出计数」，预期退出由
- * {@link CliProcess.expectedExitPids} 单源簿记，命中预期退出时 `CliProcess`
- * 已经在 `bindChildEvents` 内部 return，根本不会进到本 handler。
+ * 显式 stop 由调用者确认退出，这里只处理运行中的自然退出或中断。
  *
  * @param event CLI 退出事件。
  */
 export async function handleChatCliExit(
-    event: { code: number | null; signal: NodeJS.Signals | null },
+    event: { code: number | null; signal: NodeJS.Signals | null; cancelled?: boolean },
     source: ChatRoute = 'normal'
 ): Promise<void> {
-    pendingAskUserRequests.clear(); clearQuestions(pendingAskUserRequests);
-    (await import('../remoteWorkspace/mainRuntime')).interruptMainRemote(chatCliCancelState.requested);
+    const exitedAdapter = routes[source].adapter;
+    const exitedProcess = routes[source].process;
+    await Promise.resolve(); // The adapter also handles this exit synchronously and may enqueue a buffered result.
+    if (exitedAdapter) await outputBarriers.get(exitedAdapter);
+    if (routes[source].adapter !== exitedAdapter || routes[source].process !== exitedProcess || exitedProcess?.isRunning()) return;
+    const cancelled = event.cancelled === true;
+    const replyId = requireDeps().getActiveAssistantId();
+    clearMainQuestions();
+    (await import('../remoteWorkspace/mainRuntime')).interruptMainRemote(cancelled);
     deps?.getCompactionService?.()?.releaseCliCompactions(getSessionIdForRoute(source), 'CLI exited');
     resetAllRouteBusy();
     const detail = `source=${source}, code=${event.code ?? 'null'}, signal=${event.signal ?? 'null'}`;
     const recoveryIdentity = routes.normal.adapter && getRecoveryAdapterIdentity(routes.normal.adapter);
     requireDeps().clearHttpExpectation(`${source}_cli_exit`);
-    if (chatCliCancelState.requested) requireDeps().cancelPendingResend(`${source}_cli_exit`);
+    if (cancelled) requireDeps().cancelPendingResend(`${source}_cli_exit`);
     else if (recoveryIdentity) requestRecoveryController.onCliTurnFinished(recoveryIdentity, true, { code: 'cli_exited' });
     if (source === 'normal') {
-        await getChatViewHost()?.postMessage({ type: 'cli/status', status: event.code === 0 ? 'exited' : 'error', detail });
+        if (replyId) await requireDeps().finishActiveAssistantMessage(replyId);
+        await getChatViewHost()?.postMessage({ type: 'cli/status', status: event.code === 0 || cancelled ? 'exited' : 'error', detail });
     }
-    if (chatCliCancelState.requested && source === 'normal') {
-        chatCliCancelState.requested = false;
-        await requireDeps().finishActiveAssistantMessage();
-        return;
-    }
-    if (event.code === 0) return;
+    if (source === 'normal') chatCliCancelState.requested = false;
+    if (cancelled || event.code === 0) return;
 
     const texts = getLlsCcaiTaskTexts(getConfigManager()?.getResolvedUiLanguage() ?? 'en');
     const message = texts.cliExitedTitle.replace('{source}', source).replace('{detail}', detail);

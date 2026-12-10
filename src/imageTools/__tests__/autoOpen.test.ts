@@ -111,7 +111,7 @@ test('automatic image opening respects the master auto-open switch but not the c
 test('remote generated images retain workspace authority and URI path instead of opening local file URLs', async () => {
     const f = await fixture();
     try {
-        f.setFolders([{ uri: remoteUri(f.root, '/remote/项目 # folder') }]);
+        f.setFolders([{ uri: remoteUri(path.join(f.root, 'unmounted-folder'), '/missing') }, { uri: remoteUri(f.root, '/remote/项目 # folder') }]);
         const task = await f.submit(); const uri = f.opens[0][1];
         assert.equal(uri.scheme, 'vscode-remote'); assert.equal(uri.authority, 'ssh-remote+fixture');
         assert.equal(uri.path, '/remote/项目 # folder/.LLSOAI/openapi-image-generation/' + task.images[0].relativePath);

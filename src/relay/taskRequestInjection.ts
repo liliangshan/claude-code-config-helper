@@ -6,6 +6,7 @@
  * 这样可确保 anthropic / openai-compatible / v1-response 三条路径的任务流行为一致。
  */
 
+import { emptyConvertedTurn, InvalidMessagesRequest, lastConversationIndex } from './requestValidation';
 import type { ConfigManager } from '../configManager';
 import type { ChatCacheTtl } from '../constants';
 import { Logger } from '../logger';
@@ -16,6 +17,8 @@ import {
     buildCreateLlsCcaiTaskSystemRule,
     buildCreateLlsCcaiTaskWorkflowTool,
     buildUpdateLlsCcaiTaskWorkflowTool,
+    LLS_CCAI_TASK_CREATE_TOOL_NAME,
+    LLS_CCAI_TASK_TOOL_NAME,
     mergeAnthropicTools
 } from '../llsTask/tools';
 
@@ -109,6 +112,8 @@ export interface LlsTaskRequestInjectionDeps {
 
 /** 任务流请求注入选项。 */
 export interface InjectLlsTaskRequestOptions {
+    /** Frozen at admission: forwarded summaries use cache policy, never ordinary chat rules. */
+    compactCommandTriggered?: boolean;
     /** 本轮请求是否由 @llsccai-task 触发任务流创建。 */
     createTriggered?: boolean;
     /** 转发到上游的实际模型名，用于替换内置 system 提示词里的模型占位符。 */
@@ -142,14 +147,13 @@ export function injectLlsTaskRequestBody(
     deps: LlsTaskRequestInjectionDeps | undefined,
     options: InjectLlsTaskRequestOptions = {}
 ): InjectedLlsTaskRequest {
-    const createTriggered = options.createTriggered === true;
-    const hasActiveWorkflow = !!deps?.llsTaskService.hasActiveWorkflow();
-    const hasPendingWorkflowCreation = !!deps?.llsTaskService.hasPendingWorkflowCreation();
-    const shouldInjectWorkflowExecution = hasActiveWorkflow;
-    const shouldInjectWorkflowCreation = !hasActiveWorkflow && (createTriggered || hasPendingWorkflowCreation);
     try {
         const parsed = JSON.parse(bodyText) as Record<string, unknown>;
         const requestBlockedToolNames = new Set(ALWAYS_BLOCKED_CHAT_TOOL_NAMES);
+        if (options.compactCommandTriggered) {
+            requestBlockedToolNames.add(LLS_CCAI_TASK_CREATE_TOOL_NAME);
+            requestBlockedToolNames.add(LLS_CCAI_TASK_TOOL_NAME);
+        }
         // 所有协议共用此入口，必须在普通对话与侧轨提前返回前应用开关。
         if (deps?.configManager.getChatSubagentsEnabled?.() !== true) {
             for (const name of ['Agent', 'SendMessage', 'ListAgents']) requestBlockedToolNames.add(name);
@@ -161,6 +165,9 @@ export function injectLlsTaskRequestBody(
         // 请求同样带客户端原生缓存断点。若只在主路径改写，侧轨请求会保留混合 ttl 触发 400。
         const cacheTtl = deps?.configManager.getChatCacheTtl() ?? 'default';
         applyCacheTtlToRequest(parsed, cacheTtl);
+        // Summaries are not chat turns. Keep existing tool restrictions and cache breaks,
+        // but never consult the workflow or append chat instructions to the summary prompt.
+        if (options.compactCommandTriggered) return { bodyText: JSON.stringify(parsed), injected: true };
 
         // 侧轨请求（会话标题生成等内部并发请求）不注入任何 system 提示词或任务流
         // 工具，仅保留 always-blocked 工具过滤与缓存 ttl 统一结果，按原意图透传。
@@ -184,6 +191,8 @@ export function injectLlsTaskRequestBody(
         appendSystemRule(parsed, baseSystemText);
 
         // 任务流工具/控制消息注入与 system 提示词解耦：仅在任务流活跃或触发创建时执行。
+        const shouldInjectWorkflowExecution = !!deps?.llsTaskService.hasActiveWorkflow();
+        const shouldInjectWorkflowCreation = !shouldInjectWorkflowExecution && (options.createTriggered === true || !!deps?.llsTaskService.hasPendingWorkflowCreation());
         if (!shouldInjectWorkflowExecution && !shouldInjectWorkflowCreation) {
             return { bodyText: JSON.stringify(parsed), injected: true };
         }
@@ -231,6 +240,7 @@ export function injectLlsTaskRequestBody(
         }
         return { bodyText: JSON.stringify(parsed), injected: true };
     } catch (err) {
+        if (err instanceof InvalidMessagesRequest) throw err;
         Logger.warn('[LlsTask] 注入 Anthropic tools/user-control 失败：' + (err instanceof Error ? err.message : String(err)));
         return { bodyText, injected: false };
     }
@@ -255,14 +265,19 @@ export function stripLegacyInjectedPromptArtifacts(parsed: Record<string, unknow
     if (typeof parsed.system === 'string') {
         parsed.system = stripLegacyCurrentDateText(parsed.system);
     } else if (Array.isArray(parsed.system)) {
-        parsed.system = parsed.system.map((item) => stripLegacyCurrentDateFromSystemBlock(item));
+        parsed.system = parsed.system.map((item) => stripLegacyCurrentDateFromSystemBlock(item)).filter(block =>
+            block !== '' && !(block && typeof block === 'object' && (block as {type?:unknown}).type === 'text' && (block as {text?:unknown}).text === ''));
     }
 
     // 2) 清理历史 user 消息里旧版注入的大块基础提示词 text block。
     if (Array.isArray(parsed.messages)) {
-        for (const message of parsed.messages) {
+        const last = lastConversationIndex(parsed.messages);
+        parsed.messages = parsed.messages.filter((message, index) => {
+            if (message?.role !== 'user' || !Array.isArray(message.content)) return true;
             stripLegacyBasePromptFromMessage(message);
-        }
+            if (!message.content.length && index === last) emptyConvertedTurn(index);
+            return message.content.length > 0;
+        });
     }
 }
 

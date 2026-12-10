@@ -2,7 +2,7 @@
 import * as vscode from 'vscode';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createWebviewNonce } from '../views/webviewNonce';
 import type { ConfigManager } from '../configManager';
 import { EditorConversationStore } from './store';
 import { postChatAd } from '../chat/topAd';
@@ -114,7 +114,7 @@ export class LeftChatView {
                 <span class="session-card__detail">${escape(entry.folder)} · ${escape(entry.conversation?.settings.normalModel || '')}</span></button>`;
         }).join('');
         view.title = labels.title;
-        const nonce = randomUUID().replace(/-/g, '');
+        const nonce = createWebviewNonce();
         const root = vscode.Uri.joinPath(this.context.extensionUri, 'media');
         view.webview.options = { enableScripts: true, localResourceRoots: [root] };
         const style = view.webview.asWebviewUri(vscode.Uri.joinPath(root, 'leftSessions.css'));
@@ -132,7 +132,7 @@ export class LeftChatView {
     private async renderChat(view: vscode.WebviewView): Promise<void> {
         const generation = this.generation;
         const root = vscode.Uri.joinPath(this.context.extensionUri, 'media', 'chat');
-        const nonce = randomUUID().replace(/-/g, '');
+        const nonce = createWebviewNonce();
         let html = await fs.readFile(vscode.Uri.joinPath(root, 'index.html').fsPath, 'utf8');
         const replacements: Record<string, string> = { cspSource: view.webview.cspSource, nonce };
         for (const [key, file] of Object.entries({ permissionStyleUri: 'permissionPicker.css', permissionScriptUri: 'permissionPicker.js', chatPolishStyleUri: 'chatPolish.css', thinkingScriptUri: 'thinking.js', remoteOfficeStyleUri: 'remoteOffice.css', remoteOfficeScriptUri: 'remoteOffice.js', imageStyleUri: 'imageGeneration.css', imageScriptUri: 'imageGeneration.js', styleUri: 'style.css', cacheSolutionScriptUri: 'cacheSolution.js', clipboardUri: 'clipboard.js', markdownLinksUri: 'markdownLinks.js', scriptUri: 'main.js' })) {

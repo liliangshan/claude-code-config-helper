@@ -5,6 +5,8 @@
  * 上游错误体解析和敏感信息脱敏。
  */
 
+import { safeRelayDiagnostic } from '../failureDiagnostics';
+
 /** Anthropic 风格错误响应。 */
 export interface AnthropicErrorResponse {
     /** 固定 error 类型。 */
@@ -33,6 +35,20 @@ export function buildAnthropicErrorFromUpstream(statusCode: number, upstreamBody
             message: sanitizeErrorMessage(extractUpstreamErrorMessage(upstreamBody) || `上游请求失败：HTTP ${statusCode}`)
         }
     };
+}
+
+/** Build a downstream HTTP failure. Only a structured, redacted validation message is useful to
+ * fix a bad request; never forward a raw body or reflect provider text for rate limits or server failures.
+ */
+export function publicUpstreamHttpFailure(status: number, body: string, secrets: readonly string[]): AnthropicErrorResponse {
+    let message = `上游请求失败：HTTP ${status}`;
+    if (status === 400) {
+        try {
+            const detail: unknown = JSON.parse(body)?.error?.message;
+            if (typeof detail === 'string') message = safeRelayDiagnostic(detail, secrets) || message;
+        } catch { /* A non-JSON validation response is not safe diagnostic prose. */ }
+    }
+    return { type: 'error', error: { type: mapHttpStatusToAnthropicErrorType(status, body), message } };
 }
 
 /**

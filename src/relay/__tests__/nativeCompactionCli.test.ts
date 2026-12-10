@@ -138,11 +138,7 @@ async function exercise(window: number, failure?: number | 'disconnect' | 'timeo
             assert.ok(events.some(event => event.compact_result === 'success'));
             assert.ok(resumed, 'normal model must continue after summary');
         }
-        if (summaryRequests) {
-            const dates = await fs.readdir(path.join(root, '.LLSOAI', 'chat'));
-            const snapshots = (await Promise.all(dates.map(date => fs.readdir(path.join(root, '.LLSOAI', 'chat', date))))).flat().filter(file => file.startsWith('compact-request-'));
-            assert.ok(snapshots.length, 'production Relay must preserve dated raw compact snapshots');
-        }
+        if (summaryRequests) await assert.rejects(fs.stat(path.join(root, '.LLSOAI', 'chat')), {code:'ENOENT'});
     } finally {
         timeouts.UPSTREAM_FIRST_BYTE_TIMEOUT_MS = originalFirstByteTimeout;
         clearTimeout(timer); child.kill('SIGKILL');
