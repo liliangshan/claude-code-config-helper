@@ -159,6 +159,7 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
         webviewView.onDidDispose(() => {
             if (this.target?.view === webviewView) {
                 cancelOfficeDialog('main');
+                void import('../chatQueue/mainHost').then(m=>m.detachMainQueueEditor()).catch(()=>{});
                 this.releaseOfficeGuide?.(); this.releaseOfficeGuide = undefined;
                 this.imageSubscription?.dispose(); this.imageSubscription = undefined;
                 this.target = undefined;
@@ -449,6 +450,7 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
             .replace(/{{cacheSolutionScriptUri}}/g, String(cacheSolutionScriptUri))
             .replace(/{{clipboardUri}}/g, String(clipboardUri))
             .replace(/{{markdownLinksUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'markdownLinks.js'))))
+            .replace(/{{taskQueueScriptUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'taskQueue.js'))))
             .replace(/{{scriptUri}}/g, String(scriptUri));
     }
 }

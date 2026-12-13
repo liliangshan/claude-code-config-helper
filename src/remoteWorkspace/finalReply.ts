@@ -1,18 +1,21 @@
 /** @file Extract complete final assistant output without exporting tools, thinking, user prompts or previous turns. */
 import type { ChatMessage, ChatSegment } from '../chat/protocol';
 
+/** Restore fences removed by the chat parser. A backtick run inside a sample cannot close its own block. */
+export function fencedAnswerCode(segment: ChatSegment): string {
+    if (segment.kind !== 'code' || !segment.text || segment.thinking || /^>\s*💭/.test(segment.text)) return '';
+    const fences = segment.text.match(/`+/g) || [];
+    const fence = '`'.repeat(fences.reduce((length, value) => Math.max(length, value.length + 1), 3));
+    const language = (segment.language || '').replace(/[^A-Za-z0-9_#+.-]/g, '');
+    return fence + language + '\n' + segment.text + (segment.text.endsWith('\n') ? '' : '\n') + fence;
+}
+
 /** Convert only existing visible answer content to mail text; file references never trigger file reads. */
 function visibleAnswerText(segment: ChatSegment): string {
     if (segment.thinking || /^>\s*💭/.test(segment.text || '')) return '';
     if (segment.kind === 'markdown' || segment.kind === 'text') return segment.text || '';
     if (segment.kind === 'fileRef') return segment.sourceText || segment.text || segment.filePath || '';
-    if (segment.kind === 'code') {
-        if (!segment.text) return '';
-        const fences = segment.text.match(/`+/g) || [];
-        const fence = '`'.repeat(fences.reduce((length, value) => Math.max(length, value.length + 1), 3));
-        const language = (segment.language || '').replace(/[^A-Za-z0-9_+.-]/g, '');
-        return fence + language + '\n' + segment.text + '\n' + fence;
-    }
+    if (segment.kind === 'code') return fencedAnswerCode(segment);
     return '';
 }
 

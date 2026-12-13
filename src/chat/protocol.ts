@@ -174,6 +174,8 @@ export interface ChatMessage {
      * 重发出去的内容与首次发送时等价。
      */
     text?: string;
+    /** Render user segments instead of the resend prompt, which contains private queue references. */
+    privateAttachmentPrompt?: true;
     /** Explicit remote command provenance; never inferred from active focus or message text. */
     remoteCommandId?: string;
     /** 是否仍在流式生成中。 */
@@ -271,6 +273,7 @@ export type RequestRecoveryViewState = Omit<import('../chatRuntime/requestRecove
 
 /** 扩展宿主发送给 Webview 的消息。 */
 export type ExtensionToWebview =
+    | import('../chatQueue/protocol').QueueMessage
     | import('../imageTools/types').ImageWebviewMessage
     | {
           /** 通知 Webview 切换语言并重绘本地动态 UI。 */
@@ -551,12 +554,14 @@ export interface LlsTaskSnapshotPayload {
 
 /** Webview 发送给扩展宿主的消息。 */
 export type WebviewToExtension =
+    | import('../chatQueue/protocol').QueueRequest
     | import('../imageTools/types').ImageWebviewRequest
     | { type: 'topAd/load' }
     | { type: 'webview/ready' }
     | { type: 'request/retry'; identity: import('../chatRuntime/requestRecovery').RecoveryIdentity }
     | { type: 'user/send'; text: string; attachments?: ChatComposerAttachment[]; submissionId?: string }
-    | { type: 'user/cancel' }
+    /** Fence a queue-panel stop to its displayed item; legacy composers have no item. */
+    | { type: 'user/cancel'; queueItemId?: string }
     | {
           /**
            * 重发某条 user 消息。Webview 通过点击 user 消息下方的"重发"

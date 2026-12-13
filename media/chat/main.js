@@ -1522,6 +1522,7 @@
      * - 其它来源（manual / drop / paste）：实线 pill，显示 × 移除按钮。
      */
     function renderAttachments() {
+        updateComposerAction();
         if (!attachmentsEl) return;
         attachmentsEl.innerHTML = '';
         attachmentsEl.classList.toggle('attachment-bar--empty', composerState.attachments.length === 0);
@@ -2089,7 +2090,7 @@
     }
 
     /**
-     * 根据真实生成状态切换发送/停止按钮、输入框边框流光及思考折叠状态。
+     * 根据真实生成状态更新边框流光、思考折叠状态和输入框控件。
      * 输入框上方不再显示三点等待指示器，也不为其保留空间。
      *
      * @param {boolean} running 当前聊天是否正在生成响应。
@@ -2119,11 +2120,21 @@
             tokenMeterWrapEl.classList.toggle('is-disabled', composerState.chatRunning || composerState.compacting);
             if (composerState.chatRunning || composerState.compacting) closeTokenMeterPopover();
         }
+        updateComposerAction();
+    }
+
+    /** Keep task activity decoration separate from the action available in the composer. */
+    function updateComposerAction() {
         if (!(sendEl instanceof HTMLButtonElement)) return;
-        sendEl.textContent = composerState.chatRunning ? '■' : '↑';
-        sendEl.title = composerState.chatRunning ? t('stopResponse') : t('sendMessage');
-        sendEl.setAttribute('aria-label', composerState.chatRunning ? t('stopResponse') : t('sendMessage'));
-        sendEl.dataset.mode = composerState.chatRunning ? 'stop' : 'send';
+        const stop = !desktopQueueView && composerState.chatRunning;
+        const hasDraft = !!composerEl?.value.trim() || composerState.attachments.some(item => item.source !== 'default');
+        const label = t(stop ? 'stopResponse' : 'sendMessage');
+        sendEl.textContent = stop ? '■' : '↑';
+        sendEl.title = composerState.compacting ? '正在压缩上下文…' : label;
+        sendEl.setAttribute('aria-label', label);
+        sendEl.dataset.mode = stop ? 'stop' : 'send';
+        sendEl.disabled = composerState.compacting || (desktopQueueView && (!hasDraft || !!pendingSidebarSend));
+        queuePanel?.controls(desktopQueueView && composerState.chatRunning);
     }
 
     /** Message cards own their pending decoration, not the host's confirmed send/stop state. */
@@ -2202,10 +2213,12 @@
     /**
      * 根据 textarea 内容自动调整输入框高度。
      */
+    /** Reflow the draft and synchronize the send button after user input or host-driven draft changes. */
     function autoResizeComposer() {
         if (!(composerEl instanceof HTMLTextAreaElement)) return;
         composerEl.style.height = 'auto';
         composerEl.style.height = Math.min(Math.max(composerEl.scrollHeight, 72), 260) + 'px';
+        updateComposerAction();
     }
 
     /**
@@ -5273,7 +5286,7 @@
         if (message.role === 'user') {
             var userMsg = document.createElement('div');
             userMsg.className = 'userMessage_07S1Yg';
-            if (message.text && !String(message.id || '').startsWith('image-result-')) {
+            if (message.text && !message.privateAttachmentPrompt && !String(message.id || '').startsWith('image-result-')) {
                 // 直接按原文渲染，不做 trim 过滤
                 appendUserText(userMsg, String(message.text));
             } else if (message.segments) {
@@ -5559,38 +5572,56 @@
      * 默认显示的当前文件附件以虚线 pill 形式预览，不会真正进入 prompt，
      * 用户点击对应 pill 后才会被提升为 manual 并参与本次发送。
      */
+    const desktopQueueView = document.body.matches('.sidebar-chat, .left-chat, [data-independent-queue]');
+    const queuePanel = window.createChatQueuePanel?.(document.querySelector('[data-role="task-queue"]'), post, () => currentLanguage,
+        () => t('stopResponse'), text => copyTextWithFallback(text, () => showToast('success', t('copySuccess'))), {
+            badge: fileBadge, pickLabel: () => t('attachFile'), removeLabel: name => tf('removeAttachment', {name}),
+            previewLabel: name => (String(currentLanguage).startsWith('zh') ? '预览：' : 'Preview: ') + name,
+            unavailableLabel: () => String(currentLanguage).startsWith('zh') ? '附件预览不可用，请检查附件。' : 'Attachment preview unavailable.',
+            renderImage: appendImageSegment
+        });
     let pendingSidebarSend;
     let composerRevision = 0;
     /** Clear only an unchanged draft after the matching main CLI write. Never replay an uncertain send. */
     function settleSidebarSend(message) {
         const sent = pendingSidebarSend;
-        if (!sent || message.submissionId !== sent.id) return;
+        if (!sent || message.submissionId !== sent.id || (sent.queueId && (message.queueId !== sent.queueId || message.draftRevision !== sent.revision || queuePanel?.state?.queueId !== sent.queueId))) return;
         pendingSidebarSend = undefined;
-        if (!message.accepted) { setChatRunning(!!composerState.backendRunning); return; }
-        if (composerRevision !== sent.revision || composerEl.value !== sent.value) return;
+        const active = composerState.attachments.filter(item => item.source !== 'default');
+        if (!message.accepted || composerRevision !== sent.revision || composerEl.value !== sent.value
+            || active.length !== sent.attachments.length || active.some((item,index) => item !== sent.attachments[index])) {
+            updateComposerAction();
+            return;
+        }
         composerEl.value = '';
         composerState.attachments = composerState.attachments.filter(item => !sent.attachments.includes(item));
         renderAttachments(); autoResizeComposer();
+        if (editorConversationId) post({type:'editorSession/draft',text:'',attachments:composerState.attachments,queueId:sent.queueId});
     }
     /** Submit the current composer once; the sidebar keeps the original input until the host replies. */
     function sendComposerText() {
-        if (!(composerEl instanceof HTMLTextAreaElement) || pendingSidebarSend || composerState.chatRunning) return;
+        if (!(composerEl instanceof HTMLTextAreaElement) || composerState.compacting || pendingSidebarSend || (!desktopQueueView && composerState.chatRunning)) return;
         const text = composerEl.value.trim();
         const activeItems = composerState.attachments.filter((item) => item.source !== 'default');
         if (activeItems.some(item => item.path.startsWith('__pending__/'))) {
             showToast('info', t('pasteImagePending'));
             return;
         }
-        const attachments = activeItems.map((item) => ({ path: item.path, name: item.name }));
+        const attachments = activeItems.map(({path,name,startLine,endLine,startColumn,endColumn,selectedText}) =>
+            ({path,name,startLine,endLine,startColumn,endColumn,selectedText}));
         if (!text && attachments.length === 0) return;
-        scrollAfterNextPendingAssistant = true;
-        setChatRunning(true);
-        if (document.body.classList.contains('sidebar-chat')) {
+        if (desktopQueueView) {
+            const q = queuePanel?.state;
+            if (!q) { post({type:'queue/read'}); showToast('info','本地队列尚未就绪，草稿已保留。'); return; }
             const id = crypto.randomUUID();
             pendingSidebarSend = { id, value: composerEl.value, revision: composerRevision, attachments: activeItems };
-            post({ type: 'user/send', text, attachments, submissionId: id });
+            pendingSidebarSend.queueId = q.queueId;
+            updateComposerAction();
+            post({ type:'queue/submit',queueId:q.queueId,submissionId:id,draftRevision:composerRevision,text,attachments });
             return;
         }
+        scrollAfterNextPendingAssistant = true;
+        setChatRunning(true);
         post({ type: 'user/send', text, attachments });
         composerEl.value = '';
         composerState.attachments = [];
@@ -5598,11 +5629,9 @@
         autoResizeComposer();
     }
 
-    /**
-     * 处理右下角单一动作按钮点击：运行中发送取消，空闲时发送输入内容。
-     */
+    /** Queue-enabled chats always submit; legacy views retain their original stop button. */
     function handleComposerAction() {
-        if (composerState.chatRunning) {
+        if (!desktopQueueView && composerState.chatRunning) {
             post({ type: 'user/cancel' });
             return;
         }
@@ -5749,9 +5778,19 @@
         // 还是 segments 列表为空。
         try {
             // eslint-disable-next-line no-console
-            console.log('[chat] handleExtensionMessage', message.type, message);
+            console.log('[chat] handleExtensionMessage', message.type);
         } catch (_logErr) { /* noop */ }
         switch (message.type) {
+            case 'queue/snapshot':
+                if (pendingSidebarSend?.queueId && pendingSidebarSend.queueId !== message.snapshot?.queueId) pendingSidebarSend = undefined;
+                queuePanel?.update(message.snapshot);
+                updateComposerAction();
+                break;
+            case 'queue/picked':
+            case 'queue/previewResult':
+                queuePanel?.attachmentResult(message);
+                break;
+            case 'queue/receipt':
             case 'composer/sendReceipt':
                 settleSidebarSend(message);
                 break;
@@ -6192,11 +6231,7 @@
                 composerEl.removeAttribute('title');
             }
         }
-        if (sendEl instanceof HTMLButtonElement) {
-            sendEl.disabled = disabled;
-            if (disabled) sendEl.title = '正在压缩上下文…';
-            else sendEl.title = composerState.chatRunning ? t('stopResponse') : t('sendMessage');
-        }
+        updateComposerAction();
         if (attachFileEl instanceof HTMLButtonElement) attachFileEl.disabled = disabled;
         if (composerShellEl instanceof HTMLElement) {
             composerShellEl.classList.toggle('chat-input--compacting', disabled);

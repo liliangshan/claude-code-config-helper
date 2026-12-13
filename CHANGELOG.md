@@ -2,6 +2,70 @@
 
 All notable changes to this extension are documented in this file.
 
+## [3.2.123] - 2026-12-13
+
+### Changed
+
+- The mobile web, App and WeChat workbenches now show the current chat model beside a localized Switch button. The extension sends only the display name for the selected workspace or parallel chat. The full list is loaded when the picker opens.
+- The model row is hidden during submission, execution, queue waits and review, including paused queues with pending work. If a task starts while the picker is open, the picker closes without applying a draft choice. The row returns when the chat is idle.
+
+## [3.2.122] - 2026-12-13
+
+- Shared desktop, mobile web, App and WeChat tasks use the same host-checked controls. The computer can resume a reconnected queue without reopening the submitting device. Live positions start at 1; a manual pause or an uncertain result still needs a decision.
+- The host saves images with each submission or edit before confirming it. Individual results are queued durably for delivery to the original binding, with separate success, failure, cancellation and review notices.
+- With a compatible controller, mobile users can choose a normal chat model for the current workspace or parallel conversation without changing the global default.
+
+## [3.2.121] - 2026-12-13
+
+### Changed
+
+- Stop current response now cancels just the selected live turn. Once the stop is confirmed, waiting tasks continue in order, or the next new message runs immediately. Pause still holds the queue. This applies to the main, parallel and editor chats and to live stops from the mobile workbench.
+
+### Added
+
+- With a compatible controller, App, mobile web and WeChat can show redacted summaries of desktop tasks submitted in the linked directory and edit or remove waiting items. Local attachments stay on the computer.
+- The mobile workbench can review an uncertain receipt for its own task. Stop keeps the remaining queue paused; skip and resume continues without replaying the original task.
+
+## [3.2.120] - 2026-12-12
+
+### Added
+
+- With a compatible Remote Workspace server, Android and WeChat users can stop a task they submitted that still shows as running after the CLI is idle. This pauses the queue without stopping another session. If the result is unclear, review it on the desktop before resuming.
+
+### Fixed
+
+- If a parallel or editor chat cannot save its history at the end of a turn, the extension now records the verified result and pauses later tasks when queue storage is still writable. A failed history write no longer leaves its temporary file behind.
+- Code blocks in final replies now stay in order with the surrounding Markdown when synced to the mobile workbench.
+
+## [3.2.119] - 2026-12-12
+
+### Added
+
+- Main, parallel, and editor chats can now queue files and images, with or without a text prompt. Preview images or add and remove attachments while editing a waiting task without losing its place in the queue.
+- With a compatible Remote Workspace server, Android and WeChat clients can add tasks to the desktop queue, edit their waiting tasks, and pause or resume the queue. Older clients can still send directly when the chat is idle.
+
+### Fixed
+
+- Draft files now sit directly above the chat input, below the task queue, so they are separate from attachments already saved with a task.
+- A queued task following a direct send starts automatically only after the original turn reports success. An interrupted or unconfirmed turn pauses the queue instead of replaying work.
+
+## [3.2.118] - 2026-12-11
+
+### Added
+
+- Main, parallel, and editor chats now have local task queues. While a task is running, send another text prompt to queue it, or edit and remove waiting items before they run.
+- Queues keep waiting tasks across restarts. If the previous task's outcome is unknown, the queue pauses for review rather than replaying it.
+
+### Changed
+
+- The composer keeps its Send button and running animation while a task is active. Stop is in the queue header, separate from Pause, which pauses only future tasks.
+
+### Fixed
+
+- Prompts starting with absolute file paths are no longer mistaken for slash commands. Attachments and slash commands that cannot be queued leave the draft intact and show a warning.
+- If a parallel chat's saved model is disabled or missing, the chat explains how to choose another model. Failed text tasks can be copied or removed, existing history stays intact, and changing models does not automatically resend the failed task.
+- Delay-based wake-ups now accept an omitted, null, or blank absolute time.
+
 ## [3.2.117] - 2026-12-10
 
 ### Added

@@ -8,10 +8,12 @@
  * 上层协作函数通过 {@link configureCliEventHandlers} 注入，
  * 避免反向 import 造成循环依赖。
  */
+import { observeQueueResult, staleQueueResult, holdQueuePermission } from '../chatQueue/mainAdmission';
 import { randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
 import { isBuiltinBrowserPermissionTool } from '../browserTools/tools';
 import { getImageService, imageScope } from '../imageTools/entry';
+import { getRecoveryAdapterIdentity } from './selfHealing';
 import { observeMainRemoteEvent } from '../remoteWorkspace/mainRuntime';
 import { notifyRemoteChange } from '../remoteWorkspace/registry';
 import { restoreMainModelAfterTaskFlow } from './modelSelection';
@@ -94,6 +96,7 @@ export function notifyPermissionDeniedToUser(resultText: string): void {
 export async function handleParsedCliEvent(event: ParsedCliEvent, source: ChatRoute = 'normal', recoveryIdentity?: RecoveryIdentity): Promise<void> {
     const recovery = deps?.recoveryController;
     const identity = recoveryIdentity;
+    if ((event.type === 'done' || event.type === 'segments') && event.turnFinished && staleQueueResult(identity,event.turnResult?.sessionId)) return;
     try {
     switch (event.type) {
         case 'api/retry':
@@ -162,10 +165,12 @@ export async function handleParsedCliEvent(event: ParsedCliEvent, source: ChatRo
             handleCliCompactStatus(event, source);
             return;
         case 'tool/permissionRequest':
+            const releasePermission = holdQueuePermission();
             if (identity) recovery?.setBlocked(identity, `permission:${event.requestId}`, true);
             try {
                 await handleToolPermissionRequest(event, source, identity);
             } finally {
+                releasePermission();
                 if (identity && !pendingAskUserRequests.has(event.requestId)) recovery?.setBlocked(identity, `permission:${event.requestId}`, false);
             }
             return;
@@ -173,7 +178,12 @@ export async function handleParsedCliEvent(event: ParsedCliEvent, source: ChatRo
             return;
     }
     } finally {
-        observeMainRemoteEvent(event);
+        const adapter = routes.normal.adapter;
+        const bound = adapter && getRecoveryAdapterIdentity(adapter);
+        const exact = source === 'normal' && !!identity && !!bound && identity.turnId === bound.turnId
+            && identity.generation === bound.generation && identity.cycle === bound.cycle && identity.cliInstanceId === bound.cliInstanceId
+            && (event.type === 'done' || event.type === 'segments') && (!event.turnResult?.sessionId || event.turnResult.sessionId === bound.sessionId);
+        observeMainRemoteEvent(event,exact);
         // 只在 CLI 整轮 result 后释放投递标记；自动压缩由 CLI 自己执行。
         if ((event.type === 'segments' || event.type === 'done') && event.turnFinished) {
             const result = event.turnResult;
@@ -186,6 +196,8 @@ export async function handleParsedCliEvent(event: ParsedCliEvent, source: ChatRo
             }
             await restoreMainModelAfterTaskFlow('cli-result');
             await applyPendingNativeCompactionPolicy();
+            observeQueueResult(event, identity);
+            notifyRemoteChange();
         }
     }
 }

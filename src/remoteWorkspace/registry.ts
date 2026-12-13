@@ -7,6 +7,18 @@ export interface RemoteRuntime {
   readonly data: { cwd: string; conversationId: string; cliSessionId?: string; messages: ChatMessage[] };
   remoteTarget(): string;
   remoteReady(): boolean;
+  /** Remote queue uses the existing owned dispatcher; availability is independent of a running turn. */
+  remoteQueueReady?(): boolean;
+  remoteQueuePending?(): boolean;
+  /** Open only this runtime's private queue, even when no queue panel is visible. */
+  boundQueue?():Promise<import('../chatQueue/queue').ChatQueue>;
+  /** Current queue change marker, with no item data or stable storage identifier. */
+  remoteQueueVersion?(): number | undefined;
+  receiveRemoteQueue?(intent: import('../chatQueue/remote').RemoteQueueInput, context: import('../chatQueue/remote').RemoteQueueContext): Promise<Record<string,unknown>>;
+  /** Read the normal model of the bound area, never an active editor or usage record. */
+  remoteChatModel?(): import('../types').CurrentModelSelection | null;
+  /** Save the validated choice to this area only. Recheck ownership at the actual settings write. */
+  saveRemoteChatModel?(model:import('../types').CurrentModelSelection, check:()=>void):Promise<void>;
   /** Report transient send preparation separately from an already generating turn. */
   remotePreparing?(): boolean;
   /** Restart only this idle, still-authorized CLI without replaying work. */
@@ -39,6 +51,18 @@ export interface RemoteRuntime {
   readonly remoteOutcome?: { commandId: string; status: "succeeded" | "failed" | "cancelled" | "unknown"; text: string; finalReply?: string };
 }
 const runtimes = new Map<string, RemoteRuntime>();
+
+/** Only the local workspace service may identify a directory grant for a desktop submission. */
+let directoryOwner: ((runtime: RemoteRuntime) => string | undefined) | undefined;
+/** Install the current workspace's resolver; an older service cannot revoke its replacement. */
+export function registerQueueDirectoryOwner(resolve: (runtime: RemoteRuntime) => string | undefined): () => void {
+  directoryOwner = resolve;
+  return () => { if (directoryOwner === resolve) directoryOwner = undefined; };
+}
+/** Snapshot an opaque grant, never a connection ID. Local scheduling works without a remote login. */
+export function desktopQueueBinding(runtime: RemoteRuntime): string | undefined {
+  return directoryOwner?.(runtime);
+}
 const listeners = new Set<() => void>();
 /** Register one live owned runtime and return an exact-owner cleanup callback. */
 export function registerRemoteRuntime(runtime: RemoteRuntime): () => void {

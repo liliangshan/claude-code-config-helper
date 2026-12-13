@@ -15,12 +15,12 @@ const { EditorChatRuntime } = require('../runtime') as typeof import('../runtime
 const { StreamJsonCliAdapter } = require('../../chat/cli/cliAdapter') as typeof import('../../chat/cli/cliAdapter');
 const source = readFileSync(path.resolve(__dirname, '../../../media/chat/main.js'), 'utf8');
 
-/** Minimal composer control for running the production button-state functions. */
+/** Minimal composer control for running the production activity and action handlers. */
 class ComposerControl {
     public dataset: Record<string, string> = {};
     public classList = { toggle() {} };
     public textContent = '';
-    /** DOM attributes are not needed to observe the send/stop button transition. */
+    /** Accept accessibility labels while the fixture tracks activity separately. */
     public setAttribute(): void {}
 }
 
@@ -33,13 +33,15 @@ async function fixture() {
             subagentsEnabled: false, autoCompactEnabled: false, codePreviewEnabled: false, cacheTtl: 'default' } };
     const store = new EditorConversationStore(cwd, data.conversationId); await store.acquire();
     const button = new ComposerControl();
-    const state = { chatRunning: false, backendRunning: false, hasHostRunningState: false, compacting: false };
+    const state = { chatRunning: false, backendRunning: false, hasHostRunningState: false, compacting: false, attachments: [] };
+    const queueControls = { active: false, controls(active: boolean) { this.active = active; } };
     const start = source.indexOf('    function setChatRunning(running) {');
     const end = source.indexOf('\n    /**', source.indexOf('    function setChatPendingFromMessage(', start));
     assert.ok(start > 0 && end > start);
     const ui = runInNewContext(source.slice(start, end) + '\n({setChatRunning,setChatPendingFromMessage});', {
-        composerState: state, document: { querySelector: () => null }, HTMLElement: ComposerControl, HTMLButtonElement: ComposerControl,
-        composerShellEl: null, globalPendingEl: null, tokenMeterWrapEl: null, sendEl: button, applyRunningDisabledControls() {},
+        composerState: state, queuePanel: queueControls, desktopQueueView: true, composerEl: { value: 'fixture draft' }, pendingSidebarSend: undefined,
+        document: { querySelector: () => null }, HTMLElement: ComposerControl, HTMLButtonElement: ComposerControl,
+        composerShellEl: null, tokenMeterWrapEl: null, sendEl: button, applyRunningDisabledControls() {},
         closeTokenMeterPopover() {}, t: (key: string) => key
     });
     const posted: any[] = [];
@@ -78,7 +80,7 @@ async function fixture() {
         try { await runtime.close(); } finally { await fs.rm(cwd, { recursive: true, force: true }); }
     }
     begin();
-    return { runtime, owned, data, store, state, button, posted, begin, feed, result, snapshot, update, close };
+    return { runtime, owned, data, store, state, button, queueControls, posted, begin, feed, result, snapshot, update, close };
 }
 
 /** Both checkpoint failures must be reported without retaining the stopped runtime's exclusive lock. */
@@ -346,7 +348,8 @@ test('completed independent chat ignores empty segments from late CLI notificati
         assert.equal(f.owned.assistant.pending, false);
         assert.equal((await f.store.load()).messages.at(-1)?.pending, false);
         f.begin(); await f.owned.onEvent({ type: 'segments', segments: [{ kind: 'markdown', text: 'Next turn' }] });
-        assert.equal(f.button.textContent, '■', 'A real new turn must still display the stop button');
+        assert.equal(f.button.textContent, '↑', 'A real new turn keeps the send action');
+        assert.equal(f.queueControls.active, true, 'A real new turn keeps the queue stop action');
     } finally { await f.close(); }
 });
 
@@ -359,7 +362,7 @@ test('late nonempty patches preserve completed pending state and another convers
         await f.owned.onEvent({ type: 'segments', segments: [segment], done: false });
         assert.deepEqual(f.owned.assistant.segments.at(-1), segment);
         assert.equal(f.posted.at(-1).pending, false); assert.equal(f.button.textContent, '↑');
-        assert.equal(other.owned.busy, true); assert.equal(other.button.textContent, '■');
+        assert.equal(other.owned.busy, true); assert.equal(other.queueControls.active, true);
     } finally { await f.close(); await other.close(); }
 });
 
@@ -371,16 +374,16 @@ test('a detached sandbox server does not keep the composer on Stop after the CLI
         await f.feed({type:'assistant',message:{content:[{type:'tool_use',name:'Bash',id:'launch',input:{run_in_background:true}}]}});
         await f.feed({type:'user',session_id:f.data.cliSessionId,message:{content:[{type:'tool_result',tool_use_id:'launch',content:'Command running in background with ID: server. Output is being written to: /fixture/output'}]}});
         await f.feed({type:'message_stop'});
-        assert.equal(f.button.textContent,'■');
-        await f.result(); assert.equal(f.button.textContent,'■', 'unrelated background work still blocks');
+        assert.equal(f.queueControls.active, true);
+        await f.result(); assert.equal(f.queueControls.active, true, 'unrelated background work still keeps the queue stop action available');
         await f.feed({type:'system',subtype:'task_notification',task_id:'worker',status:'completed',session_id:randomUUID()});
-        assert.equal(f.button.textContent,'■');
+        assert.equal(f.queueControls.active, true);
         await f.feed({type:'system',subtype:'task_notification',task_id:'worker',status:'completed',session_id:f.data.cliSessionId});
         assert.equal(f.button.textContent,'↑'); assert.equal(f.runtime.remoteRunID(),'');
         assert.equal(f.owned.background.has('server'),true,'unlocking input is not a task exit');
         f.begin(); await f.snapshot(['server']); await f.result(); assert.equal(f.button.textContent,'↑');
         f.begin(); f.owned.remoteCommand='remote-turn'; await f.result();
-        assert.equal(f.button.textContent,'■'); assert.equal(f.runtime.remoteOutcome,undefined);
+        assert.equal(f.queueControls.active, true); assert.equal(f.runtime.remoteOutcome,undefined);
         await f.feed({type:'system',subtype:'task_notification',task_id:'server',status:'stopped',session_id:f.data.cliSessionId});
         assert.equal(f.button.textContent,'↑'); assert.equal(f.owned.detachedShells.size,0);
     } finally { await f.close(); }
@@ -397,7 +400,7 @@ test('background launch metadata cannot release a different call or an unsuccess
             await f.feed({type:'user',tool_use_result:{backgroundTaskId:'server'},message:{content:[{type:'tool_result',is_error:error,tool_use_id:paired?id:'other',content:'ok'}]}});
             assert.equal(f.owned.detachedShells.size,0);
         }
-        await f.result(); assert.equal(f.button.textContent,'■');
+        await f.result(); assert.equal(f.queueControls.active, true);
         await f.feed({type:'tool_use',name:'Bash',id:'owned',input:{run_in_background:true}});
         await f.feed({type:'user',tool_use_result:{backgroundTaskId:'server'},message:{content:[{type:'tool_result',tool_use_id:'owned',content:'ok'}]}});
         assert.equal(f.button.textContent,'↑');
@@ -410,7 +413,7 @@ test('independent completion waits for result, active tasks and relay drain in e
     try {
         await f.feed({ type: 'message_stop' }); assert.equal(f.owned.busy, true);
         await f.snapshot(['one', 'two']); await f.result();
-        assert.equal(f.owned.busy, true); assert.equal(f.button.textContent, '■');
+        assert.equal(f.owned.busy, true); assert.equal(f.queueControls.active, true);
         await f.update('one', { status: 'completed' }); assert.equal(f.owned.busy, true);
         await f.update('two', { description: 'Still working' }); assert.equal(f.owned.busy, true);
         f.owned.relay.inFlight = 1;

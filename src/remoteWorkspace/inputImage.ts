@@ -6,6 +6,9 @@ import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { systemURL, type Account } from './client';
 import type { ChatComposerAttachment } from '../chat/protocol';
+import { decode as decodeJPEG } from 'jpeg-js';
+import { imageSize } from 'image-size';
+import { QueueJPEG } from '../chatQueue/attachments';
 
 const imageLimit = 2 * 1024 * 1024;
 
@@ -78,4 +81,38 @@ export async function materializeInputImage(account: Account, command: string, r
     try { await fs.writeFile(temp, bytes, { flag: 'wx', mode: 0o600 }); await fs.rename(temp, file); }
     finally { await fs.rm(temp, { force: true }); }
     return { path: file, name: index === undefined ? 'image.jpg' : `image-${index + 1}.jpg` };
+}
+
+/** Return a private JPEG only to the requesting controller, without redirects or retry. */
+export async function sendQueuePreview(account:Account, relay:string, deadline:number, bytes?:Buffer):Promise<void> {
+    if (!/^[a-f0-9]{48}$/.test(relay) || (bytes && bytes.length > imageLimit)) throw Error('INVALID_IMAGE');
+    const url = new URL(`api/v1/computers/${encodeURIComponent(account.computer.id)}/queue-preview/${relay}`,systemURL(account.base));
+    const budget = inputDownloadBudget(deadline);
+    await new Promise<void>((resolve,reject) => {
+        const request = (url.protocol==='https:' ? https : http).request(url,{method:'POST',headers:{
+            authorization:'Bearer '+account.token,'x-computer-credential':account.computer.credential,
+            'x-computer-version':String(account.computer.identityVersion),'content-type':'image/jpeg','content-length':bytes?.length ?? 0,
+        }},response => {
+            response.resume();
+            if (response.statusCode === 204) resolve(); else reject(Error('INPUT_IMAGE_UNAVAILABLE'));
+        });
+        const timer=setTimeout(()=>request.destroy(Error('INPUT_IMAGE_UNAVAILABLE')),budget);
+        request.on('close',()=>clearTimeout(timer)); request.on('error',reject); request.end(bytes);
+    });
+}
+
+/** Download only a slot in the current controller relay grant, then verify the entire JPEG before checkpointing. */
+export async function downloadQueueImage(account: Account, relay: string, ref: string, index: number, deadline: number): Promise<QueueJPEG> {
+    if (!/^[a-f0-9]{48}$/.test(relay) || !validInputImage(ref) || !Number.isInteger(index) || index < 0 || index >= 5) throw Error('INVALID_IMAGE');
+    const url = new URL(`api/v1/computers/${encodeURIComponent(account.computer.id)}/queue-images/${relay}?index=${index}`,systemURL(account.base));
+    let bytes: Buffer;
+    try { bytes = await downloadInput(account,url,deadline); }
+    catch { throw Error('INPUT_IMAGE_UNAVAILABLE'); }
+    try {
+        if (createHash('sha256').update(bytes).digest('hex') !== ref.slice(11)) throw Error('digest');
+        const {width,height,type} = imageSize(bytes);
+        if (type !== 'jpg' || !width || !height || width > 1000 || height > 1000) throw Error('dimensions');
+        decodeJPEG(bytes,{useTArray:true,tolerantDecoding:false,maxResolutionInMP:1,maxMemoryUsageInMB:48});
+    } catch { throw Error('INVALID_IMAGE'); }
+    return new QueueJPEG(bytes,`image-${index + 1}.jpg`);
 }

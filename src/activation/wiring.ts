@@ -155,7 +155,7 @@ export function configureRuntimeModules(): void {
     });
     AutoContinueScheduler.setSubmitter(async (text, isCurrent) => {
         if (await (await import('../remoteWorkspace/mainRuntime')).continueMainRemote(text, isCurrent)) return;
-        if (isCurrent()) await appendUserMessageAndSend(text, { isTargetCurrent: isCurrent });
+        if (isCurrent()) await appendUserMessageAndSend(text, { isTargetCurrent: isCurrent, queueContinuation:true });
     });
 }
 

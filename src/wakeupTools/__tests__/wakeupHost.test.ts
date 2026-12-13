@@ -75,7 +75,25 @@ test('schedule: 时间字段全缺时返回参数错误', async () => {
     assert.equal(scheduled.length, 0);
 });
 
-test('schedule: at 非法或已过期时视为未提供时间', async () => {
+test('schedule: 空 at 等同省略，使用 delaySeconds；没有有效时间则不下单', async () => {
+    const { scheduler, scheduled } = makeScheduler();
+    const host = new WakeupHost(scheduler);
+    for (const at of ['', ' \t ', null]) {
+        const ok = await host.execute('lls-ccai-schedule-wakeup', { prompt: 'fixture', at, delaySeconds: 10, repeatCount: 1, intervalSeconds: 10 });
+        assert.equal(ok.isError, undefined);
+        const missing = await host.execute('lls-ccai-schedule-wakeup', { prompt: 'fixture', at });
+        assert.equal(missing.isError, true);
+        assert.match(textOf(missing), /Provide a time/);
+    }
+    for (const at of ['not-a-date', '2000-01-01T00:00:00Z', false, 0]) {
+        const invalid = await host.execute('lls-ccai-schedule-wakeup', { prompt: 'fixture', at, delaySeconds: 10 });
+        assert.equal(invalid.isError, true);
+        assert.match(textOf(invalid), /representable future date/);
+    }
+    assert.deepEqual(scheduled.map(i => [i.at, i.delaySeconds]), Array(3).fill([undefined, 10]));
+});
+
+test('schedule: at 非法或已过期时返回错误', async () => {
     const { scheduler } = makeScheduler();
     const host = new WakeupHost(scheduler);
 

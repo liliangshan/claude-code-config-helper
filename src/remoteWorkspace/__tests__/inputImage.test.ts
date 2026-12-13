@@ -7,7 +7,8 @@ import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { inputDownloadBudget, inputImageURL, materializeInputImage, validInputImage } from '../inputImage';
+import { encode } from 'jpeg-js';
+import { downloadQueueImage, inputDownloadBudget, inputImageURL, materializeInputImage, validInputImage } from '../inputImage';
 import { remoteRouteURL } from '../routes';
 
 const fixture = { userId:'fixture', token:'fixture-token', expiresAt:Date.now()+90000, computer:{id:'pc', credential:'fixture', name:'sample', identityVersion:2} };
@@ -53,4 +54,35 @@ test('only the verified JPEG is cached; timeouts cover the response body and red
     await assert.rejects(download(day+'/'+'0'.repeat(64)),/INVALID_IMAGE/);
     mode='redirect'; await assert.rejects(download(ref),/INPUT_IMAGE_UNAVAILABLE/); assert.equal(redirected,0);
     mode='slow'; await assert.rejects(download(ref,150),/INPUT_IMAGE_TIMEOUT/);
+});
+
+test('queue handoff verifies digest and JPEG pixels on the exact relay slot without following redirects', async t => {
+    const relay = 'a'.repeat(48);
+    const jpeg = Buffer.from(encode({width:1,height:1,data:Buffer.from([12,34,56,255])},88).data);
+    const ref = (b: Buffer) => '2026-12-11/'+createHash('sha256').update(b).digest('hex');
+    const expected = `/workspace/api/v1/computers/pc/queue-images/${relay}?index=2`;
+    let bytes = jpeg, redirect = false;
+    const requests: string[] = [];
+    const server = http.createServer((req,res) => {
+        requests.push(req.url ?? '');
+        if (req.url !== expected || req.headers.authorization !== 'Bearer fixture-token'
+            || req.headers['x-computer-version'] !== '2' || req.headers['x-computer-credential'] !== 'fixture') {
+            res.writeHead(403).end(); return;
+        }
+        if (redirect) { res.writeHead(302,{location:'/unrelated'}).end(); return; }
+        res.writeHead(200,{'content-type':'image/jpeg'}).end(bytes);
+    });
+    await new Promise<void>(resolve => server.listen(0,'127.0.0.1',resolve));
+    t.after(() => { server.closeAllConnections(); return new Promise<void>(resolve => server.close(() => resolve())); });
+    const account = {...fixture,base:`http://127.0.0.1:${(server.address() as AddressInfo).port}/workspace/`};
+    const download = (value: string) => downloadQueueImage(account,relay,value,2,Date.now()+3000);
+    const result = await download(ref(jpeg));
+    assert.deepEqual(result.bytes,jpeg);
+    assert.equal(result.name,'image-3.jpg');
+    await assert.rejects(download(ref(Buffer.from('wrong digest'))),/INVALID_IMAGE/);
+    bytes = Buffer.from([255,216,255,217]);
+    await assert.rejects(download(ref(bytes)),/INVALID_IMAGE/);
+    redirect = true;
+    await assert.rejects(download(ref(jpeg)),/INPUT_IMAGE_UNAVAILABLE/);
+    assert.deepEqual(requests,Array(4).fill(expected));
 });

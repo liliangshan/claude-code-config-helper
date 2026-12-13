@@ -23,6 +23,7 @@ import { readClipboardImage } from './clipboardImages';
 import { getChatViewHost } from '../runtime';
 import { ensureChatCliStarted, stopMainCliTurn } from './cliLifecycle';
 import { beginRecoveryTurn, bindRecoveryAdapter, getInitialAdapterSession } from './selfHealing';
+import { admitMainSend, type MainLease } from '../chatQueue/mainAdmission';
 import type { RecoveryContext } from './requestRecovery';
 import type { CliWriteObserver } from '../chat/cli/types';
 import { randomUUID } from 'node:crypto';
@@ -108,19 +109,21 @@ function sameEditorAttachment(a?: ChatComposerAttachment, b?: ChatComposerAttach
 /**
  * 打开 VS Code 文件选择器并把选中文件以 @path 形式填充到输入框。
  */
-export async function pickChatContextFiles(): Promise<void> {
+export async function selectChatContextFiles(): Promise<ChatComposerAttachment[]> {
     const uris = await vscode.window.showOpenDialog({
         canSelectFiles: true,
         canSelectFolders: false,
         canSelectMany: true,
         openLabel: '添加到 Chat 上下文'
     });
-    if (!uris || uris.length === 0) return;
-    await getChatViewHost()?.postMessage({
-        type: 'composer/addAttachments',
-        attachments: uris.map((uri) => ({ path: uri.fsPath, name: path.basename(uri.fsPath) })),
-        focus: true
-    });
+    return (uris ?? []).map(uri => ({ path: uri.fsPath, name: path.basename(uri.fsPath) }));
+}
+
+/** Fill the main composer using the same context picker the queue editor uses. */
+export async function pickChatContextFiles(): Promise<void> {
+    const attachments = await selectChatContextFiles();
+    if (!attachments.length) return;
+    await getChatViewHost()?.postMessage({ type: 'composer/addAttachments', attachments, focus: true });
 }
 
 /**
@@ -282,7 +285,7 @@ export function buildEditorAttachment(editor: vscode.TextEditor): ChatComposerAt
  * @param attachments 输入框附带的上下文文件。
  * @returns 包含 @file 引用的完整提示词。
  */
-export function buildPromptWithAttachments(text: string, attachments?: ChatComposerAttachment[]): string {
+export function buildPromptWithAttachments(text: string, attachments?: ChatComposerAttachment[], privateCopies = false): string {
     const uniqueKeys = new Set<string>();
     const uniqueAttachments: ChatComposerAttachment[] = [];
     for (const item of attachments ?? []) {
@@ -292,7 +295,10 @@ export function buildPromptWithAttachments(text: string, attachments?: ChatCompo
         uniqueKeys.add(key);
         uniqueAttachments.push(item);
     }
-    const attachmentText = uniqueAttachments.map((item) => `@${formatAttachmentForPrompt(item)}`).join(' ');
+    const attachmentText = uniqueAttachments.map((item) => {
+        const reference = formatAttachmentForPrompt(item);
+        return `@${privateCopies && /\s/.test(reference) ? JSON.stringify(reference) : reference}`;
+    }).join(' ');
     return [attachmentText, text.trim()].filter(Boolean).join('\n\n');
 }
 
@@ -306,11 +312,12 @@ export function buildPromptWithAttachments(text: string, attachments?: ChatCompo
  * @param attachments 用户随消息发送的附件。
  * @returns 可用于 ChatMessage 的片段列表。
  */
-export async function buildUserDisplaySegments(prompt: string, attachments?: ChatComposerAttachment[]): Promise<ChatSegment[]> {
-    const segments: ChatSegment[] = [{ kind: 'markdown', text: prompt }];
+export async function buildUserDisplaySegments(prompt: string, attachments?: ChatComposerAttachment[], privateCopies = false): Promise<ChatSegment[]> {
+    const segments: ChatSegment[] = [{ kind: 'markdown', text: prompt || (privateCopies && attachments?.length ? '〔附件〕' : '') }];
     for (const attachment of attachments ?? []) {
-        const image = await buildImageSegmentFromAttachment(attachment);
+        const image = await buildImageSegmentFromAttachment(attachment, !privateCopies);
         if (image) segments.push(image);
+        else if (privateCopies) segments.push({kind:'fileRef', filePath:attachment.path, text:attachment.name || '附件'});
     }
     return segments;
 }
@@ -321,7 +328,7 @@ export async function buildUserDisplaySegments(prompt: string, attachments?: Cha
  * @param attachment 用户输入框附件。
  * @returns 图片可读时返回 image 片段；非图片或读取失败时返回 undefined。
  */
-export async function buildImageSegmentFromAttachment(attachment: ChatComposerAttachment): Promise<ChatSegment | undefined> {
+export async function buildImageSegmentFromAttachment(attachment: ChatComposerAttachment, exposePath = true): Promise<ChatSegment | undefined> {
     if (!attachment?.path) return undefined;
     const mediaType = getImageMediaTypeFromPath(attachment.path);
     if (!mediaType) return undefined;
@@ -329,19 +336,18 @@ export async function buildImageSegmentFromAttachment(attachment: ChatComposerAt
         const uri = vscode.Uri.file(attachment.path);
         const limit = 4 * 1024 * 1024;
         const info = await vscode.workspace.fs.stat(uri);
-        if (info.size > limit) return { kind: 'fileRef', filePath: attachment.path, text: attachment.name || path.basename(attachment.path) };
+        if (info.size > limit) return exposePath ? { kind: 'fileRef', filePath: attachment.path, text: attachment.name || path.basename(attachment.path) } : undefined;
         const bytes = await vscode.workspace.fs.readFile(uri);
-        if (bytes.byteLength > limit) return { kind: 'fileRef', filePath: attachment.path, text: attachment.name || path.basename(attachment.path) };
-        const base64 = Buffer.from(bytes).toString('base64');
+        if (bytes.byteLength > limit) return exposePath ? { kind: 'fileRef', filePath: attachment.path, text: attachment.name || path.basename(attachment.path) } : undefined;
         return {
             kind: 'image',
-            imageUrl: `data:${mediaType};base64,${base64}`,
+            imageUrl: `data:${mediaType};base64,${Buffer.from(bytes).toString('base64')}`,
             mediaType,
             alt: attachment.name || path.basename(attachment.path),
-            filePath: attachment.path
+            ...(exposePath ? {filePath:attachment.path} : {})
         };
     } catch (err) {
-        Logger.warn(`读取 Chat 图片附件失败：${attachment.path} :: ${err instanceof Error ? err.message : String(err)}`);
+        if (exposePath) Logger.warn(`读取 Chat 图片附件失败：${attachment.path} :: ${err instanceof Error ? err.message : String(err)}`);
         return undefined;
     }
 }
@@ -576,13 +582,20 @@ async function waitForCompactionBeforeSend(text: string, hidden: boolean, signal
  * @param text 用户输入文本。
  * @param options 可选路由、恢复身份及自动通知的投递前守卫；守卫失败不创建新回合。
  */
-export async function sendUserMessageToCli(text: string, options: { observe?: CliWriteObserver; composerInput?: string; hidden?: boolean; suppressResponse?: boolean; forceRoute?: ChatRoute; recovery?: Readonly<RecoveryContext>; signal?: AbortSignal; beforeSend?: () => Promise<void>; isTargetCurrent?: () => boolean; remoteCommandId?: string } = {}): Promise<void> {
+export async function sendUserMessageToCli(text: string, options: MainSendOptions = {}): Promise<void> {
+    const lease = admitMainSend(options.queueLease, options.queueContinuation, options.recovery);
     const release = trackConversationSend(mainRemoteToken);
-    try { await sendUserMessageToCliOwned(text, options); } finally { release(); }
+    try { await sendUserMessageToCliOwned(text, options, lease); } finally { release(); }
 }
 
-/** Run the local send workflow and bind this send's output identity across message_stop-created assistant messages. */
-async function sendUserMessageToCliOwned(text: string, options: { observe?: CliWriteObserver; composerInput?: string; hidden?: boolean; suppressResponse?: boolean; forceRoute?: ChatRoute; recovery?: Readonly<RecoveryContext>; signal?: AbortSignal; beforeSend?: () => Promise<void>; isTargetCurrent?: () => boolean; remoteCommandId?: string }): Promise<void> {
+interface MainSendOptions {
+    observe?: CliWriteObserver; composerInput?: string; hidden?: boolean; suppressResponse?: boolean; forceRoute?: ChatRoute;
+    recovery?: Readonly<RecoveryContext>; signal?: AbortSignal; beforeSend?: () => Promise<void>; isTargetCurrent?: () => boolean;
+    remoteCommandId?: string; queueLease?: MainLease; queueContinuation?: boolean;
+}
+
+/** Prepare the shared physical normal CLI, fencing asynchronous work before the real transport call. */
+async function sendUserMessageToCliOwned(text: string, options: MainSendOptions, lease?:MainLease): Promise<void> {
     if ((await import('../setup/gate')).isCliUpdateInProgress()) throw new Error('CLI update in progress');
     // 压缩在途时先等它结束再发：任务流续推、自愈重发、超时 Continue 都走这里，
     // 若不拦截，新请求会与压缩摘要请求并发，压缩结果也可能被新一轮覆盖。
@@ -627,24 +640,25 @@ async function sendUserMessageToCliOwned(text: string, options: { observe?: CliW
         options.signal?.throwIfAborted();
         if (options.recovery && getSessionIdForRoute('normal') !== options.recovery.sessionId) throw new Error('Recovery session changed');
         if (options.isTargetCurrent && !options.isTargetCurrent()) throw new Error('Automatic notification target changed');
-        if (!options.recovery && text.trim() !== CLAUDE_COMPACT_COMMAND) {
-            let cliInstanceId = recoveryAdapterIds.get(adapter);
-            if (!cliInstanceId) { cliInstanceId = randomUUID(); recoveryAdapterIds.set(adapter, cliInstanceId); }
-            // The displayed route can retain the previous process's SID while a replacement adapter awaits init.
-            const identity = beginRecoveryTurn({ sessionId: getInitialAdapterSession(adapter) ?? '', cliInstanceId, route, originalPrompt: outgoingText, deliveryState: 'unknown' });
-            bindRecoveryAdapter(adapter, identity);
-        } else if (options.recovery) bindRecoveryAdapter(adapter, options.recovery);
-        noteCliTurn(1, options.composerInput);
-        try {
-            if (!options.recovery) {
-                mainCompactionFailures.reset(getSessionIdForRoute(cliRoute));
-                mainCompactionFailures.reset('');
+        const start = () => {
+            options.signal?.throwIfAborted();
+            if (adapter !== getStreamAdapterForRoute(cliRoute) || (options.isTargetCurrent && !options.isTargetCurrent())) throw new Error('发送目标已改变');
+            admitMainSend(lease);
+            if (!options.recovery && (text.trim() !== CLAUDE_COMPACT_COMMAND || options.queueLease)) {
+                let cliInstanceId = recoveryAdapterIds.get(adapter);
+                if (!cliInstanceId) { cliInstanceId = randomUUID(); recoveryAdapterIds.set(adapter, cliInstanceId); }
+                const identity = beginRecoveryTurn({ sessionId: getInitialAdapterSession(adapter) ?? '', cliInstanceId, route, originalPrompt: outgoingText, deliveryState: 'unknown' });
+                bindRecoveryAdapter(adapter, identity);
+                if (lease) { lease.owner = identity; lease.terminal = undefined; }
+            } else if (options.recovery) {
+                bindRecoveryAdapter(adapter, options.recovery);
+                if (lease) { lease.owner = options.recovery; lease.terminal = undefined; }
             }
-            await adapter.sendUserMessage(outgoingText, options.observe);
-        } catch (error) {
-            noteCliTurn(-1, '', false);
-            throw error;
-        }
+            noteCliTurn(1, options.composerInput);
+            if (!options.recovery) { mainCompactionFailures.reset(getSessionIdForRoute(cliRoute)); mainCompactionFailures.reset(''); }
+            return adapter.sendUserMessage(outgoingText, options.observe).catch(error => { noteCliTurn(-1, '', false); throw error; });
+        };
+        if (options.queueLease) await options.queueLease.write(start); else await start();
     } catch (err) {
         if (suppressResponse) hiddenCliResponseTurnsByRoute[cliRoute] = Math.max(0, hiddenCliResponseTurnsByRoute[cliRoute] - 1);
         const message = err instanceof Error ? err.message : String(err);
@@ -671,8 +685,9 @@ export async function submitRecoveryMessage(context: Readonly<RecoveryContext>, 
  */
 export async function appendUserMessageAndSend(
     text: string,
-    options: { forceRoute?: ChatRoute; isTargetCurrent?: () => boolean; observe?: CliWriteObserver } = {}
+    options: { forceRoute?: ChatRoute; isTargetCurrent?: () => boolean; observe?: CliWriteObserver; queueContinuation?:boolean } = {}
 ): Promise<void> {
+    admitMainSend(undefined, options.queueContinuation);
     await requireDeps().openBuiltInChat();
     if (options.isTargetCurrent && !options.isTargetCurrent()) return;
     await appendLocalChatMessage('user', text);

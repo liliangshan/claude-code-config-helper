@@ -1,0 +1,254 @@
+/** @file Text queue protocol shared by the main and independent remote receivers. */
+import { createHash } from 'node:crypto';
+import type { ChatQueue } from './queue';
+import type { Dispatch, Outcome, PauseReason, QueueItem, RemoteQueueOwner, SubmissionReceipt } from './model';
+import { pendingQueueItems, requiresDirectQueueSend } from './protocol';
+import type { QueueJPEG } from './attachments';
+import { safeToolResult, clipToolText } from '../remoteWorkspace/toolResult';
+
+export type RemoteQueueImage = {ref:string} | {resourceId:string};
+
+export type RemoteQueueOperation = 'read'|'models'|'setModel'|'submit'|'lookup'|'begin'|'save'|'cancel'|'remove'|'pause'|'resume'|'stop'|'stopItem'|'reviewStop'|'reviewResume'|'preview';
+/** Review is an explicit decision on an unknown receipt, never a generic stop or resume. */
+function reviewing(op:RemoteQueueOperation): boolean { return op === 'reviewStop' || op === 'reviewResume'; }
+export interface RemoteQueueInput {
+    op: RemoteQueueOperation; queueId?: string; submissionId?: string; draftRevision?: number;
+    itemId?: string; itemRevision?: number; queueVersion?: number; prompt?: string; runId?: string;
+    resourceId?:string; images?: RemoteQueueImage[]; reviewId?: string; modelKey?:string;
+}
+export interface RemoteQueueContext {
+    /** Present only for a negotiated, trusted directory. Model lists are fetched explicitly, not broadcast. */
+    models?: import('../remoteWorkspace/modelPicker').RemoteModelPicker;
+    /** Negotiated status acknowledgement; the phone's socket never owns the durable grant. */
+    unified?:boolean;
+    account: string; binding: string; editor: string; current(): boolean; liveGrant(): boolean;
+    /** Schedule the saved grant only after the transport has attempted the receipt. */
+    runAfterReply(run: () => void): void;
+    /** Acquire a short local editing lease; disconnection releases it earlier. */
+    trackEdit(detach: () => Promise<void>): void;
+    endEdit(): void;
+    /** Host-owned input for desktop redaction, never accepted from a client or persisted in the queue. */
+    desktopSecrets?(): Promise<string[]>;
+    sendPreview?(bytes:Buffer):Promise<void>;
+    downloadImage?(ref: string, index: number): Promise<QueueJPEG>;
+}
+
+const opaque = /^[A-Za-z0-9_-]{16,80}$/;
+/** Independently validate the allowlisted client intent, rejecting paths and download URLs. */
+export function parseRemoteQueueInput(v: unknown): RemoteQueueInput {
+    if (!v || typeof v !== 'object' || Array.isArray(v)
+        || Object.keys(v).some(k => !['op','queueId','submissionId','draftRevision','itemId','itemRevision','queueVersion','prompt','runId','images','resourceId','reviewId','modelKey'].includes(k))) {
+        throw Error('INVALID_REQUEST');
+    }
+    const r = v as RemoteQueueInput;
+    const id = (x: unknown) => typeof x === 'string' && opaque.test(x);
+    const version = (x: unknown) => Number.isSafeInteger(x) && Number(x) >= 0;
+    const review = reviewing(r.op);
+    if (r.op === 'models' || r.op === 'setModel') {
+        const validKey = (s:unknown) => typeof s==='string' && /^[a-f0-9]{64}$/.test(s);
+        const count=Object.keys(v).length;
+        if (!validKey(r.queueId) || (r.op==='models' ? count!==2 : count!==4 || !version(r.queueVersion) || !validKey(r.modelKey))) throw Error('INVALID_REQUEST');
+        return r;
+    }
+    if (r.modelKey !== undefined) throw Error('INVALID_REQUEST');
+    if ((!review && !['read','submit','lookup','begin','save','cancel','remove','pause','resume','stop','stopItem','preview'].includes(r.op))
+        || (review ? !id(r.reviewId) : r.reviewId !== undefined)
+        || (r.op !== 'read' && (typeof r.queueId !== 'string' || !/^[0-9a-f]{64}$/.test(r.queueId)))
+        || (['submit','lookup'].includes(r.op) && !id(r.submissionId))
+        || (r.op === 'submit' && !version(r.draftRevision))
+        || ((review || ['begin','save','cancel','remove','preview','stopItem'].includes(r.op)) && (!id(r.itemId) || !version(r.itemRevision) || !r.itemRevision))
+        || ((review || ['pause','resume','stop','stopItem'].includes(r.op)) && !version(r.queueVersion))
+        || ((review || r.op === 'stopItem') && (r.runId !== undefined || r.submissionId !== undefined || r.draftRevision !== undefined))
+        || (r.op === 'stop' && !id(r.runId))) throw Error('INVALID_REQUEST');
+    if (r.op === 'preview' ? typeof r.resourceId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.jpg$/.test(r.resourceId) : r.resourceId !== undefined) throw Error('INVALID_REQUEST');
+    if (r.images !== undefined) {
+        const seen = new Set<string>();
+        if ((r.op !== 'submit' && r.op !== 'save') || !Array.isArray(r.images) || r.images.length > 5) throw Error('INVALID_IMAGE');
+        for (const image of r.images) {
+            if (!image || typeof image !== 'object' || Object.keys(image).length !== 1) throw Error('INVALID_IMAGE');
+            if ('ref' in image && typeof image.ref === 'string' && /^\d{4}-\d{2}-\d{2}\/[a-f0-9]{64}$/.test(image.ref)) continue;
+            if (r.op !== 'save' || !('resourceId' in image) || typeof image.resourceId !== 'string'
+                || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.jpg$/.test(image.resourceId) || seen.has(image.resourceId)) throw Error('INVALID_IMAGE');
+            seen.add(image.resourceId);
+        }
+    }
+    if (r.op === 'submit' || r.op === 'save') {
+        r.prompt ??= '';
+        if (typeof r.prompt !== 'string' || r.prompt.length > 16000 || (!r.prompt.trim() && !r.images?.length && (r.op === 'submit' || r.images !== undefined))) throw Error('INVALID_TASK');
+        if (requiresDirectQueueSend({text:r.prompt})) throw Error('QUEUE_COMMAND_UNSUPPORTED');
+    } else if (r.prompt !== undefined) throw Error('INVALID_REQUEST');
+    return r;
+}
+
+/** Project only saved composer text (never a resolved prompt, file, selection or path manifest).
+ * A truncated or scrubbed representation must never become the editable draft. */
+function desktopText(raw: string, secrets: string[]) {
+    const safe = safeToolResult(raw,secrets);
+    const cleaned = safe.text.replace(/[\u0080-\u009f\u202a-\u202e\u2066-\u2069]/gu,'');
+    const line = cleaned.replace(/\s+/gu,' ').trim();
+    const clipped = clipToolText(line,120);
+    const summary = clipped + (clipped.length < line.length || safe.truncated ? '…' : '');
+    const editable = !safe.truncated && cleaned === raw && !requiresDirectQueueSend({text:raw})
+        && Buffer.byteLength(JSON.stringify(raw)) <= 60*1024;
+    return {summary,editable};
+}
+
+/** Client-visible fields only. Local attachment records, binding digests and edit leases stay on the host. */
+type RemoteQueueRow = Pick<QueueItem,'itemId'|'revision'|'sequence'|'state'|'text'|'failureReason'> & {
+    owned:boolean; manageable:boolean; canEdit:boolean; canCopy:boolean; editableHere:boolean; desktop?:boolean; summary?:string; canRemove?:boolean;
+    canStopItem?:boolean; reviewId?:string; hasLocalAttachments?:boolean; images?:{resourceId:string;name:string}[];
+};
+
+/** Dispatch is consumed by the runtime before the reply is forwarded. Desktop text is only returned on begin. */
+type RemoteQueueResult = {
+    dispatch?:Dispatch;
+    receipt?:(Omit<SubmissionReceipt,'duplicate'> & {duplicate?:boolean; draftRevision?:number; state?:QueueItem['state']}) | null;
+    snapshot?:{queueId:string; version:number; paused:PauseReason|null; items:RemoteQueueRow[]; waitingCount:number; truncated:boolean; runId?:string; canControl:boolean; canStop:boolean; modelsAvailable?:boolean; currentModelLabel?:string};
+    models?:import('../remoteWorkspace/modelPicker').ModelList;
+    appliedModelKey?:string;
+    itemRevision?:number;
+    desktopText?:string;
+};
+
+/** Serialize remote operations on the same queue as the local composer. Results contain only consented text. */
+export async function remoteQueueOperation(q: ChatQueue, r: RemoteQueueInput, c: RemoteQueueContext,
+    stop: (current: () => boolean) => Promise<void>, runId: () => string | undefined, publish: () => void,
+    idle?: { outcome:(executionId:string)=>Outcome|undefined; release:()=>void }):Promise<RemoteQueueResult> {
+    if (!c.current() || (r.op !== 'read' && q.snapshot().queueId !== r.queueId)) throw Error('STALE_TARGET');
+    if (r.op === 'models' || r.op === 'setModel') {
+        const picker=c.models;
+        if (!picker) throw Error('STALE_TARGET');
+        if (r.op==='models') {
+            const models=await picker.list();
+            if (!c.current()) throw Error('STALE_TARGET');
+            return {models};
+        }
+        await q.changeChatModel(r.queueVersion!,()=>c.current() && !runId(),check=>picker.select(r.modelKey!,check));
+        if (!c.current()) throw Error('QUEUE_OUTCOME_UNKNOWN');
+        return {appliedModelKey:r.modelKey};
+    }
+    if (r.op === 'preview') {
+        if (!c.sendPreview) throw Error('INVALID_REQUEST');
+        await q.previewRemote(r.itemId!,r.itemRevision!,r.resourceId!,c.binding,c.current,c.sendPreview);
+        return {};
+    }
+    const prepareImages = r.images === undefined ? undefined : async () => {
+        const inputs: (QueueJPEG | {resourceId:string})[] = [];
+        for (const [index,image] of r.images!.entries()) {
+            if (!c.current()) throw Error('STALE_TARGET');
+            if ('resourceId' in image) inputs.push({resourceId:image.resourceId});
+            else {
+                if (!c.downloadImage) throw Error('INPUT_IMAGE_UNAVAILABLE');
+                inputs.push(await c.downloadImage(image.ref,index));
+            }
+        }
+        return inputs;
+    };
+    try {
+        if (r.op === 'submit') {
+            // A viewer may reach a newly committed host before its status acknowledgement arrives.
+            // Wait outside the writer lane rather than recording a spurious untracked pause on an idle queue.
+            if(c.unified)await q.confirmSubmission(c.binding,c.current);
+            // Keep legacy text fingerprints stable. Use content digests, not date buckets, for image retries.
+            const digests = r.images?.map(i => 'ref' in i ? i.ref.slice(11) : i.resourceId);
+            const owner: RemoteQueueOwner = {account:c.account,binding:c.binding,
+                fingerprint:createHash('sha256').update(JSON.stringify(digests?.length ? [r.prompt,digests] : [r.prompt])).digest('hex')};
+            const accepted = await q.submit(r.submissionId!,r.prompt!,false,[],{owner,current:c.current,prepareImages});
+            return {receipt:{...accepted.receipt,draftRevision:r.draftRevision},dispatch:accepted.dispatch};
+        }
+        if (r.op === 'lookup') {
+            const s = await q.readCommitted(c.current);
+            const i = s.items.find(i => i.submissionId === r.submissionId && i.remote?.binding === c.binding);
+            return {receipt:i ? {submissionId:i.submissionId,itemId:i.itemId,revision:i.revision,queueVersion:s.queueVersion,state:i.state} : null};
+        }
+        if (r.op === 'read') {
+            const s = await q.readCommitted(c.current);
+            const pending = pendingQueueItems(s);
+            const failed = s.items.filter(i => i.state === 'failed' && q.manageable(i,c.binding));
+            const waitingCount = pending.filter(i => i.state === 'waiting' || i.state === 'editing').length;
+            const ordered = pending.concat(failed.slice(-4));
+            const visible = ordered.slice(0,12);
+            // Acquire redaction inputs once, only for a visible desktop row. Never send unfiltered text on failure.
+            const secrets = c.desktopSecrets && visible.some(i => q.sharedDesktop(i,c.binding))
+                ? await c.desktopSecrets().catch(() => undefined) : undefined;
+            // The current model is display-only. Never make an unavailable label block a queue read.
+            const currentModelLabel = await c.models?.currentLabel(secrets).catch(()=>'');
+            if (!c.current()) throw Error('STALE_TARGET');
+            const items: RemoteQueueRow[] = [];
+            let bytes = 0;
+            for (const i of visible) {
+                const own = i.remote?.binding === c.binding;
+                const desktop = secrets && q.sharedDesktop(i,c.binding) ? desktopText(i.text ?? '', secrets) : undefined;
+                const manageable=own || !!desktop;
+                const editable=(own || desktop?.editable===true) && (i.state==='waiting' || (i.state==='editing' && i.editor===`${c.editor}:${i.itemId}`));
+                const copy=manageable && i.state==='failed' && !!i.text && (own || (desktop?.editable===true && desktop.summary===i.text));
+                // Number the visible FIFO, not the immutable receipt log. Clients target itemId + revision.
+                const item = {itemId:i.itemId,revision:i.revision,sequence:items.length+1,state:i.state,owned:own,
+                    manageable,canEdit:editable && i.state==='waiting',canCopy:copy,editableHere:editable,
+                    canRemove:manageable && (i.state==='waiting'||i.state==='failed'),
+                    ...(manageable ? {failureReason:i.failureReason} : {}),
+                    ...(desktop ? {desktop:true,summary:desktop.summary,hasLocalAttachments:!!i.attachments?.length} : {}),
+                    // Idle cleanup is a distinct capability, not permission to stop an unnamed process.
+                    ...(manageable && i.state==='running' && i.itemId===s.activeItemId && i.execution?.stage==='written'
+                        && !runId() && idle?.outcome(i.execution.id) ? {canStopItem:true} : {}),
+                    // The caller must acknowledge this exact unknown execution, not the most recent run.
+                    ...(manageable && i.state==='unknown' && i.itemId===s.activeItemId && s.pausedReason && i.execution
+                        && !runId() && q.canReview() ? {reviewId:i.execution.id} : {}),
+                    ...(own ? {text:i.text,failureReason:i.failureReason,
+                        images:i.attachments?.filter(a => a.remoteImage).map(a => ({resourceId:a.id,name:a.name})),
+                        hasLocalAttachments:i.attachments?.some(a => !a.remoteImage) || undefined} : {})};
+                bytes += Buffer.byteLength(JSON.stringify(item));
+                if (bytes > 120 * 1024) break;
+                items.push(item);
+            }
+            const active=s.items.find(i=>i.itemId===s.activeItemId);
+            return {snapshot:{canControl:q.controls(s,c.binding),canStop:!active || q.manageable(active,c.binding),queueId:s.queueId,version:s.queueVersion,paused:s.pausedReason,items,waitingCount,truncated:pending.length + failed.length > items.length,runId:runId() || undefined,
+                ...(c.models ? {modelsAvailable:true,currentModelLabel} : {})}};
+        }
+        if (r.op === 'reviewStop' || r.op === 'reviewResume') {
+            if (r.runId !== undefined || !r.reviewId) throw Error('INVALID_REQUEST');
+            await q.reviewUnknown({itemId:r.itemId!,revision:r.itemRevision!,version:r.queueVersion!,executionId:r.reviewId,
+                binding:c.binding,hold:r.op==='reviewStop',current:()=>c.current() && !runId()});
+            return {};
+        }
+        if (r.op === 'stopItem') {
+            if (!idle || r.runId !== undefined) throw Error('INVALID_REQUEST');
+            await q.stopItem(r.itemId!,r.itemRevision!,r.queueVersion!,c.binding,
+                () => c.current() && !runId(), idle.outcome);
+            idle.release();
+            return {};
+        }
+        if (r.op === 'stop') {
+            // Validate the selected generation on the writer lane. The runtime fences the actual stop;
+            // unlike a manual pause, it must not overwrite a pre-existing hold or leave a new one behind.
+            const current = () => c.current() && runId() === r.runId;
+            const seen = await q.readCommitted(current);
+            if (seen.queueVersion !== r.queueVersion) throw Error('QUEUE_CONFLICT');
+            const active=seen.items.find(i=>i.itemId===seen.activeItemId);
+            if(c.unified && active && !q.manageable(active,c.binding)) throw Error('NOT_FOUND');
+            await stop(() => current() && q.version === seen.queueVersion);
+        } else if (r.op === 'pause') await q.pause('manual',{version:r.queueVersion!,current:c.current,binding:c.unified?c.binding:undefined});
+        else if (r.op === 'resume') await q.resume(r.queueVersion!,undefined,c.current,c.unified?c.binding:undefined);
+        else {
+            // Only the holder of a successfully committed edit lease receives the complete desktop draft.
+            let draft: string | undefined;
+            const editor = `${c.editor}:${r.itemId}`;
+            const revision = await q.edit(r.op,r.itemId!,r.itemRevision!,editor,r.prompt,undefined,{
+                binding:c.binding,current:c.current,prepareImages,
+                beginDesktop:c.desktopSecrets && (async text => {
+                    const secrets = await c.desktopSecrets!();
+                    if (!desktopText(text,secrets).editable) throw Error('QUEUE_CONFLICT');
+                    draft = text;
+                })
+            });
+            if (r.op === 'begin') c.trackEdit(() => q.detachEditor(editor).finally(publish));
+            else c.endEdit();
+            if (!c.current()) throw Error('QUEUE_OUTCOME_UNKNOWN');
+            const reply: {itemRevision:number; desktopText?:string} = {itemRevision:revision};
+            if (draft !== undefined) reply.desktopText = draft;
+            return reply;
+        }
+        return {};
+    } finally { publish(); }
+}
+

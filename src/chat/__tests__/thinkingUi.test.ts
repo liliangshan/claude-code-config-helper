@@ -186,7 +186,7 @@ test('chat polish preserves the existing running composer animation and reduced-
     assert.match(polish, /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*\.chat-root \*::before[\s\S]*animation:\s*none !important/);
 });
 
-/** The removed three-dot row has no DOM, styles or running-state references; border and stop feedback remain. */
+/** The running ring belongs to host activity, not to the composer button's send mode. */
 test('composer has no global pending dots or placeholder while preserving running feedback', () => {
     const root = resolve(__dirname, '../../..');
     const html = readFileSync(resolve(root, 'media/chat/index.html'), 'utf8');
@@ -198,6 +198,8 @@ test('composer has no global pending dots or placeholder while preserving runnin
     }
     assert.match(html, /data-role="context-panel"/);
     assert.ok(main.includes("classList.toggle('composer-box--running', composerState.chatRunning)"));
-    assert.ok(main.includes("sendEl.dataset.mode = composerState.chatRunning ? 'stop' : 'send'"));
+    assert.ok(main.includes("const stop = !desktopQueueView && composerState.chatRunning"));
+    assert.ok(main.includes("sendEl.dataset.mode = stop ? 'stop' : 'send'"));
+    assert.ok(main.includes('queuePanel?.controls(desktopQueueView && composerState.chatRunning)'));
     assert.match(base, /animation:\s*lls-input-working-border-spin/);
 });

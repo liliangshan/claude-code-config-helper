@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { ConfigManager } from "../configManager";
-import { notifyRemoteChange, onRemoteChange, remoteRuntime, registerRemoteRuntime, type RemoteRuntime } from "./registry";
+import { notifyRemoteChange, onRemoteChange, remoteRuntime, registerQueueDirectoryOwner, registerRemoteRuntime, type RemoteRuntime } from "./registry";
 import { directoryKey, filesystemFolder, folderRoots, physicalDirectory, owningFolder } from '../sharedFiles/workspaceRoots';
 import { mainRemoteRuntime } from "./mainRuntime";
 import { getLeftChatView } from "../editorChat/entry";
@@ -35,13 +35,17 @@ import { imageCompletion, type RemoteImage, type RemoteImageRecord } from './ima
 import {ArtifactIndex,type ArtifactEvent} from '../artifacts/index';
 import {serveArtifact} from '../artifacts/transport';
 import type { ChatMessage } from '../chat/protocol';
-import { materializeInputImage, validInputImage } from './inputImage';
+import { sendQueuePreview, downloadQueueImage, materializeInputImage, validInputImage } from './inputImage';
 import { uploadRemoteImage } from './imageUpload';
 import { publicImageUrl } from '../imageTools/outputSources';
 import { RemoteSocketDiagnostics } from "./socketDiagnostics";
 import { OfficeCancelled, officeErrorCode, type OfficePrompts } from "./officeProtocol";
 import { defaultRemoteRoute, remoteRouteForURL, remoteRouteLabels, remoteRouteURL } from "./routes";
 import { setOfficeGuideRoute } from './officeGuide';
+import { parseRemoteQueueInput } from '../chatQueue/remote';
+import { remoteModelPicker } from './modelPicker';
+import { ConfirmedQueues } from './queueAuthority';
+import { registerQueueAuthority } from '../chatQueue/link';
 import { openSubscriptionPanel, subscriptionLabel } from './subscription';
 import { forgetRememberedLogin, readRememberedLogin, rememberLogin, reusableMachine, saveMachine, forgetMachine, type ComputerSummary } from "./localState";
 
@@ -52,6 +56,8 @@ interface Binding {
   /** One directory opt-in authorizes its two presentation channels. */
   directoryBinding?: boolean;
   /** Follow a replacement in the left parallel view only for bindings originating in that view. */
+  /** Persisted locally across reconnects; replaced after unbind, not by a fresh socket. */
+  queueGrant?: string;
   followLeft?: boolean;
   chatArea?: RemoteChatArea;
   sessionId?: string;
@@ -132,7 +138,7 @@ export function visibleRecords(
       const completion = generated.get(message.id) || imageCompletion(message);
       const text = completion?.text || message.segments
         .filter(segment => segment.kind === 'markdown' && !segment.thinking && !/^>\s*💭/.test(segment.text || ''))
-        .map(segment => segment.text || '').join('\n') || message.text || '';
+        .map(segment => segment.text || '').join('\n') || (message.privateAttachmentPrompt ? '' : message.text) || '';
       if (text) records.unshift({ id: message.id, role: 'user', ...publicProse(text, secrets, completion ? 2000 : 16000), createdAt: message.createdAt,
         ...(completion ? { images: completion.images.filter(image => !image.src.startsWith('data:')) } : {}),
         ...(message.remoteCommandId ? { commandId: message.remoteCommandId } : {}) });
@@ -160,6 +166,19 @@ export class RemoteWorkspaceService {
   private socket?: SocketLike;
   private socketDiagnostics?: RemoteSocketDiagnostics;
   private artifactServer=false;
+  private queueServer = false;
+  private unifiedQueue = false;
+  /** Only the owner of a fresh controller-accepted status may dispatch persisted remote revisions. */
+  private readonly queueAuthority = new ConfirmedQueues(
+    runtime => this.activeQueueBinding(runtime),
+    route => this.unifiedQueue && this.epoch===route.epoch && this.account?.computer.id===route.computerId && this.socket?.readyState===1,
+    () => { void this.publish().catch(()=>{}); }, frame => this.send(frame),
+    async () => { if (!this.account) throw Error('QUEUE_OFFLINE'); return this.projectionSecrets(this.account); }
+  );
+  private modelServer = false;
+  private queueConnection = '';
+  private queueRequests: Promise<void> = Promise.resolve();
+  private readonly queueEdits = new Map<string,{prefix:string; detach:()=>Promise<void>; timer:NodeJS.Timeout}>();
   private epoch = "";
   private seq = 0;
   private disposed = false;
@@ -206,7 +225,10 @@ export class RemoteWorkspaceService {
     private readonly context: vscode.ExtensionContext,
     private readonly manager: ConfigManager,
   ) {
-    this.releaseRuntime = registerRemoteRuntime(mainRemoteRuntime);
+    const releaseMain = registerRemoteRuntime(mainRemoteRuntime);
+    const releaseDirectory = registerQueueDirectoryOwner(runtime => this.directoryQueueBinding(runtime));
+    const releaseQueue = registerQueueAuthority(this.queueAuthority);
+    this.releaseRuntime = () => { releaseQueue(); releaseDirectory(); releaseMain(); };
     context.subscriptions?.push(vscode.workspace.onDidGrantWorkspaceTrust?.(() => {
       if (!this.account || !this.artifactServer || !this.epoch) return;
       void this.provisionArtifactGrants().then(() => this.publish()).catch(() => { this.lastError = 'ARTIFACT_UNAVAILABLE'; });
@@ -267,9 +289,11 @@ export class RemoteWorkspaceService {
     const grants = new Map(roots.filter(root => owningFolder(roots, root.cwd)).map(({folder, cwd}) =>
       [folder.uri.with({path: vscode.Uri.file(cwd).path}).toString(), cwd]));
     if (this.disposed || this.generation !== generation || this.accountScope() !== scope) return;
-    this.bindings = (all[scope] ?? []).filter(binding => binding && typeof binding.cwd === 'string' &&
+    const saved = all[scope] ?? [];
+    this.bindings = saved.filter(binding => binding && typeof binding.cwd === 'string' &&
       grants.get(binding.workspacePath) === directoryKey(binding.cwd) && (!binding.chatArea || ['main','parallel'].includes(binding.chatArea)) &&
-      typeof binding.target === 'string' && !!binding.conversationId).map(binding => ({...binding, cwd: directoryKey(binding.cwd)}));
+      typeof binding.target === 'string' && !!binding.conversationId).map(binding => ({...binding, cwd: directoryKey(binding.cwd),queueGrant:binding.queueGrant ?? randomUUID()}));
+    if (saved.some(binding => binding && !binding.queueGrant) && this.bindings.length) await this.saveBindings();
   }
   /** Derive a storage scope from full system base, account and machine identity. */
   private accountScope(): string {
@@ -376,6 +400,28 @@ export class RemoteWorkspaceService {
   async captureArtifact(runtime:RemoteRuntime,event:ArtifactEvent){const binding=this.bindings.find(b=>b.directoryBinding&&b.artifactOptIn&&this.bindingRuntime(b)===runtime&&runtime.data.cwd===b.cwd&&runtime.remoteTarget()===b.target);if(!binding)return;const {index}=await this.artifactIndex(binding,runtime);if(await index.capture(event))notifyRemoteChange();}
   /** Serve only a controller request for this exact, still-enabled desktop binding. */
   private async artifactFrame(f:any){const binding=this.bindings.find(b=>b.directoryBinding&&b.artifactOptIn&&bindingScope(b)===bindingScope(f)&&b.target===f.target&&b.targetVersion===f.targetVersion&&this.artifactScope(b)===f.grant);const runtime=binding&&this.bindingRuntime(binding),a=this.account;if(!binding||!runtime||!a||a.computer.id!==f.computerId||this.epoch!==f.epoch)return;const {index,check}=await this.artifactIndex(binding,runtime);await serveArtifact(a,f,index,()=>{check();if(this.epoch!==f.epoch||Date.now()>f.deadline)throw Error('STALE_TARGET');});}
+  /** Derive the same host-only binding digest for desktop admission and authenticated viewer requests. */
+  private queueBinding(account: Account, binding: Binding): string {
+    return hash(JSON.stringify([account.base,account.userId,account.computer.id,account.computer.identityVersion,
+      binding.queueGrant,bindingScope(binding),binding.target,binding.targetVersion]));
+  }
+  /** Resolve the exact original directory or legacy scope; a local record alone never grants dispatch. */
+  private activeQueueBinding(runtime:RemoteRuntime):string|undefined {
+    const a=this.account;
+    if(!a || this.disposed || a.expiresAt<=Date.now() || !vscode.workspace.isTrusted || !runtime.remoteQueueReady?.())return;
+    const b=this.bindings.find(row=>row.queueGrant && this.bindingRuntime(row)===runtime && row.cwd===runtime.data.cwd
+      && row.target===runtime.remoteTarget() && !this.conflicts.has(bindingScope(row)));
+    return b && this.queueBinding(a,b);
+  }
+  /** Resolve the trusted directory's exact runtime without relying on which editor happens to have focus. */
+  private directoryQueueBinding(runtime: RemoteRuntime): string | undefined {
+    const account = this.account;
+    if (!account || this.disposed || account.expiresAt <= Date.now() || !vscode.workspace.isTrusted) return;
+    const binding = this.bindings.find(b => b.directoryBinding === true && b.chatArea && b.queueGrant
+      && b.cwd === runtime.data.cwd && b.conversationId === runtime.data.conversationId && this.bindingRuntime(b) === runtime
+      && b.target === runtime.remoteTarget() && !this.conflicts.has(bindingScope(b)));
+    return binding && this.queueBinding(account,binding);
+  }
   /** Resolve only the registered owner of the saved conversation, never the focused UI. */
   private bindingRuntime(binding: Binding): RemoteRuntime | undefined {
     return binding.chatArea === "main" ? mainRemoteRuntime : remoteRuntime(binding.conversationId);
@@ -769,6 +815,7 @@ export class RemoteWorkspaceService {
     }
     const binding: Binding = {
       directoryBinding: true,
+      queueGrant: existing?.queueGrant ?? randomUUID(),
       followLeft: chatArea === 'parallel' && getLeftChatView()?.session.activeId === runtime.data.conversationId,
       ...(existing?.directoryBinding && existing.artifactOptIn ? {artifactOptIn:existing.artifactOptIn} : {}),
       ...root,
@@ -892,7 +939,7 @@ export class RemoteWorkspaceService {
     this.socketDiagnostics = diagnostics;
     this.socket = socket;
     socket.on("message", (bytes: Buffer) => {
-      if (generation !== this.generation || bytes.length > 256 * 1024) return;
+      if (generation !== this.generation || this.socket !== socket || bytes.length > 256 * 1024) return;
       let frame: any;
       try {
         frame = JSON.parse(bytes.toString("utf8"));
@@ -902,6 +949,12 @@ export class RemoteWorkspaceService {
       if (frame.type === "hello") {
         this.reconnectAttempts = 0;
         this.artifactServer=frame.artifactPreview===true;
+        this.queueServer = frame.remoteQueueV1 === true && typeof frame.connectionId === 'string'
+          && frame.identityVersion === this.account?.computer.identityVersion;
+        this.queueAuthority.reset();
+        this.unifiedQueue = this.queueServer && frame.unifiedQueueV1===true;
+        this.modelServer = this.queueServer && frame.remoteModelsV1 === true;
+        this.queueConnection = this.queueServer ? frame.connectionId : '';
         diagnostics.hello(frame.connectionId);
         this.epoch = String(frame.epoch);
         this.seq = 0;
@@ -913,6 +966,12 @@ export class RemoteWorkspaceService {
         this.retryConflictsOnPublish = false;
         this.lastError = "";
         void this.publish();
+      } else if (frame.type === 'queue.registered') {
+        if(this.unifiedQueue)this.queueAuthority.registered(frame);
+      } else if (frame.type === 'queue.saved') {
+        if(this.unifiedQueue)void this.queueAuthority.saved(frame).catch(()=>{this.lastError='QUEUE_OUTCOME_UNKNOWN';});
+      } else if (frame.type === 'queue.request' || frame.type === 'queue.preview' || frame.type === 'queue.detach') {
+        this.queueRequests = this.queueRequests.then(() => this.receiveQueueFrame(frame,generation)).catch(() => {});
       } else if (frame.type === 'run.saved') {
         const journal = this.journal, entry = journal?.get(String(frame.runId));
         if (journal && entry?.kind === 'run' && bindingScope({...entry,workspacePath:entry.path})===bindingScope(frame)) void journal.put({...entry,acked:true}).catch(()=>{});
@@ -956,12 +1015,15 @@ export class RemoteWorkspaceService {
           }).catch(() => {});
         }
       } else if (frame.type === "workspace.revoked") {
+        this.queueAuthority.invalidate(frame);
+        this.releaseQueueEdits();
         this.bindings = this.bindings.filter(
           (binding) => frame.directoryBinding ? binding.workspacePath !== frame.workspacePath : bindingScope(binding) !== bindingScope(frame),
         );
         void this.saveBindings();
       } else if (frame.type === "error") {
         const code = String(frame.code);
+        if (frame.workspacePath && ['STALE_TARGET','NOT_FOUND','RECEIVER_CONFLICT','FORBIDDEN'].includes(code))this.queueAuthority.invalidate(frame);
         this.lastError = code;
         if (code === 'RECEIVER_CONFLICT' && typeof frame.workspacePath === 'string') {
           const scope = bindingScope(frame);
@@ -987,8 +1049,13 @@ export class RemoteWorkspaceService {
     );
     socket.on("error", () => {});
     socket.on("close", () => {
-      if (generation !== this.generation) return;
+      if (generation !== this.generation || this.socket !== socket) return;
       this.epoch = "";
+      this.queueAuthority.reset();this.unifiedQueue=false;
+      this.queueConnection = '';
+      this.queueServer = false;
+      this.modelServer = false;
+      this.releaseQueueEdits();
       this.socket = undefined;
       this.scheduleReconnect(() => this.connect());
     });
@@ -1115,7 +1182,8 @@ export class RemoteWorkspaceService {
       const previous = this.bindings.find(b => b.workspacePath === grant.workspacePath && b.chatArea === area);
       const changed = previous && (previous.target !== target || previous.conversationId !== runtime.data.conversationId);
       const binding: Binding = { ...grant, chatArea: area, conversationId: runtime.data.conversationId, sessionId: runtime.data.cliSessionId,
-        target, targetVersion: previous ? previous.targetVersion + (changed ? 1 : 0) : 1, followLeft };
+        target, targetVersion: previous ? previous.targetVersion + (changed ? 1 : 0) : 1, followLeft,
+        queueGrant: previous?.queueGrant ?? randomUUID() };
       // Preserve the exact grant (including older optional fields) for a no-op confirmation.
       const unchanged = previous && !changed && previous.directoryBinding && previous.sessionId === binding.sessionId && !!previous.followLeft === followLeft && previous.artifactOptIn === binding.artifactOptIn;
       await this.ensure(unchanged ? previous : binding, false, changed && previous.directoryBinding ? previous : undefined);
@@ -1145,6 +1213,27 @@ export class RemoteWorkspaceService {
     }
   }
 
+  /** Reuse the existing transcript redaction inputs for on-demand desktop queue projections. */
+  private async projectionSecrets(a: Account): Promise<string[]> {
+    const secrets = [a.token, a.computer.credential];
+    for (const provider of this.manager.listProviders()) {
+      const configured = await this.manager.getProviderWithSecret(provider.id);
+      if (configured?.apiKey) secrets.push(configured.apiKey);
+      for (const { key: name, value } of configured?.customHeaders || []) {
+        if (typeof value === 'string' && !['content-type', 'accept', 'user-agent'].includes(name.toLowerCase())) secrets.push(value, value.replace(/^(?:Bearer|Basic)\s+/i, ''));
+      }
+    }
+    const imageService = getImageService();
+    if (imageService) {
+      const imageConfig = await imageService.config.read();
+      if (imageConfig.secretRef) {
+        const key = await this.context.secrets.get(imageConfig.secretRef);
+        if (key) secrets.push(key);
+      }
+    }
+    return secrets;
+  }
+
   /** Publish one current snapshot; durable result evidence remains in the journal until server acknowledgement. */
   private async publishLatest(): Promise<void> {
     const generation = this.generation;
@@ -1162,24 +1251,7 @@ export class RemoteWorkspaceService {
         )
           return;
         const a = account;
-        const secrets = [a.token, a.computer.credential];
-        for (const provider of this.manager.listProviders()) {
-          const configured = await this.manager.getProviderWithSecret(
-            provider.id,
-          );
-          if (configured?.apiKey) secrets.push(configured.apiKey);
-          for (const { key: name, value } of configured?.customHeaders || []) {
-            if (typeof value === 'string' && !['content-type', 'accept', 'user-agent'].includes(name.toLowerCase())) secrets.push(value, value.replace(/^(?:Bearer|Basic)\s+/i, ''));
-          }
-        }
-        const imageService = getImageService();
-        if (imageService) {
-          const imageConfig = await imageService.config.read();
-          if (imageConfig.secretRef) {
-            const key = await this.context.secrets.get(imageConfig.secretRef);
-            if (key) secrets.push(key);
-          }
-        }
+        const secrets = await this.projectionSecrets(a);
         if (generation !== this.generation || this.account !== account) return;
         await this.followDesktop(generation, account);
         if (generation !== this.generation || this.account !== account) return;
@@ -1195,6 +1267,10 @@ export class RemoteWorkspaceService {
           const running = !!same && (runtime.remoteBusy() || this.stopping.has(runtime) || !!runId);
           const ready = !!same && runtime.remoteReady() && vscode.workspace.isTrusted && !runtime.remotePreparing?.() && !this.restarting.has(runtime);
           const statusSeq = ++this.seq;
+          const requestId = this.unifiedQueue && same && binding.queueGrant && runtime.remoteQueueReady?.() && vscode.workspace.isTrusted
+            ? this.queueAuthority.probe({runtime,binding:this.queueBinding(a,binding),route:{computerId:a.computer.id,
+                workspacePath:binding.workspacePath,chatArea:binding.chatArea,conversationId:binding.chatArea ? binding.conversationId : undefined,
+                target:binding.target,targetVersion:binding.targetVersion,epoch:this.epoch}}) : undefined;
           this.send({
             type: "workspace.status",
             computerId: a.computer.id,
@@ -1204,7 +1280,7 @@ export class RemoteWorkspaceService {
             sessionId: binding.chatArea ? same ? runtime.data.cliSessionId : binding.sessionId : undefined,
             target: binding.target,
             targetVersion: binding.targetVersion,
-            seq: statusSeq,
+            seq: statusSeq,requestId,
             isRunning: running,
             inputImages: ready, maxInputImages: ready ? 5 : 0,
             artifactGrant:this.artifactServer && same && binding.directoryBinding && binding.artifactOptIn && vscode.workspace.isTrusted ? this.artifactScope(binding):undefined,
@@ -1219,6 +1295,8 @@ export class RemoteWorkspaceService {
             waitingApproval: !!same && runtime.remoteWaitingApproval(),
             toolNames: same && running ? (runtime.remoteToolNames?.() || []).filter(name => /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/.test(name) && !secrets.some(secret => secret.length >= 8 && name.includes(secret))).slice(-8) : [],
             ready,
+            remoteQueueV1: this.queueServer && !!binding.queueGrant && !!same && vscode.workspace.isTrusted && !!runtime.remoteQueueReady?.(),
+            queueVersion: this.queueServer && binding.queueGrant && same && vscode.workspace.isTrusted ? runtime.remoteQueueVersion?.() : undefined,
             canRestartCli: !!same && vscode.workspace.isTrusted && !!runtime.restartRemote && !running && !runtime.remotePreparing?.() && !runtime.remoteWaitingApproval() && !this.restarting.has(runtime),
           });
           if (conflict) {
@@ -1443,9 +1521,90 @@ export class RemoteWorkspaceService {
     this.send(result);
   }
 
+  /** Release abandoned edit leases without changing the saved body or implicitly resuming the queue. */
+  private releaseQueueEdits(prefix?: string): void {
+    for (const [key, edit] of this.queueEdits) {
+      if (prefix !== undefined && edit.prefix !== prefix) continue;
+      clearTimeout(edit.timer);
+      this.queueEdits.delete(key);
+      void edit.detach().catch(() => {});
+    }
+  }
+
+  /** Apply only authenticated controller intents for the exact currently bound runtime and machine generation. */
+  private async receiveQueueFrame(frame: any, generation: number): Promise<void> {
+    const account = this.account, epoch = this.epoch, connection = this.queueConnection;
+    const opaque = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_-]{16,80}$/.test(v);
+    if (!account || !this.queueServer || !epoch || !connection || this.generation !== generation
+      || frame.epoch !== epoch || frame.computerId !== account.computer.id || !opaque(frame.browserId)
+      || typeof frame.workspacePath !== 'string' || typeof frame.target !== 'string'
+      || !Number.isSafeInteger(frame.targetVersion)) return;
+    const scope = bindingScope(frame);
+    const prefix = hash(JSON.stringify([connection,frame.browserId,scope,frame.target,frame.targetVersion]));
+    if (frame.type === 'queue.detach') { this.releaseQueueEdits(prefix); return; }
+    if (!opaque(frame.requestId) || !opaque(frame.relayId) || !Number.isSafeInteger(frame.deadline) || frame.identityVersion !== account.computer.identityVersion) return;
+    const binding = this.bindings.find(b => bindingScope(b) === scope && b.target === frame.target && b.targetVersion === frame.targetVersion);
+    const runtime = binding && this.bindingRuntime(binding);
+    const transportCurrent = () => this.generation === generation && this.account === account && this.epoch === epoch
+      && this.queueConnection === connection && this.socket?.readyState === 1;
+    const liveGrant = () => transportCurrent() && !this.disposed && account.expiresAt > Date.now() && vscode.workspace.isTrusted
+      && !this.conflicts.has(scope) && !!binding?.queueGrant && !!runtime?.remoteQueueReady?.() && this.bindingRuntime(binding) === runtime
+      && runtime.data.cwd === binding.cwd && runtime.remoteTarget() === binding.target
+      && this.bindings.some(b => bindingScope(b) === scope && b.target === binding.target
+        && b.targetVersion === binding.targetVersion && b.cwd === binding.cwd && b.queueGrant === binding.queueGrant);
+    const current = () => liveGrant() && Date.now() <= frame.deadline;
+    const route = {computerId:frame.computerId,workspacePath:frame.workspacePath,chatArea:frame.chatArea,
+      conversationId:frame.conversationId,target:frame.target,targetVersion:frame.targetVersion,epoch};
+    let code = '', result: Record<string,unknown> | undefined, start: (()=>void) | undefined;
+    try {
+      if (!current() || !runtime?.receiveRemoteQueue) throw Error('STALE_TARGET');
+      const intent = parseRemoteQueueInput(frame.queue);
+      if ((intent.op === 'preview') !== (frame.type === 'queue.preview')) throw Error('INVALID_REQUEST');
+      const key = `${prefix}:${intent.itemId ?? ''}`;
+      const endEdit = () => {
+        const old = this.queueEdits.get(key);
+        if (old) clearTimeout(old.timer);
+        this.queueEdits.delete(key);
+      };
+      if (intent.op === 'begin' && this.queueEdits.size >= 128) throw Error('BUSY');
+      const grant = this.queueBinding(account,binding!);
+      const models = this.modelServer && binding?.directoryBinding === true && this.directoryQueueBinding(runtime)===grant
+        ? remoteModelPicker(this.manager,runtime,JSON.stringify([prefix,grant]),()=>this.projectionSecrets(account),
+            ()=>this.directoryQueueBinding(runtime)===grant && !this.stopping.has(runtime) && !this.restarting.has(runtime)
+              && !runtime.remoteBusy() && !runtime.remotePreparing?.() && !runtime.remoteWaitingApproval()) : undefined;
+      result = await runtime.receiveRemoteQueue(intent,{
+        models,unified:this.unifiedQueue,
+        account:hash(JSON.stringify([account.base,account.userId])),
+        binding:grant,
+        desktopSecrets:binding?.directoryBinding === true ? () => this.projectionSecrets(account) : undefined,
+        editor:`remote:${prefix}`,current,liveGrant,runAfterReply:fn => {start=fn;},endEdit,
+        sendPreview:bytes=>sendQueuePreview(account,frame.relayId,frame.deadline,bytes),
+        downloadImage:(ref,index) => downloadQueueImage(account,frame.relayId,ref,index,frame.deadline),
+        trackEdit:detach => {
+          if (!liveGrant()) { void detach().catch(() => {}); return; }
+          endEdit();
+          const timer = setTimeout(() => { endEdit(); void detach().catch(() => {}); },120000);
+          timer.unref(); this.queueEdits.set(key,{prefix,detach,timer});
+        }
+      });
+      if (!current()) { code = 'QUEUE_OUTCOME_UNKNOWN'; result = undefined; }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : '';
+      code = ['STALE_TARGET','QUEUE_CONFLICT','SUBMISSION_CONFLICT','NOT_FOUND','REVIEW_REQUIRED','INVALID_REQUEST',
+        'INVALID_TASK','QUEUE_COMMAND_UNSUPPORTED','INVALID_IMAGE','INPUT_IMAGE_UNAVAILABLE','BUSY','QUEUE_OFFLINE','QUEUE_TARGET_CHANGED'].includes(detail) ? detail : 'QUEUE_OUTCOME_UNKNOWN';
+    }
+    try {
+      if (frame.type === 'queue.preview') {
+        if (code && transportCurrent()) await sendQueuePreview(account,frame.relayId,frame.deadline).catch(()=>{});
+        return;
+      }
+      if (transportCurrent()) this.send({type:'queue.reply',...route,browserId:frame.browserId,requestId:frame.requestId,relayId:frame.relayId,code,queue:result});
+    } finally { start?.(); }
+  }
+
   /** Use the local send/stop button for modern runtimes; legacy runtimes only expose the broad busy flag. */
   private composerBlocked(runtime: RemoteRuntime): boolean {
-    return this.stopping.has(runtime) || this.restarting.has(runtime) || !!runtime.remotePreparing?.() || (runtime.remoteRunID ? !!runtime.remoteRunID() : runtime.remoteBusy());
+    return !!runtime.remoteQueuePending?.() || this.stopping.has(runtime) || this.restarting.has(runtime) || !!runtime.remotePreparing?.() || (runtime.remoteRunID ? !!runtime.remoteRunID() : runtime.remoteBusy());
   }
 
   /** Persist and deduplicate remote messages, checking only the selected conversation before delivery. */
@@ -1655,9 +1814,14 @@ export class RemoteWorkspaceService {
     this.ownershipRead = undefined;
     this.retryConflictsOnPublish = false;
     this.conflicts.clear();
+    this.queueAuthority.reset();this.unifiedQueue=false;
     this.artifactServer=false;
+    this.queueServer = false;
+    this.modelServer = false;
+    this.queueConnection = '';
     this.generation++;
     this.epoch = "";
+    this.releaseQueueEdits();
     if (this.timer) clearInterval(this.timer);
     if (this.debounce) clearTimeout(this.debounce);
     this.debounce = undefined;

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { ChatMessage, ChatSegment } from '../../chat/protocol';
 import { installVscodeStub } from '../../chat/__tests__/testUtils/vscodeStub';
+import { createChatParserState, parseChunk, flushParser } from '../../chat/parser/chatParser';
 import { assistantTranscript, toolTranscriptFingerprint } from '../toolTranscript';
 installVscodeStub({ values: {} });
 const { visibleRecords } = require('../service') as typeof import('../service');
@@ -16,6 +17,40 @@ function assistant(segments: ChatSegment[], pending = false): ChatMessage {
     return { id: 'assistant', role: 'assistant', segments, createdAt: 2, pending, remoteCommandId: 'command' };
 }
 const user: ChatMessage = { id: 'user', role: 'user', segments: [], text: 'question', createdAt: 1 };
+
+/** Use the actual CLI parser: it separates fences before the transcript sees the completed reply. */
+test('completed code survives the live parser and bounded remote projection without exporting hidden segments', () => {
+    const parsed = parseChunk(createChatParserState(), { text: '## Demo\n\n```ts\n  const value = "fixture-secret";\n```\n\n**Done**' });
+    const segments = [...parsed.segments, ...flushParser(parsed.state)];
+    assert.ok(segments.some(s => s.kind === 'code'));
+    const msg = assistant([
+        { kind:'code', text:'PRIVATE_INTERMEDIATE' }, call('read'),
+        { kind:'code', text:'PRIVATE_REASONING', thinking:{ text:'PRIVATE_REASONING', complete:true } },
+        { kind:'fileRef', filePath:'PRIVATE_PATH' }, ...segments
+    ]);
+    const records = visibleRecords([msg], undefined, ['fixture-secret']);
+    assert.deepEqual(records.map(r => r.role), ['tool','assistant']);
+    assert.match(records[1].text, /## Demo[\s\S]*```ts\n  const value = "\[REDACTED\]";\n```[\s\S]*\*\*Done\*\*/);
+    assert.doesNotMatch(JSON.stringify(records), /PRIVATE|fixture-secret/);
+    assert.deepEqual(visibleRecords([assistant(segments, true)]), []);
+});
+
+/** A trailing line without a newline is emitted by flushParser and must stay inside its table. */
+test('remote Markdown keeps a flushed last table row adjacent to its separator', () => {
+    const text = '| Item | Value |\n| --- | ---: |\n| Total | 42 |';
+    const parsed = parseChunk(createChatParserState(), { text });
+    const [record] = visibleRecords([assistant([...parsed.segments, ...flushParser(parsed.state)])]);
+    assert.equal(record.text, text);
+});
+
+/** Embedded ticks must not close the outer block. Code-only answers keep their original message identity. */
+test('code-only answers preserve fences, identity and truncation metadata', () => {
+    const [row] = visibleRecords([assistant([{ kind:'code', language:'md', text:'```js\nconst n = 1;\n```\n' }])]);
+    assert.equal(row.id,'assistant');
+    assert.equal(row.text,'````md\n```js\nconst n = 1;\n```\n````');
+    const [large] = visibleRecords([assistant([{ kind:'code', text:'x'.repeat(17000) }])]);
+    assert.ok(large.truncated && large.text.length <= 16000);
+});
 
 test('tools sit between prose in the same transcript rather than in an aggregated footer', () => {
     const message = assistant([{ kind: 'markdown', text: 'Before' }, call('one'), { kind: 'markdown', text: 'Between' }, call('two', 'Bash'), { kind: 'markdown', text: 'After' }]);

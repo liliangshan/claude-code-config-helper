@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import type { ChatMessage, ChatSegment } from '../chat/protocol';
 import type { RequestUsageSummary } from '../relay/requestUsage';
 import { publicProse } from './publicProse';
+import { fencedAnswerCode } from './finalReply';
 import { safeToolResult } from './toolResult';
 import { transcriptToolPaths } from './toolPaths';
 
@@ -81,11 +82,18 @@ export function assistantTranscript(message: ChatMessage, secrets: string[] = []
     const calls = new Map<string, ChatSegment[]>();
     const requests = new Map<ToolTranscriptRecord, string>();
     const usage = new Map<string, RequestUsageSummary>();
+    // Only restore parser-separated code from the completed answer, never an intermediate tool step.
+    let answerStart = message.segments.length;
+    if (!message.pending) {
+        while (answerStart > 0 && message.segments[answerStart - 1].kind !== 'tool') answerStart--;
+    }
     let text: string[] = [], textStart = 0, textRequest = '';
     const metadata = { createdAt: message.createdAt, ...(message.remoteCommandId ? { commandId: message.remoteCommandId } : {}) };
     /** Commit only bounded public prose preceding an actual call or a completed message. */
     const flushText = () => {
-        const value = text.join('\n');
+        // A parser flush can put the last table row in a separate segment. Never add a blank
+        // line if the preceding chunk already carried its line ending.
+        const value = text.map((part, i) => i && !text[i - 1].endsWith('\n') ? '\n' + part : part).join('');
         if (value) {
             const row: ToolTranscriptRecord = { ...metadata, id: recordId(message, 'text', textStart), role: 'assistant', ...publicProse(value, secrets) };
             records.push(row); requests.set(row, textRequest);
@@ -103,10 +111,12 @@ export function assistantTranscript(message: ChatMessage, secrets: string[] = []
             flushText(); seen.set(id, records.length); calls.set(id, [segment]);
             const row: ToolTranscriptRecord = { ...metadata, id, role: 'tool', toolName: name, text: '', truncated: false };
             records.push(row); requests.set(row, request);
-        } else if (segment.kind === 'markdown' && !segment.thinking && !/^>\s*💭/.test(segment.text || '') && segment.text) {
+        } else if ((segment.kind === 'markdown' || (segment.kind === 'code' && index >= answerStart))
+            && !segment.thinking && !/^>\s*💭/.test(segment.text || '') && segment.text) {
             if (text.length && textRequest !== request) flushText();
             if (!text.length) { textStart = index; textRequest = request; }
-            text.push(segment.text);
+            // The enclosing row still goes through publicProse before either size limit is applied.
+            text.push(segment.kind === 'code' ? fencedAnswerCode(segment) : segment.text);
         }
     }
     if (!message.pending) flushText();

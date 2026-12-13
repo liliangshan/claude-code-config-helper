@@ -52,17 +52,17 @@ test('sidebar send waits for the matching CLI receipt and never clears interveni
     class TextArea { value = 'fixture'; }
     const input = new TextArea(), file = {path:'fixture.png',source:'manual'};
     const state = {attachments:[file],chatRunning:false,backendRunning:false};
-    const frames: {submissionId:string}[] = [];
-    const vm = { composerEl:input, HTMLTextAreaElement:TextArea, composerState:state,
+    const frames: {submissionId:string;queueId:string;draftRevision:number}[] = [];
+    const vm = { desktopQueueView:true, editorConversationId:undefined, queuePanel:{state:{queueId:"q"}}, composerEl:input, HTMLTextAreaElement:TextArea, composerState:state,
         document:{body:{classList:{contains:()=>true}}}, crypto:{randomUUID:()=>String(frames.length+1)},
-        post:(message:{submissionId:string})=>frames.push(message),setChatRunning:(v:boolean)=>{state.chatRunning=v;},renderAttachments(){}, autoResizeComposer(){} };
+        post:(message:typeof frames[number])=>frames.push(message),updateComposerAction(){},renderAttachments(){}, autoResizeComposer(){} };
     const harness = runInNewContext('let pendingSidebarSend, composerRevision=0, scrollAfterNextPendingAssistant=false;'+extract('settleSidebarSend')+extract('sendComposerText')+
         '\n({send:sendComposerText, receipt:settleSidebarSend, edit:()=>composerRevision++});',vm);
     harness.send(); harness.send(); assert.equal(frames.length,1); assert.equal(input.value,'fixture');
     harness.receipt({submissionId:'stale',accepted:true}); assert.equal(input.value,'fixture');
-    harness.receipt({submissionId:'1',accepted:false}); assert.equal(input.value,'fixture'); assert.equal(state.attachments[0],file); assert.equal(state.chatRunning,false);
-    harness.send(); harness.edit(); input.value='new draft'; harness.receipt({submissionId:'2',accepted:true}); assert.equal(input.value,'new draft');
-    state.chatRunning=false; harness.send(); harness.receipt({submissionId:'3',accepted:true}); assert.equal(input.value,''); assert.equal(state.attachments.length,0);
+    harness.receipt({...frames[0],accepted:false}); assert.equal(input.value,'fixture'); assert.equal(state.attachments[0],file); assert.equal(state.chatRunning,false);
+    harness.send(); harness.edit(); input.value='new draft'; harness.receipt({...frames[1],accepted:true}); assert.equal(input.value,'new draft');
+    state.chatRunning=false; harness.send(); harness.receipt({...frames[2],accepted:true}); assert.equal(input.value,''); assert.equal(state.attachments.length,0);
 });
 
 /** A batched patch may arrive on either side of the end of a turn; bubble state never overrules host state. */

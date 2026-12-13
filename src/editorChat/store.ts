@@ -15,7 +15,7 @@ export interface EditorSettings {
 /** Durable conversation, distinct from a panel instance and CLI process generation. */
 export interface EditorConversation {
     version: 1; conversationId: string; cwd: string; title: string; createdAt: number; updatedAt: number;
-    revision: number; cliSessionId?: string; cliConfigDir?: string; remoteTargetEpoch?: string; settings: EditorSettings;
+    revision: number; queueGeneration?:string; historyQueueGenerations?:Record<string,string>; cliSessionId?: string; cliConfigDir?: string; remoteTargetEpoch?: string; settings: EditorSettings;
     messages: ChatMessage[]; draft?: { text: string; attachments: ChatComposerAttachment[] };
     lastRunState: 'idle' | 'running' | 'interrupted' | 'closed';
 }
@@ -116,9 +116,12 @@ export class EditorConversationStore {
                 if (previous.revision >= revision) throw new Error('Conversation revision conflict');
             } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
             const file = path.join(this.directory, `${randomUUID()}.tmp`);
+            // Only remove a temporary file created by this owner, including after a short write or failed sync.
             const handle = await fs.open(file, 'wx', 0o600);
-            try { await handle.writeFile(serialized); await handle.sync(); } finally { await handle.close(); }
-            try { await fs.rename(file, path.join(this.directory, 'meta.json')); } finally { await fs.rm(file, { force: true }); }
+            try {
+                try { await handle.writeFile(serialized); await handle.sync(); } finally { await handle.close(); }
+                await fs.rename(file, target);
+            } finally { await fs.rm(file, { force: true }).catch(() => {}); }
         });
         this.queue = operation.catch(() => {}); return operation;
     }

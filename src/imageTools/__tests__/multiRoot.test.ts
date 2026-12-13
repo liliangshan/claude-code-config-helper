@@ -68,7 +68,13 @@ test('R22 restore keeps only the exact open directory and scheme/authority for t
         internal.account={base:'https://example.invalid',userId:'fixture',computer:{id:'A'}};
         const saved={cwd,workspacePath:uri(cwd,'device-A').toString(),conversationId:'main',chatArea:'main',target:'main:fixture'};
         await ctx.workspaceState.update('remoteWorkspace.bindings.v1',{[internal.accountScope()]:[saved,{...saved,workspacePath:uri(cwd,'device-B').toString()},{...saved,workspacePath:uri(cwd).toString()}]});
-        await internal.restoreBindings(); assert.deepEqual(internal.bindings,[saved]);
+        await internal.restoreBindings();
+        assert.equal(internal.bindings.length,1);
+        const {queueGrant,...rest}=internal.bindings[0];
+        assert.deepEqual(rest,saved);
+        assert.match(queueGrant,/^[a-f0-9-]{36}$/);
+        await internal.restoreBindings();
+        assert.deepEqual(internal.bindings,[{...saved,queueGrant}]);
     } finally {await service.close();}
 });
 

@@ -9,6 +9,8 @@
  * 仍留在 extension.ts 的函数通过 {@link configureWebviewMessages} 注入，
  * 避免反向 import 造成循环依赖。
  */
+import { receiveMainQueue, beginQueueSwitch, stopMainQueue, withMainQueueStop, ownsMainQueueItem } from '../chatQueue/mainHost';
+import type { QueueRequest } from '../chatQueue/protocol';
 import { requestRecoveryController, postRecoveryState } from './selfHealing';
 import * as vscode from 'vscode';
 import * as path from 'path';
@@ -134,14 +136,14 @@ export async function switchChatRoute(route: ChatRoute, reason: string): Promise
 
 /** Stop the exact confirmed remote turn, cancelling local recovery/continuation before stopping its CLI. */
 export async function stopMainFromRemote(stillCurrent: () => boolean): Promise<void> {
-    const { interruptMainRemote } = await import('../remoteWorkspace/mainRuntime');
-    await stopMainCliTurn(stillCurrent, () => {
+    if (!stillCurrent()) throw new Error('STALE_TARGET');
+    await withMainQueueStop(() => stopMainCliTurn(stillCurrent, () => {
         chatCliCancelState.requested = true;
         requireDeps().clearHttpExpectation('remote_stop');
         requireDeps().cancelPendingResend('remote_stop');
         requireDeps().cancelAutoContinue('remote_stop');
         getTokenBudgetServiceRef()?.releaseCliCompactions(currentChatCliSessionIdSync(), 'remote stop');
-    }, () => interruptMainRemote(true));
+    }, () => interruptMainRemote('stopped')));
 }
 
 const pendingLocalSends = new Set<AbortController>();
@@ -169,9 +171,17 @@ async function dispatchLocalSend(message: Extract<WebviewToExtension, { type: 'u
 
 /** Serialize sends behind history switches; cancellation, tool replies and navigation remain immediate. */
 export async function handleChatWebviewMessage(message: WebviewToExtension): Promise<void> {
+    if (message.type.startsWith('queue/')) return receiveMainQueue(message as QueueRequest);
+    const endSwitch = ['session/clear','session/resume','user/resend'].includes(message.type) ? beginQueueSwitch() : undefined;
     // A cancelled queued submission must never reach stdin after a long prepare/compaction wait.
     if (message.type === 'user/cancel') {
+        const runId = mainComposerRunID(), target = mainRemoteRuntime.remoteTarget();
+        if (message.queueItemId !== undefined && (!runId || !ownsMainQueueItem(message.queueItemId))) return;
         for (const controller of pendingLocalSends) controller.abort();
+        // Capture the clicked turn before any await. A delayed stop may never select its successor.
+        if (runId) return mainRemoteRuntime.stopRemote!(() => mainComposerRunID() === runId && mainRemoteRuntime.remoteTarget() === target);
+        await stopMainQueue().catch(() => {});
+        if (mainComposerRunID() || mainRemoteRuntime.remoteTarget() !== target) return;
     }
     if (message.type === 'session/clear' || message.type === 'session/resume') {
         (await import('../remoteWorkspace/officeDialog')).cancelOfficeDialog('main');
@@ -199,7 +209,7 @@ export async function handleChatWebviewMessage(message: WebviewToExtension): Pro
     if (controller) pendingLocalSends.add(controller);
     const run = orderedMessageQueue.then(() => message.type === 'user/send' && controller
         ? dispatchLocalSend(message, controller.signal) : dispatchChatWebviewMessage(message))
-        .finally(() => { if (controller) pendingLocalSends.delete(controller); });
+        .finally(async () => { if (controller) pendingLocalSends.delete(controller); if (endSwitch) await endSwitch(); });
     // 单条消息失败只交给对应调用方，队列继续服务后续消息。
     orderedMessageQueue = run.catch(() => undefined);
     return run;
@@ -231,6 +241,7 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
             const titleCwd = getChatCliConfigService()?.getConfig().cwd;
             const titleSessionId = routes.normal.sessionId || (titleCwd ? await getChatCliSessionStore()?.readSessionId(titleCwd, 'normal') : '');
             if (titleCwd && titleSessionId) await pushSessionTitleToWebview(titleCwd, titleSessionId);
+            if (getChatViewHost()?.getRemoteOfficeTarget?.()) await receiveMainQueue({type:'queue/read'});
             await postRecoveryState();
             await postChatModelOptions();
             await postChatTaskFlowModelOptions();
@@ -330,14 +341,9 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
             await handleModelsApplyPair(message.normal, message.taskFlow, message.compaction);
             return;
         case 'user/cancel': {
-            const runId = mainComposerRunID();
-            if (runId) {
-                const target = mainRemoteRuntime.remoteTarget();
-                await mainRemoteRuntime.stopRemote!(() => mainComposerRunID() === runId && mainRemoteRuntime.remoteTarget() === target);
-                return;
-            }
-            // Before the CLI admits the turn, retain the existing local cancellation fallback.
-            (await import('../remoteWorkspace/mainRuntime')).interruptMainRemote(false, true);
+            // Only the pre-admission fallback reaches here. Never retarget a newer turn.
+            if (mainComposerRunID()) return;
+            interruptMainRemote(false, true);
             chatCliCancelState.requested = true;
             requireDeps().clearHttpExpectation('user_cancel');
             requireDeps().cancelPendingResend('user_cancel');

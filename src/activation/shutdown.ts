@@ -58,6 +58,7 @@ export async function closeRouteProcesses(): Promise<void> {
  * @returns 全部释放动作完成后 resolve。
  */
 export async function shutdownExtension(): Promise<void> {
+    await (await import('../chatQueue/mainHost')).closeMainQueue().catch(() => Logger.warn('本地任务队列关闭未完成。'));
     await shutdownRemoteWorkspace().catch(() => Logger.warn('Remote workspace shutdown could not finish.'));
     await shutdownImages().catch(() => Logger.warn('Image task shutdown could not finish.'));
     await shutdownEditorChat().catch(error => Logger.warn(`Editor chat shutdown: ${String(error)}`));

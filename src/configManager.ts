@@ -547,6 +547,22 @@ export class ConfigManager implements vscode.Disposable {
         });
     }
 
+    /** Save a phone-selected normal model to this workspace only. Never update the global fallback.
+     * The host validates the current owner and picker again after any queued catalog changes. */
+    public setWorkspaceChatModel(selection: CurrentModelSelection, check: () => void): Promise<void> {
+        return this.catalogWrite(async () => {
+            const config = vscode.workspace.getConfiguration(CCAI_NAMESPACE);
+            const provider = this.getProvider(selection.providerId);
+            const model = provider?.models.find(m => m.modelId === selection.modelId);
+            if (!vscode.workspace.workspaceFolders?.length || !vscode.workspace.isTrusted || !provider || !model
+                || provider.enabled === false || model.enabled === false || model.isUserSelectable === false
+                || config.inspect(CHAT_CURRENT_MODEL_KEY)?.workspaceFolderValue != null) throw Error('STALE_TARGET');
+            check();
+            await config.update(CHAT_CURRENT_MODEL_KEY, {providerId:selection.providerId,modelId:selection.modelId}, vscode.ConfigurationTarget.Workspace);
+            this.changeEmitter.fire();
+        });
+    }
+
     /** Write the selection within an admitted catalog operation, without queuing a nested write. */
     private async writeCurrentModel(selection: CurrentModelSelection | null): Promise<void> {
         const normalized = this.normalizeCurrentModelSelection(selection);

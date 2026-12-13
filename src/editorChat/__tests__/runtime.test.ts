@@ -39,6 +39,62 @@ test('left user messages render before slow CLI startup and are not delayed by p
     } finally { ensure.mock.restore(); await runtime.close(); await fs.rm(cwd, { recursive: true, force: true }); }
 });
 
+/** A disabled saved model must not write stdin, erase the conversation, or replay work when repaired. */
+test('left queue keeps failed text and history when its saved model is disabled', { timeout: 12000 }, async t => {
+    const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'editor-left-disabled-model-'));
+    const executable = path.join(cwd, 'cli');
+    const extension = require('../../runtime') as typeof import('../../runtime');
+    const oldContext = extension.getExtensionContext();
+    extension.setExtensionContext({ storageUri: {fsPath: cwd, toString: () => cwd}, workspaceState: {get: () => undefined, update: async () => {}} } as never);
+    let runtime: InstanceType<typeof EditorChatRuntime> | undefined;
+    try {
+        await fs.copyFile(path.resolve(__dirname, '../../../fixtures/editor-chat-cli.cjs'), executable);
+        await fs.chmod(executable, 0o700);
+        t.mock.method(ChatCliConfigService.prototype, 'getConfig', () => ({enabled:true, cliPath:executable, cwd, cliArgs:[], cliEnv:{CLAUDE_CONFIG_DIR:path.join(cwd,'config')}, transport:'streamJsonStdio' as const}));
+        const disabled = {modelId:'disabled', enabled:false}, valid = {modelId:'valid', enabled:true};
+        const provider = {id:'p', name:'Offline fixture', enabled:true, models:[disabled,valid]};
+        const manager = {getProvider:()=>provider, getProviderModel:(_p:string,id:string)=>provider.models.find(m=>m.modelId===id),
+            isModelEnabled:(m?:typeof valid)=>!!m && m.enabled, listProviders:()=>[provider], getGlobalSystemPrompt:()=>'',
+            getWorkspaceSystemPrompt:()=>'', getResolvedUiLanguage:()=> 'zh-cn'} as unknown as import('../../configManager').ConfigManager;
+        const messages: EditorConversation['messages'] = [{id:'original', role:'assistant', createdAt:1, segments:[{kind:'markdown',text:'Original reply'}]}];
+        const original = structuredClone(messages[0]);
+        const value: EditorConversation = { version:1, conversationId:randomUUID(), cwd, title:'Fixture', revision:0, createdAt:1, updatedAt:1, messages, lastRunState:'idle',
+            settings:{normalModel:'p/disabled',taskFlowModel:'',compactionModel:'',reasoningEffort:'auto',permissionMode:'acceptEdits',subagentsEnabled:false,autoCompactEnabled:false,codePreviewEnabled:false,cacheTtl:'default'} };
+        const store = new EditorConversationStore(cwd, value.conversationId);
+        await store.acquire(); await store.save(value);
+        const frames:any[] = [], left = {webview:{postMessage:async (e:any)=>{frames.push(e.message);return true;}}};
+        const r = runtime = new EditorChatRuntime(value, store, left, manager, async()=>{}, async()=>{});
+        r.attachPresentation('left:fixture',left);
+        await r.ready(false,'left:fixture');
+        const state = () => frames.filter(m=>m.type==='queue/snapshot').at(-1)?.snapshot;
+        const queueId = state().queueId;
+        const submit = (id:string,text:string) => r.receive({type:'queue/submit',queueId,submissionId:id,draftRevision:1,text},'left:fixture');
+        frames.length=0;
+        await submit('failed','Keep this unsent task');
+        assert.equal(state().paused,'failed');
+        assert.equal(state().items[0].state,'failed'); assert.equal(state().items[0].text,'Keep this unsent task');
+        assert.equal(state().queueId,queueId);
+        assert.equal(frames.filter(m=>m.type==='toast').length,1);
+        assert.match(frames.find(m=>m.type==='toast').text,/已禁用.*普通/);
+        assert.ok(!frames.some(m=>['session/init','message/append','message/patch'].includes(m.type)));
+        assert.deepEqual(value.messages,[original]); assert.deepEqual((await store.load()).messages,[original]);
+        assert.equal((r as any).cli,undefined);
+        await r.receive({type:'model/select',providerId:'p',modelId:'valid'},'left:fixture');
+        assert.equal(value.settings.normalModel,'p/valid');
+        assert.deepEqual(value.messages,[original]); assert.equal(state().paused,'failed');
+        await r.receive({type:'queue/resume',queueId,version:state().version},'left:fixture');
+        await submit('new','Explicit new task');
+        const end=Date.now()+4000;
+        while (Date.now()<end && !value.messages.some(m=>m.segments.some(s=>s.text==='Reply Explicit new task'))) await new Promise(resolve=>setTimeout(resolve,10));
+        assert.deepEqual(value.messages.filter(m=>m.role==='user').map(m=>m.text),['Explicit new task']);
+        assert.ok(value.messages.some(m=>m.segments.some(s=>s.text==='Reply Explicit new task')));
+        assert.deepEqual(value.messages[0],original);
+        assert.ok(state().items.some((i:any)=>i.state==='failed'&&i.text==='Keep this unsent task'));
+    } finally {
+        try { await runtime?.close(); } finally { extension.setExtensionContext(oldContext); await fs.rm(cwd,{recursive:true,force:true}); }
+    }
+});
+
 /** An already-open independent conversation must reflect model toggles without saving settings or starting its CLI. */
 test('open independent model pickers follow the provider catalog and reject stale selections', async t => {
     const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'editor-model-catalog-'));

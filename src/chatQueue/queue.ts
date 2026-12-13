@@ -1,0 +1,661 @@
+/** @file Single-writer desktop queue. Only the runtime adapter supplies readiness, stdin and terminal evidence. */
+import { randomUUID } from 'node:crypto';
+import { Binding, Dispatch, nonempty, Outcome, PauseReason, QueueIdentity, QueueItem, queueKey, QueueSnapshot, RemoteQueueOwner, SubmissionReceipt } from './model';
+import { QueueStore } from './store';
+import { QueueAttachmentError, type QueueAttachmentInput } from './attachments';
+import type { ChatComposerAttachment } from '../chat/protocol';
+import type { QueueEvent } from './model';
+import { safeMailReply } from '../remoteWorkspace/mailReply';
+
+/** Only a user stop confirmed by the owning runtime may advance like success. Its receipt is still cancelled. */
+export type Completion = Outcome | 'stopped';
+
+/** A live legacy send may release exactly the work queued behind its own verified result. */
+export class LegacyTurn {
+    private resolve!: (outcome: Completion) => void;
+    readonly result = new Promise<Completion>(resolve => { this.resolve = resolve; });
+    /** Promise settlement is one-shot, including cancellations and lost results. */
+    finish(outcome: Completion): void { this.resolve(outcome); }
+}
+
+type Gate = {
+    predecessor?: () => LegacyTurn | undefined; changed?: () => void; isCurrent: () => boolean; canWrite: () => boolean;
+    /** A live stop blocks physical sends without turning newly submitted work into an orphan. */
+    stopping?: () => boolean;
+    canReview?: () => boolean; desktopBinding?: () => string | undefined;
+    canDispatchRemote?: (owner: Pick<RemoteQueueOwner,'binding'>) => boolean;
+    confirmRemote?:(binding:string)=>Promise<void>;
+    committed?:(queue:ChatQueue,event:Omit<QueueEvent,'binding'>)=>void;
+    finalReply?:()=>string;
+};
+/** A remote review addresses the original dispatch, even after a restart without a live process. */
+interface RemoteReview {
+    itemId:string; revision:number; version:number; executionId:string; binding?:string; hold:boolean; current:()=>boolean;
+}
+type RemoteImages = { prepareImages?: () => Promise<readonly QueueAttachmentInput[]> };
+type RemoteMutation = RemoteImages & { owner: RemoteQueueOwner; current: () => boolean };
+type RemoteEdit = RemoteImages & {
+    binding: string; current: () => boolean;
+    /** Capture the original text only inside a successful, revision-checked desktop edit acquisition. */
+    beginDesktop?: (text: string) => Promise<void>;
+};
+type Submission = { receipt: SubmissionReceipt; dispatch?: Dispatch };
+type Change<T> = { changed: boolean; value: T; collect?: boolean; internal?:boolean };
+
+/** Pass a detached input manifest; runtime callers cannot modify the committed revision. */
+function frozenDispatch(s: QueueSnapshot, item: QueueItem): Dispatch {
+    return {queueId:s.queueId, executionId:item.execution!.id, itemId:item.itemId, revision:item.revision, text:item.text!,
+        ...(item.attachments ? {attachments:structuredClone(item.attachments)} : {})};
+}
+
+/** Freeze the revision once; a receipt or subsequent snapshot is never itself permission to write. */
+function bind(s: QueueSnapshot, item: QueueItem): Dispatch {
+    item.execution = {id:randomUUID(), stage:'claimed'};
+    item.state = 'dispatching';
+    s.activeItemId = item.itemId;
+    return frozenDispatch(s, item);
+}
+
+/** Keep both body and resource references for a known-unwritten corrupt attachment failure. */
+function failAttachment(s: QueueSnapshot, item: QueueItem): void {
+    item.state = 'failed'; item.failureReason = 'attachment-unavailable';
+    s.activeItemId = null; s.pausedReason = 'failed';
+}
+
+/** Match terminal evidence to this generation and its one active execution, never the latest visible message. */
+function active(s: QueueSnapshot, ref: Binding): QueueItem | undefined {
+    if (ref.queueId !== s.queueId) return undefined;
+    return s.items.find(i => i.itemId === s.activeItemId && i.execution?.id === ref.executionId);
+}
+
+/** Release a known-unwritten claim; a possibly invoked stdin write must never use this transition. */
+function unclaim(s: QueueSnapshot, item: QueueItem): void {
+    if (item.directOnly) { item.state = 'cancelled'; delete item.text; s.activeItemId = null; return; }
+    item.state = 'waiting'; item.revision++;
+    delete item.execution;
+    s.activeItemId = null;
+}
+
+/** Capture a single logical transition, including preparation failures and recovery after host death.
+ * Never derive an event from a later idle heartbeat, an edit or an old historical row. */
+function recordResult(s:QueueSnapshot, item:QueueItem, reply?:()=>string):Omit<QueueEvent,'binding'>|undefined {
+    if(!item.execution || !['succeeded','failed','cancelled','unknown'].includes(item.state))return;
+    const status=item.state as Outcome;
+    const event={itemId:item.itemId,executionId:item.execution.id,status,occurredAt:Date.now()};
+    const binding=item.remote?.binding ?? item.desktopBinding;
+    if(binding){
+        const saved:QueueEvent={...event,binding};
+        if(reply && item.execution.stage==='written' && (status==='succeeded'||status==='failed')){
+            try {const safe=safeMailReply(reply());if(safe.text){saved.result=safe.text;saved.truncated=safe.truncated;}}
+            catch { /* Optional prose must never prevent a terminal checkpoint. */ }
+        }
+        (s.pendingResults??=[]).push(saved);
+    }
+    return event;
+}
+
+/** Host-owned FIFO for one immutable conversation identity. All state changes commit before resolving. */
+export class ChatQueue {
+    private serial: Promise<void> = Promise.resolve();
+    private closing?: Promise<void>;
+    private faulted = false;
+    private pendingPauses = 0;
+    private pendingSubmissions = 0;
+    /** Reserve legacy direct-send admission while a new workspace model is being committed. */
+    private pendingModelChanges = 0;
+    private invoked?: string;
+    private predecessor?: LegacyTurn;
+
+    /** The disk marker remains conservative on crashes; never clear manual, stopped or replaced holds. */
+    private follow(turn: LegacyTurn): void {
+        this.predecessor = turn;
+        void turn.result.then(outcome => this.change(s => {
+            if (this.predecessor !== turn || !this.gate.isCurrent() || this.closing) return {changed:false,value:false};
+            this.predecessor = undefined;
+            if (s.pausedReason !== 'untracked' || outcome === 'unknown') return {changed:false,value:false};
+            s.pausedReason = outcome === 'succeeded' || outcome === 'stopped' ? null : outcome;
+            return {changed:true,value:true};
+        })).then(changed => { if (changed) this.gate.changed?.(); }).catch(() => { /* Closed or faulted: retain the on-disk hold. */ });
+    }
+    /** Instantiate only after establishing the writer lease and validating the checkpoint. */
+    private constructor(private readonly store: QueueStore, private state: QueueSnapshot, private readonly gate: Gate) {}
+
+    /** Open under the host's private storage. Recovery never interprets a missing runtime as success. */
+    public static async open(privateStorage: string, identity: QueueIdentity, gate: Gate): Promise<ChatQueue> {
+        const store = new QueueStore(privateStorage, queueKey(identity));
+        await store.acquire();
+        try {
+            const s = await store.read();
+            const recovered:Omit<QueueEvent,'binding'>[]=[];
+            const live = s.items.some(i => ['waiting','editing','dispatching','running','unknown'].includes(i.state) && (i.state !== 'unknown' || s.activeItemId === i.itemId));
+            // Older checkpoints may contain a late verified result with an orphaned review marker.
+            const orphanedReview=s.pausedReason==='unknown' && !s.activeItemId;
+            if (live || orphanedReview) {
+                if(orphanedReview)s.pausedReason='manual';
+                for (const i of s.items) {
+                    if (i.state === 'editing') { i.state = 'waiting'; i.revision++; delete i.editor; }
+                    if (i.state === 'dispatching' || i.state === 'running') {
+                        i.state = 'unknown';
+                        const event=recordResult(s,i);
+                        if(event)recovered.push(event);
+                    }
+                }
+                s.pausedReason = s.activeItemId ? 'unknown' : s.pausedReason ?? 'restarted';
+                s.queueVersion++;
+                await store.save(s);
+            }
+            // Sweep only after reading/validating a committed checkpoint. Corrupt checkpoints keep their resources.
+            await store.collect(s).catch(() => {});
+            const queue=new ChatQueue(store, s, gate);
+            // Notify only on the first durable transition, never again when reopening an existing unknown.
+            for(const event of recovered){
+                try { gate.committed?.(queue,event); } catch { /* A view failure cannot undo recovery. */ }
+            }
+            return queue;
+        } catch (error) { await store.release(); throw error; }
+    }
+
+    /** Give views an isolated copy of the last committed version, including submission receipts. */
+    public snapshot(): QueueSnapshot { return structuredClone(this.state); }
+    /** Expose the committed version without cloning the checkpoint for a status heartbeat. */
+    public get version(): number { return this.state.queueVersion; }
+
+    /** Read only the oldest event authorized by this exact binding. */
+    public nextResult(binding:string):QueueEvent|undefined {
+        if(this.closing || this.faulted || !this.gate.isCurrent())return;
+        return structuredClone(this.state.pendingResults?.find(e=>e.binding===binding));
+    }
+    /** Return the opaque queue identity without projecting task bodies. */
+    public get id():string {return this.state.queueId;}
+    /** Silent metadata-only commit: an ACK must not invalidate a user's pending pause/edit click. */
+    public ackResult(event:QueueEvent):Promise<void> {
+        return this.change(s=>{
+            const pending=s.pendingResults;
+            const index=pending?.findIndex(e=>e.itemId===event.itemId && e.executionId===event.executionId && e.status===event.status && e.binding===event.binding);
+            if(!pending || index===undefined || index<0)return {changed:false,value:undefined};
+            pending.splice(index,1);if(!pending.length)delete s.pendingResults;
+            return {changed:true,internal:true,value:undefined};
+        });
+    }
+
+    /** Reserve the physical send path while a submission commits or confirmed work is pending. */
+    public hasWork(): boolean {
+        return this.faulted || this.pendingSubmissions > 0 || this.pendingModelChanges > 0 || !!this.state.activeItemId
+            || this.state.items.some(i => i.state === 'waiting' || i.state === 'editing');
+    }
+
+    /** Read after earlier writes settle; a faulted checkpoint cannot confirm that a submission is absent. */
+    public readCommitted(current: () => boolean): Promise<QueueSnapshot> {
+        return this.change(s => {
+            if (!this.gate.isCurrent() || !current()) throw Error('STALE_TARGET');
+            return {changed:false,value:s};
+        });
+    }
+
+    /** Serialize an explicitly selected model with queue submissions, without consuming or resuming any item.
+     * A paused queue may be repaired, but may not bypass an active, uncertain or preparing execution. */
+    public changeChatModel(version:number, current:()=>boolean, save:(check:()=>void)=>Promise<void>):Promise<void> {
+        this.pendingModelChanges++;
+        return this.change(async s => {
+            const check = () => {
+                if (!current() || !this.gate.isCurrent() || this.closing) throw Error('STALE_TARGET');
+                if (s.queueVersion!==version) throw Error('QUEUE_CONFLICT');
+                if (!this.canReview() || s.activeItemId || this.predecessor ||
+                    (!s.pausedReason && s.items.some(i=>i.state==='waiting'||i.state==='editing'))) throw Error('BUSY');
+            };
+            check();
+            await save(check);
+            return {changed:false,value:undefined};
+        }).finally(()=>{ this.pendingModelChanges--; });
+    }
+
+    /** Serialize mutation and disk publication. On ambiguous I/O, freeze this owner until explicit reopen. */
+    private change<T>(fn: (s: QueueSnapshot) => Change<T> | Promise<Change<T>>): Promise<T> {
+        if (this.closing) return Promise.reject(new Error('Queue is closing'));
+        const run = this.serial.then(async () => {
+            if (this.faulted) throw new Error('Queue storage unavailable; reopen to reconcile');
+            try { await this.store.check(); } catch (error) { this.faulted = true; throw error; }
+            const next = this.snapshot();
+            let result: Change<T>;
+            try { result = await fn(next); }
+            catch (error) {
+                // Preparation has not published anything: the last committed references are still authoritative.
+                await this.store.collect(this.state).catch(() => {});
+                throw error;
+            }
+            if (result.changed) {
+                if (!result.internal) next.queueVersion++;
+                // There is exactly one active item. Compare it by immutable offset, not by the visible row.
+                const prior=this.state.items.find(i=>i.itemId===this.state.activeItemId);
+                const row=prior && next.items[prior.sequence-1];
+                const event=row && prior && row.state!==prior.state && row.execution?.id===prior.execution?.id
+                    ? recordResult(next,row,this.gate.finalReply) : undefined;
+                // A failed sync can follow a successful rename. Do not collect against either version until reopened.
+                try { await this.store.save(next); } catch (error) { this.faulted = true; throw error; }
+                this.state = next;
+                if(event) {
+                    try {this.gate.committed?.(this,event);} catch { /* Durable evidence remains pending. */ }
+                }
+                if (result.collect) await this.store.collect(next).catch(() => {});
+            }
+            return result.value;
+        });
+        this.serial = run.then(() => {}, () => {});
+        return run;
+    }
+
+    /** Wait for a delayed status acknowledgement only when a fresh remote submission could dispatch now. */
+    public async confirmSubmission(binding:string,current:()=>boolean):Promise<void> {
+        if(this.state.pausedReason || this.hasWork() || !this.gate.confirmRemote || this.gate.canDispatchRemote?.({binding}))return;
+        if(!current() || !this.gate.isCurrent())throw Error('STALE_TARGET');
+        await this.gate.confirmRemote(binding);
+        if(!current() || !this.gate.isCurrent())throw Error('STALE_TARGET');
+    }
+
+    /** Freeze input before publishing a receipt; a duplicate never prepares files or receives another grant. */
+    public submit(submissionId: string, text: string, directOnly = false, input: readonly QueueAttachmentInput[] = [], remote?: RemoteMutation): Promise<Submission> {
+        const preceding = this.gate.predecessor?.();
+        // Capture before asynchronous preparation. Never give an offline draft to a later login.
+        const desktop = !remote && !directOnly ? this.gate.desktopBinding?.() : undefined;
+        this.pendingSubmissions++;
+        return this.change<Submission>(async s => {
+            if (!this.gate.isCurrent() || (remote && !remote.current())) throw new Error('STALE_TARGET');
+            if (!nonempty(submissionId) || typeof text !== 'string' || !Array.isArray(input)
+                || (!nonempty(text) && !input.length && !remote?.prepareImages) || (directOnly && (input.length || remote?.prepareImages))) throw new Error('INVALID_TASK');
+            const old = s.items.find(i => i.submissionId === submissionId);
+            const receipt = (i: QueueItem, duplicate: boolean): SubmissionReceipt => ({submissionId, itemId:i.itemId,
+                revision:i.revision, queueVersion:s.queueVersion + (duplicate ? 0 : 1), duplicate});
+            if (old) {
+                if (remote && (!old.remote || old.remote.binding !== remote.owner.binding || old.remote.fingerprint !== remote.owner.fingerprint)) throw new Error('SUBMISSION_CONFLICT');
+                return {changed:false, value:{receipt:receipt(old, true)}};
+            }
+            const inputs = remote?.prepareImages ? await remote.prepareImages() : input;
+            if (!this.gate.isCurrent() || this.closing || (remote && !remote.current())) throw new Error('STALE_TARGET');
+            if (!nonempty(text) && !inputs.length) throw new Error('INVALID_TASK');
+            const attachments = inputs.length ? await this.store.attachments.prepare(inputs) : undefined;
+            if (!this.gate.isCurrent() || this.closing || (remote && !remote.current())) throw new Error('STALE_TARGET');
+            const empty = !s.activeItemId && !s.items.some(i => i.state === 'waiting' || i.state === 'editing');
+            const authorized = !remote || this.gate.canDispatchRemote?.(remote.owner) === true;
+            const stopping = this.gate.stopping?.() === true;
+            const turn = preceding ?? this.gate.predecessor?.();
+            const direct = !stopping && !turn && authorized && empty && !s.pausedReason && !this.pendingPauses && this.gate.canWrite();
+            if (directOnly && !direct) throw new Error('斜杠命令只能在会话空闲时直接发送，草稿已保留。');
+            // During a live stop, the owner will wake us after its checkpoint. Still track any legacy predecessor.
+            if (empty && !direct && !s.pausedReason && !this.pendingPauses && (!stopping || turn)) {
+                s.pausedReason = 'untracked';
+                if (turn) this.follow(turn);
+            }
+            const item: QueueItem = {submissionId, itemId:randomUUID(), sequence:s.items.length + 1, revision:1,
+                origin:direct ? 'direct' : 'queued', state:'waiting', text, ...(directOnly ? {directOnly:true} : {}),
+                ...(attachments ? {attachments} : {}), ...(remote ? {remote:remote.owner} : {})};
+            if (!remote && !directOnly) item.desktopBinding = desktop && desktop === this.gate.desktopBinding?.() ? desktop : null;
+            if ((attachments || remote) && s.schema===1) s.schema = 2;
+            s.items.push(item);
+            return {changed:true, value:{receipt:receipt(item, false), dispatch:direct ? bind(s, item) : undefined}};
+        }).finally(() => { this.pendingSubmissions--; });
+    }
+
+    /** Match the directory that owned the original desktop submission, never a later login or replacement area. */
+    public sharedDesktop(item: QueueItem, binding: string): boolean {
+        return !item.remote && !item.directOnly && !!item.desktopBinding && item.desktopBinding === binding
+            && this.gate.desktopBinding?.() === binding && this.gate.isCurrent() && !this.closing;
+    }
+
+    /** A remote item and a shared desktop item use the same binding test, never the originating viewer ID. */
+    public manageable(item:QueueItem,binding:string):boolean {
+        return item.remote?.binding===binding || this.sharedDesktop(item,binding);
+    }
+    /** A phone cannot use a queue-wide operation to release a private or differently bound head. */
+    public controls(s:QueueSnapshot,binding:string):boolean {
+        const first=s.items.find(i=>i.itemId===s.activeItemId) ?? s.items.find(i=>i.state==='waiting'||i.state==='editing');
+        return !first || this.manageable(first,binding);
+    }
+    /** Merely viewing or cancelling a desktop edit must not make local tasks depend on a connection. */
+    private remoteBlocked(item: QueueItem): boolean {
+        if (item.remote) return !this.gate.canDispatchRemote?.(item.remote);
+        if (!item.desktopEdited) return false;
+        const binding = item.desktopBinding;
+        return !binding || !this.sharedDesktop(item,binding) || !this.gate.canDispatchRemote?.({binding});
+    }
+
+    /** Claim exactly the current head. A locked head blocks the rest; concurrent wakes share no grant. */
+    public claim(): Promise<Dispatch | undefined> {
+        return this.change(s => {
+            const head = s.items.find(i => i.state === 'waiting' || i.state === 'editing');
+            if (this.closing || this.pendingPauses || s.pausedReason || s.activeItemId || !head
+                || !this.gate.isCurrent()) return {changed:false, value:undefined};
+            if (this.remoteBlocked(head)) {
+                s.pausedReason = 'remote-unavailable';
+                return {changed:true, value:undefined};
+            }
+            if (head.state !== 'waiting' || !this.gate.canWrite()) return {changed:false, value:undefined};
+            return {changed:true, value:bind(s, head)};
+        });
+    }
+
+    /** Resolve exactly the claimed revision. Pin it before a runtime can publish references in chat history. */
+    public async resolveDispatch(ref: Dispatch, retainForHistory = false): Promise<ChatComposerAttachment[]> {
+        let unavailable = false;
+        const attachments = await this.change(async s => {
+            const i = active(s, ref);
+            if (!i || i.state !== 'dispatching' || i.itemId !== ref.itemId || i.revision !== ref.revision || !this.gate.isCurrent() || this.closing) {
+                throw new Error('队列任务或原会话已改变，本条未发送。');
+            }
+            let resolved: ChatComposerAttachment[];
+            try { resolved = await this.store.attachments.resolve(i.attachments ?? []); }
+            catch (error) {
+                if (!(error instanceof QueueAttachmentError)) throw error;
+                unavailable = true; failAttachment(s, i);
+                return {changed:true, value:[]};
+            }
+            if (!this.gate.isCurrent() || this.closing || this.pendingPauses) throw new Error('队列已暂停或目标已改变，本条未发送。');
+            const prior = new Set(i.historyAttachmentIds);
+            const ids = [...new Set([...prior, ...(i.attachments ?? []).map(a => a.id)])];
+            const changed = retainForHistory && ids.length > prior.size;
+            if (changed) i.historyAttachmentIds = ids;
+            return {changed, value:resolved};
+        });
+        if (unavailable) throw new QueueAttachmentError();
+        return attachments;
+    }
+
+    /** Resolve a saved attachment only in the exact displayed revision. Preview does not change queue state. */
+    public preview(itemId: string, revision: number, resourceId: string, maxBytes: number): Promise<ChatComposerAttachment | undefined> {
+        return this.change(async s => {
+            const item = s.items.find(i => i.itemId === itemId && i.revision === revision);
+            const a = item?.attachments?.find(v => v.id === resourceId);
+            if (!a || !this.gate.isCurrent()) throw new QueueAttachmentError('附件已变化，请查看当前任务。');
+            if (a.size > maxBytes) return {changed:false, value:undefined};
+            const [attachment] = await this.store.attachments.resolve([a]);
+            return {changed:false, value:attachment};
+        });
+    }
+
+    /** Serve an explicitly requested mobile JPEG under the writer lease and the exact saved revision. */
+    public async previewRemote(itemId:string, revision:number, resourceId:string, binding:string,
+        current:()=>boolean, send:(bytes:Buffer)=>Promise<void>): Promise<void> {
+        await this.change(async s => {
+            const item = s.items.find(i => i.itemId === itemId && i.remote?.binding === binding && i.revision === revision);
+            const photo = item?.attachments?.find(a => a.id === resourceId && a.remoteImage);
+            const valid = () => !this.closing && this.gate.isCurrent() && current();
+            if (!photo || !valid()) throw Error('NOT_FOUND');
+            const bytes = await this.store.attachments.mobilePreview(photo);
+            if (!valid()) throw Error('STALE_TARGET');
+            await send(bytes);
+            return {changed:false,value:undefined};
+        });
+    }
+
+    /** Release history references only when their owning history has been removed. Live items keep their own references. */
+    public releaseHistoryAttachments(ids: ReadonlySet<string>): Promise<void> {
+        return this.change(s => {
+            let changed = false;
+            for (const i of s.items) {
+                if (!i.historyAttachmentIds) continue;
+                const remaining = i.historyAttachmentIds.filter(id => !ids.has(id));
+                if (remaining.length === i.historyAttachmentIds.length) continue;
+                changed = true;
+                if (remaining.length) i.historyAttachmentIds = remaining;
+                else delete i.historyAttachmentIds;
+            }
+            return {changed, value:undefined, collect:changed};
+        });
+    }
+
+    /** Invoke once at the actual stdin boundary, AFTER any asynchronous preparation. Callback must write synchronously
+     * and return the known runtime ID, if any; do not return a promise or wait for task completion here. An exception
+     * after invoking may mean partial delivery. The persisted claim then becomes unknown, never eligible for replay. */
+    public async write(ref: Binding, stdin: (grant: Dispatch, attachments: ChatComposerAttachment[]) => {runId?: string}): Promise<boolean> {
+        let uncertain = false, unavailable = false;
+        const written = await this.change(async s => {
+            const i = active(s, ref);
+            if (!i || i.state !== 'dispatching' || this.invoked === ref.executionId) return {changed:false, value:false};
+            const remoteBlocked = () => this.remoteBlocked(i);
+            const blocked = () => this.closing || this.pendingPauses || s.pausedReason || !this.gate.isCurrent() || !this.gate.canWrite() || remoteBlocked();
+            const rejectWrite = () => {
+                unclaim(s, i);
+                s.pausedReason ??= remoteBlocked() ? 'remote-unavailable' : 'untracked';
+                return {changed:true, value:false};
+            };
+            if (blocked()) return rejectWrite();
+            let attachments: ChatComposerAttachment[] = [];
+            if (i.attachments) {
+                try { attachments = await this.store.attachments.resolve(i.attachments); }
+                catch (error) {
+                    if (!(error instanceof QueueAttachmentError)) throw error;
+                    unavailable = true; failAttachment(s, i);
+                    return {changed:true, value:false};
+                }
+                if (blocked()) return rejectWrite();
+            }
+            this.invoked = ref.executionId;
+            try {
+                const {runId} = stdin(frozenDispatch(s, i), attachments);
+                if (runId !== undefined && !nonempty(runId)) throw new Error('Invalid runtime ID');
+                i.execution!.stage = 'written'; i.execution!.runId = runId;
+                i.state = 'running';
+                return {changed:true, value:true};
+            } catch {
+                uncertain = true; i.state = 'unknown'; s.pausedReason = 'unknown';
+                return {changed:true, value:false};
+            }
+        });
+        if (unavailable) throw new QueueAttachmentError();
+        if (uncertain) throw new Error('CLI write outcome unknown; queue paused');
+        return written;
+    }
+
+    /** Mark a failed preparation without losing the submitted text or making it eligible for replay. */
+    public refuse(ref: Binding): Promise<boolean> {
+        return this.change(s => {
+            const i = active(s, ref);
+            if (i?.state !== 'dispatching' || this.invoked === ref.executionId) return {changed:false,value:false};
+            if (this.remoteBlocked(i)) {
+                unclaim(s, i); s.pausedReason = 'remote-unavailable';
+                return {changed:true,value:true};
+            }
+            i.state = 'failed'; if (i.directOnly) delete i.text;
+            s.activeItemId = null; s.pausedReason = 'failed';
+            return {changed:true,value:true};
+        });
+    }
+
+    /** Explicitly close only the selected, idle, still-owned dispatch. A missing result stays unknown for local review. */
+    public stopItem(id:string, revision:number, version:number, binding:string|undefined, current:()=>boolean,
+        outcome:(executionId:string)=>Outcome|undefined, expectedExecution?:string):Promise<void> {
+        return this.change(s => {
+            if (!this.gate.isCurrent() || this.closing || !current()) throw Error('STALE_TARGET');
+            if (s.queueVersion !== version) throw Error('QUEUE_CONFLICT');
+            const item = s.items.find(i => i.itemId === s.activeItemId && i.itemId === id);
+            if (!item || (binding!==undefined && !this.manageable(item,binding))) throw Error('NOT_FOUND');
+            if(expectedExecution!==undefined && item.execution?.id!==expectedExecution)throw Error('QUEUE_CONFLICT');
+            if (item.state !== 'running' || item.revision !== revision || item.execution?.stage !== 'written') throw Error('QUEUE_CONFLICT');
+            const evidence = outcome(item.execution.id);
+            if (!evidence) throw Error('STALE_TARGET');
+            return this.settle(s, item, evidence, true);
+        }).then(() => {});
+    }
+
+    /** Keep receipt, attachment lifetime and the dispatch hold in the same durable transaction. */
+    private settle(s:QueueSnapshot, i:QueueItem, completion:Completion, hold:boolean):Change<boolean> {
+        const outcome = completion === 'stopped' ? 'cancelled' : completion;
+        const activeAttachments = i.attachments;
+        i.state = outcome;
+        if (outcome !== 'unknown') {
+            s.activeItemId = null;
+            if (outcome !== 'failed' || i.directOnly) { delete i.text; delete i.attachments; }
+        }
+        // Never call resume here: manual pause, lost edit ownership and other holds must survive a stop.
+        if (completion !== 'stopped' && outcome !== 'succeeded') s.pausedReason = outcome;
+        // A late verified success has no unknown row left to review. Keep the hold, but allow ordinary resume.
+        else if (s.pausedReason === 'unknown') s.pausedReason = 'manual';
+        else if (hold) s.pausedReason ??= 'stopped';
+        return {changed:true, value:true, collect:!!activeAttachments && !i.attachments};
+    }
+
+    /** Commit the exact outcome and any required hold together. A concurrent resume cannot overtake a failed history save. */
+    public finish(ref: Binding, outcome: Completion, runId?: string, hold = false): Promise<boolean> {
+        return this.change(s => {
+            const i = active(s, ref);
+            if (!i || (i.state !== 'running' && i.state !== 'unknown') || (i.state === 'unknown' && (outcome === 'unknown' || outcome === 'stopped'))
+                || (i.execution!.runId !== undefined && i.execution!.runId !== runId)) return {changed:false, value:false};
+            return this.settle(s, i, outcome, hold);
+        });
+    }
+
+    /** Begin, save, cancel or remove with compare-and-swap semantics on the same lane as claim(). */
+    public edit(action: 'begin'|'save'|'cancel'|'remove', itemId: string, revision: number, editor: string, text?: string,
+        input?: readonly QueueAttachmentInput[], remote?: RemoteEdit): Promise<number> {
+        // A desktop save can publish an older draft. Never silently move it to an account selected mid-save.
+        const savingFor = !remote && action==='save' ? this.gate.desktopBinding?.() : undefined;
+        return this.change(async s => {
+            if (!this.gate.isCurrent() || !nonempty(editor) || (remote && !remote.current())) throw new Error('STALE_TARGET');
+            const i = s.items.find(v => v.itemId === itemId);
+            if (!i) throw Error(remote ? 'NOT_FOUND' : 'QUEUE_CONFLICT');
+            const desktopEdit = remote && !i.remote ? remote : undefined;
+            if (desktopEdit) {
+                if (!desktopEdit.beginDesktop || !this.sharedDesktop(i,desktopEdit.binding)) throw Error('NOT_FOUND');
+                if (desktopEdit.prepareImages || input !== undefined || (action==='remove' && i.state!=='waiting' && i.state!=='failed')) throw Error('QUEUE_CONFLICT');
+            } else if (remote && i.remote?.binding !== remote.binding) throw Error('NOT_FOUND');
+            if (i.revision !== revision) throw new Error('QUEUE_CONFLICT');
+            const owned = i.state === 'editing' && i.editor === editor;
+            const previous = i.attachments;
+            if (action === 'begin' && i.state === 'waiting') {
+                if (desktopEdit) {
+                    await desktopEdit.beginDesktop!(i.text ?? '');
+                    if (!desktopEdit.current() || !this.sharedDesktop(i,desktopEdit.binding)) throw Error('STALE_TARGET');
+                }
+                i.state = 'editing'; i.editor = editor;
+            }
+            else if (action === 'save' && owned && typeof text === 'string') {
+                const mobile = remote?.prepareImages;
+                if (mobile && previous?.some(a => !a.remoteImage)) throw new Error('QUEUE_CONFLICT');
+                const inputs = mobile ? await mobile() : input;
+                if (!this.gate.isCurrent() || this.closing || (remote && !remote.current())) throw new Error('STALE_TARGET');
+                const attachments = inputs === undefined ? previous : await this.store.attachments.prepare(inputs, previous);
+                if (!nonempty(text) && !attachments?.length) throw new Error('INVALID_TASK');
+                if (!this.gate.isCurrent() || this.closing || (remote && !remote.current())) throw new Error('STALE_TARGET');
+                if (attachments?.length) { i.attachments = attachments; if (s.schema === 1) s.schema = 2; }
+                else delete i.attachments;
+                if (desktopEdit) {
+                    // A previous host must not dispatch the remote revision as an ordinary offline desktop task.
+                    if (!this.sharedDesktop(i,desktopEdit.binding)) throw Error('STALE_TARGET');
+                    if (text !== i.text) { i.desktopEdited = true; s.schema = 3; }
+                } else if (!i.remote && !i.directOnly) {
+                    // Explicitly saving on the computer approves that revision locally, including older drafts.
+                    if (i.desktopEdited && (!savingFor || savingFor!==i.desktopBinding || !this.sharedDesktop(i,savingFor))) throw Error('QUEUE_TARGET_CHANGED');
+                    delete i.desktopEdited;
+                    i.desktopBinding = savingFor && savingFor === this.gate.desktopBinding?.() ? savingFor : null;
+                }
+                i.text = text; i.state = 'waiting'; delete i.editor;
+            }
+            else if (action === 'cancel' && owned) { i.state = 'waiting'; delete i.editor; }
+            else if (action === 'remove' && (i.state === 'waiting' || i.state === 'failed' || owned)) {
+                i.state = 'removed'; delete i.text; delete i.attachments; delete i.failureReason; delete i.editor; delete i.execution;
+            }
+            else throw new Error('QUEUE_CONFLICT');
+            return {changed:true, value:++i.revision, collect:!!previous && previous !== i.attachments};
+        });
+    }
+
+    /** Release edits held by a destroyed view atomically, retaining saved bodies and pausing before unlocking the head. */
+    public detachEditor(view:string):Promise<void> {
+        return this.change(s => {
+            const edits=s.items.filter(i=>i.state==='editing' && i.editor===view);
+            for(const i of edits){i.state='waiting';delete i.editor;i.revision++;}
+            if (edits.length) {
+                // A legacy predecessor must not release an abandoned editor's last saved text.
+                this.predecessor = undefined;
+                if (!s.pausedReason || s.pausedReason === 'untracked') s.pausedReason = 'manual';
+            }
+            return {changed:edits.length>0,value:undefined};
+        });
+    }
+
+    /** Close admission synchronously before stop/cancel. A claimed but certainly unwritten head stays pending. */
+    public pause(reason: Extract<PauseReason, 'manual'|'stopped'> = 'manual', expected?: {version:number; current:()=>boolean; binding?:string}): Promise<void> {
+        if (!expected) this.pendingPauses++;
+        return this.change(s => {
+            if (expected && (!expected.current() || !this.gate.isCurrent())) throw new Error('STALE_TARGET');
+            if (expected && expected.version !== s.queueVersion) throw new Error('QUEUE_CONFLICT');
+            if(expected?.binding && !this.controls(s,expected.binding))throw Error('STALE_TARGET');
+            const i = s.items.find(v => v.itemId === s.activeItemId);
+            if (i?.state === 'dispatching' && this.invoked !== i.execution?.id) unclaim(s, i);
+            // Preserve a manual hold even when stopping fails or a history switch interrupts dispatch.
+            if (i?.state !== 'unknown') {
+                this.predecessor = undefined;
+                if (reason === 'manual' || s.pausedReason !== 'manual') s.pausedReason = reason;
+            }
+            return {changed:true, value:undefined};
+        }).finally(() => { if (!expected) this.pendingPauses--; });
+    }
+
+    /** A restored unknown is reviewable without a live lease. Recheck the physical send gate under the writer lock. */
+    public canReview(): boolean {
+        return !this.closing && !this.faulted && !this.pendingPauses && this.gate.isCurrent()
+            && this.gate.canWrite() && (this.gate.canReview?.() ?? true);
+    }
+
+    /** Reconfirm only the original head. Do not hold the writer lock across a transport handshake. */
+    private async confirmHead(version:number):Promise<void>{
+        if(this.state.queueVersion!==version || !this.gate.confirmRemote)return;
+        const head=this.state.items.find(i=>i.state==='waiting'||i.state==='editing');
+        const binding=head?.remote?.binding ?? (head?.desktopEdited ? head.desktopBinding : undefined);
+        if(binding && head && this.remoteBlocked(head)) await this.gate.confirmRemote(binding);
+    }
+
+    /** Acknowledge only the active receipt of this binding. Keep the unknown outcome and never replay its input. */
+    public async reviewUnknown(review: RemoteReview): Promise<void> {
+        if(!review.hold && review.current())await this.confirmHead(review.version);
+        return this.change(s => {
+            if (!review.current() || !this.gate.isCurrent()) throw Error('STALE_TARGET');
+            if (s.queueVersion !== review.version) throw Error('QUEUE_CONFLICT');
+            const item = s.items.find(i => i.itemId === s.activeItemId && i.itemId === review.itemId);
+            if (!item || (review.binding!==undefined && !this.manageable(item,review.binding))) throw Error('NOT_FOUND');
+            if (item.state !== 'unknown' || !s.pausedReason || item.revision !== review.revision
+                || !item.execution || item.execution.id !== review.executionId) throw Error('QUEUE_CONFLICT');
+            if (!this.canReview()) throw Error('BUSY');
+            s.activeItemId = null;
+            if (!review.hold) {
+                if(review.binding && !this.controls(s,review.binding)) throw Error('QUEUE_TARGET_CHANGED');
+                return this.resumeRemaining(s);
+            }
+            s.pausedReason = 'stopped';
+            return {changed:true, value:undefined};
+        });
+    }
+
+    /** Release the pause only for the original authorized queue head, after the review check has succeeded. */
+    private resumeRemaining(s: QueueSnapshot): Change<void> {
+        const head = s.items.find(v => v.state === 'waiting' || v.state === 'editing');
+        if (head && this.remoteBlocked(head)) throw new Error('STALE_TARGET');
+        if (this.predecessor && this.gate.predecessor?.() === this.predecessor) throw Error('BUSY');
+        this.predecessor = undefined;
+        const changed = s.pausedReason !== null;
+        s.pausedReason = null;
+        return {changed, value:undefined};
+    }
+
+    /** Explicitly resume remaining work at a viewed version. Skipping an unknown requires its exact ID and
+     * preserves its original unknown receipt; fresh dispatches can only target later waiting items. */
+    public async resume(version: number, acknowledgeUnknown?: string, remoteCurrent?: () => boolean, binding?:string): Promise<void> {
+        if (!remoteCurrent || remoteCurrent()) await this.confirmHead(version);
+        return this.change(s => {
+            if (!this.gate.isCurrent() || (remoteCurrent && !remoteCurrent())) throw new Error('STALE_TARGET');
+            if (version !== s.queueVersion) throw new Error('QUEUE_CONFLICT');
+            const i = s.items.find(v => v.itemId === s.activeItemId);
+            if (remoteCurrent && i?.state==='unknown') throw Error('REVIEW_REQUIRED');
+            if (binding && !this.controls(s,binding)) throw Error('STALE_TARGET');
+            if (i?.state === 'unknown') {
+                if (remoteCurrent || i.execution!.id !== acknowledgeUnknown || !this.canReview()) throw new Error('REVIEW_REQUIRED');
+                s.activeItemId = null;
+            } else if (acknowledgeUnknown !== undefined) throw new Error('Unknown execution changed');
+            return this.resumeRemaining(s);
+        });
+    }
+
+    /** Drain earlier commits, stop new admissions, then release the lifetime writer. No runtime replay on close. */
+    public close(): Promise<void> {
+        return this.closing ??= this.serial.then(() => this.store.release());
+    }
+}

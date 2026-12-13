@@ -13,12 +13,15 @@ import { EditorConversationStore } from './store';
 import type { ChatComposerAttachment } from '../chat/protocol';
 import { buildEditorAttachment, isPathInside } from '../chatRuntime/chatMessaging';
 
+import { localEditorOwner,retainEditorOwner } from './localOwners';
 const LEFT_SESSION_KEY = 'claudeRouter.leftConversation.v1';
 
 /** One independent runtime serves the left view; presentation attachment is separate from process ownership. */
 export class LeftChatSession {
     private runtime?: EditorChatRuntime;
     private host?: IndependentChatHost;
+    private releaseOwner?:()=>Promise<void>;
+    private viewId='left:'+randomUUID();
     private operations: Promise<void> = Promise.resolve();
     private closing = false;
     private cancelEpoch = 0;
@@ -72,7 +75,7 @@ export class LeftChatSession {
     public openRemoteDirectory(cwd: string): Promise<void> {
         const action = this.operations.then(async () => {
             cwd = await fs.realpath(cwd);
-            if (this.runtime?.data.cwd === cwd) { await this.runtime.ready(); return; }
+            if (this.runtime?.data.cwd === cwd) { await this.runtime.ready(false,this.viewId); return; }
             const saved = this.saved();
             const entries = await EditorConversationStore.list(cwd);
             const selected = saved?.cwd === cwd ? entries.find(entry => entry.id === saved.id && !entry.error && entry.conversation) : undefined;
@@ -96,7 +99,7 @@ export class LeftChatSession {
         cwd = await fs.realpath(cwd);
         const roots = await Promise.all((vscode.workspace.workspaceFolders ?? []).map(folder => fs.realpath(folder.uri.fsPath)));
         if (!roots.includes(cwd)) throw new Error('Conversation is outside this workspace');
-        if (id && this.runtime?.data.conversationId === id) { await this.runtime.ready(); return; }
+        if (id && this.runtime?.data.cwd === cwd && this.runtime.data.conversationId === id) { await this.runtime.ready(false,this.viewId); return; }
         if (this.runtime?.isBusy()) throw new Error(leftSessionLabels(this.manager.getResolvedUiLanguage()).switchBusy);
         const store = new EditorConversationStore(cwd, id ?? randomUUID());
         const data = id ? await store.load() : { version: 1 as const, conversationId: store.id, cwd, title: 'Chat',
@@ -105,12 +108,13 @@ export class LeftChatSession {
         if (!new ChatCliConfigService(this.manager).getConfig().cliPath || !data.settings.normalModel) {
             await vscode.commands.executeCommand('claudeRouter.openConfigPanel'); throw new Error('Configure CLI and model first');
         }
-        if (data.cliSessionId) {
+        const shared=localEditorOwner(cwd,data.conversationId);
+        if (!shared && data.cliSessionId) {
             const { routes } = await import('../chatRuntime/routeState');
             if (Object.values(routes).some(route => route.sessionId === data.cliSessionId && route.process?.isRunning())) throw new Error('CLI history is already active in the main chat');
             await EditorConversationStore.assertSessionAvailable(cwd, data.conversationId, data.cliSessionId);
         }
-        try { await store.acquire(); }
+        if(!shared)try { await store.acquire(); }
         catch (error) {
             if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
             await store.recover(); await store.acquire();
@@ -119,7 +123,7 @@ export class LeftChatSession {
             if (this.closing) { await store.release(); return; }
             if (this.runtime?.isBusy()) throw new Error(leftSessionLabels(this.manager.getResolvedUiLanguage()).switchBusy);
             if (!id) await store.save(data);
-            await this.runtime?.close(); this.runtime = undefined;
+            await (this.releaseOwner?this.releaseOwner():this.runtime?.close()); this.runtime = undefined;this.releaseOwner=undefined;
         } catch (error) { await store.release(); throw error; }
         const owner = this;
         const presentation: IndependentChatHost = {
@@ -127,7 +131,9 @@ export class LeftChatSession {
             set title(value: string) { if (owner.host) owner.host.title = value; owner.changed.fire(); },
             webview: { postMessage: message => owner.host?.webview.postMessage(message) ?? Promise.resolve(false) }
         };
-        this.runtime = new EditorChatRuntime(data, store, presentation, this.manager, this.showList, this.showList);
+        this.viewId='left:'+randomUUID();
+        this.runtime = shared ?? new EditorChatRuntime(data, store, presentation, this.manager, this.showList, this.showList);
+        this.releaseOwner=retainEditorOwner(this.runtime,this.viewId,presentation);
         await this.context.workspaceState.update(LEFT_SESSION_KEY, { cwd, id: data.conversationId });
         this.changed.fire();
         // Start in the background so the caller can mount history immediately; no prompts are replayed.
@@ -140,7 +146,7 @@ export class LeftChatSession {
     /** Attach this page without restarting the owner, then restore only its editor-context preview. */
     public async attach(host: IndependentChatHost): Promise<void> {
         this.host = host;
-        if (this.runtime) { host.title = this.runtime.data.title; await this.runtime.ready(); }
+        if (this.runtime) { host.title = this.runtime.data.title; await this.runtime.ready(false,this.viewId); }
         await this.refreshEditorAttachment();
     }
 
@@ -193,26 +199,28 @@ export class LeftChatSession {
         if (this.runtime) {
             cancelOfficeDialog(this.runtime.panelInstanceId);
             this.runtime.detachOfficeGuide?.();
+            void this.runtime.detachQueueEditor?.(this.viewId).catch(()=>{});
         }
         this.host = undefined;
     }
 
     /** Keep drafts and cancellation out of the queue; serialize identity-changing operations against the owning runtime. */
     public receive(message: Record<string, any>): Promise<void> {
-        if (message.type === 'user/cancel') { this.cancelEpoch++; return this.runtime?.receive(message) ?? Promise.resolve(); }
-        if (message.type === 'editorSession/draft') return this.runtime?.receive(message) ?? Promise.resolve();
+        if (message.type === 'user/cancel') { this.cancelEpoch++; return this.runtime?.receive(message,this.viewId) ?? Promise.resolve(); }
+        if(message.type?.startsWith('queue/'))return this.runtime?.receive(message,this.viewId)??Promise.resolve();
+        if (message.type === 'editorSession/draft') return this.runtime?.receive(message,this.viewId) ?? Promise.resolve();
         if (message.type === 'webview/ready') {
             const runtime = this.runtime;
-            return (runtime?.receive(message) ?? Promise.resolve()).then(async () => { if (this.runtime === runtime) await this.refreshEditorAttachment(); });
+            return (runtime?.receive(message,this.viewId) ?? Promise.resolve()).then(async () => { if (this.runtime === runtime) await this.refreshEditorAttachment(); });
         }
-        if (message.type === 'editorHistory/older' || message.type === 'editorHistory/latest') return this.runtime?.receive(message) ?? Promise.resolve();
-        if (message.type?.startsWith('remoteOffice/')) return this.runtime?.receive(message) ?? Promise.resolve();
-        if (message.type?.startsWith('imageGeneration/')) return this.runtime?.receive(message) ?? Promise.resolve();
+        if (message.type === 'editorHistory/older' || message.type === 'editorHistory/latest') return this.runtime?.receive(message,this.viewId) ?? Promise.resolve();
+        if (message.type?.startsWith('remoteOffice/')) return this.runtime?.receive(message,this.viewId) ?? Promise.resolve();
+        if (message.type?.startsWith('imageGeneration/')) return this.runtime?.receive(message,this.viewId) ?? Promise.resolve();
         if (message.type === 'help/open') return Promise.resolve(vscode.commands.executeCommand(COMMANDS.openHelp)).then(() => {});
         const runtime = this.runtime, cancelEpoch = this.cancelEpoch;
         const action = this.operations.then(async () => {
             if (this.runtime !== runtime || (message.type === 'user/send' && cancelEpoch !== this.cancelEpoch)) return;
-            await runtime?.receive(message);
+            await runtime?.receive(message,this.viewId);
             if (this.runtime === runtime && message.type === 'webview/ready') await this.refreshEditorAttachment();
         });
         this.operations = action.catch(() => {}); return action;
@@ -235,6 +243,6 @@ export class LeftChatSession {
     /** Flush and release ownership only on explicit shutdown, never when the sidebar is hidden. */
     public async shutdown(): Promise<void> {
         this.closing = true; this.detach(); await this.operations;
-        await this.runtime?.close(); this.runtime = undefined; this.changed.dispose();
+        await (this.releaseOwner?this.releaseOwner():this.runtime?.close()); this.runtime = undefined;this.releaseOwner=undefined; this.changed.dispose();
     }
 }

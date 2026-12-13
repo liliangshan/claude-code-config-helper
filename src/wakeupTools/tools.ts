@@ -41,8 +41,8 @@ export const WAKEUP_TOOL_SCHEMAS: readonly McpToolSchema<WakeupToolName>[] = [
                     description: 'Fire this many seconds from now. Mutually exclusive with `at`.'
                 },
                 at: {
-                    type: 'string',
-                    description: 'Absolute ISO 8601 time to fire at. Mutually exclusive with `delaySeconds`.'
+                    type: ['string', 'null'],
+                    description: 'Absolute ISO 8601 time to fire at. When using `delaySeconds`, omit `at` or leave it null or blank.'
                 },
                 repeatCount: {
                     type: 'number',

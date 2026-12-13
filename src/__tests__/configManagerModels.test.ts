@@ -67,6 +67,24 @@ function makeManager(models: ModelConfig[]): ConfigManagerType {
     return new ConfigManager(context);
 }
 
+/** A linked viewer may not modify the global default, hidden choices or a superseded workspace. */
+test('remote normal model changes only the workspace and rechecks ownership on the catalog lane',async t=>{
+    const vscode=require('vscode') as typeof import('vscode');
+    const writes:unknown[][]=[];
+    configStub.workspaceFolderFsPath='/test/model';
+    const workspace=vscode.workspace as any, old=workspace.isTrusted;
+    workspace.isTrusted=true;
+    t.after(()=>{configStub.workspaceFolderFsPath=undefined;workspace.isTrusted=old;});
+    const manager=makeManager([makeModel('valid'),makeModel('disabled',{enabled:false}),makeModel('hidden',{isUserSelectable:false})]);
+    const get=workspace.getConfiguration;
+    t.mock.method(workspace,'getConfiguration',(ns:string)=>({...get(ns),update:async(...args:unknown[])=>{writes.push(args);}}));
+    const selection={providerId:'p1',modelId:'valid'};
+    for(const modelId of ['disabled','hidden','missing']) await assert.rejects(manager.setWorkspaceChatModel({...selection,modelId},()=>{}),/STALE_TARGET/);
+    await assert.rejects(manager.setWorkspaceChatModel(selection,()=>{throw Error('STALE_TARGET');}),/STALE_TARGET/);
+    await manager.setWorkspaceChatModel(selection,()=>{});
+    assert.deepEqual(writes,[['chat.currentModel',selection,vscode.ConfigurationTarget.Workspace]]);
+});
+
 /** 验证思考等级工作区写入、默认 auto 和运行时读取。 */
 test('思考等级保存到工作区配置且实时读取，非法值回退 auto', async () => {
     const vscode = require('vscode') as typeof import('vscode');

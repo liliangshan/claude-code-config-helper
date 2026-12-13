@@ -1870,6 +1870,9 @@ select:focus-visible {
     bottom: calc(100% + var(--lls-space-2));
     transform: translateX(-50%) translateY(8px);
     padding: var(--lls-space-2) var(--lls-space-3);
+    width: max-content;
+    max-width: calc(100% - 2 * var(--lls-space-3));
+    overflow-wrap: anywhere;
     background: var(--lls-bg-elevated);
     border: 1px solid var(--lls-border);
     border-radius: var(--lls-radius-md);
@@ -1882,22 +1885,22 @@ select:focus-visible {
     z-index: 10;
 }
 
-.chat-toast[data-visible='true'] {
+.chat-toast.chat-toast--visible {
     opacity: 1;
     transform: translateX(-50%) translateY(0);
 }
 
-.chat-toast[data-kind='error'] {
+.chat-toast[data-level='error'] {
     border-color: var(--lls-error);
     color: var(--lls-error);
 }
 
-.chat-toast[data-kind='success'] {
+.chat-toast[data-level='success'] {
     border-color: var(--lls-success);
     color: var(--lls-success);
 }
 
-.chat-toast[data-kind='warning'] {
+.chat-toast:is([data-level='warn'], [data-level='warning']) {
     border-color: var(--lls-warning);
     color: var(--lls-warning);
 }
@@ -3774,3 +3777,127 @@ code.inlineCode_-a7MRw:hover .inlineCopyIcon_-a7MRw {
     font-size: 10px;
 }
 .session-list__time { white-space: nowrap; }
+
+/* Match the nearby context and task status panels, leaving the composer ring unobstructed. */
+.task-queue[hidden], .task-queue ol[hidden] { display: none; }
+.task-queue {
+    display: flex;
+    flex: 0 1 auto;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    max-height: min(30vh, 240px);
+    margin-bottom: var(--lls-space-2);
+    overflow: hidden;
+    border: 1px solid var(--lls-border);
+    border-radius: var(--lls-radius-md);
+    background: var(--lls-bg-elevated);
+    color: var(--lls-fg);
+    font-size: var(--lls-font-sm);
+}
+.task-queue__bar, .task-queue li {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--lls-space-2);
+    padding: 5px var(--lls-space-3);
+}
+.task-queue__bar { flex: 0 0 auto; justify-content: space-between; }
+.task-queue__reason { flex: 0 0 auto; padding: 0 var(--lls-space-3) 5px; color: var(--lls-fg-muted); overflow-wrap: anywhere; }
+.task-queue ol {
+    min-height: 0;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+}
+.task-queue li { min-height: 35px; border-top: 1px solid var(--lls-border); }
+.task-queue__status, .task-queue__actions {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--lls-space-1);
+    min-width: 0;
+}
+.task-queue__status { flex: 0 0 auto; gap: var(--lls-space-2); }
+.task-queue__actions { flex-wrap: wrap; justify-content: flex-end; margin-inline-start: auto; }
+.task-queue__title { font-weight: 600; }
+.task-queue__count, .task-queue__paused, .task-queue__badge {
+    padding: 2px 7px;
+    border-radius: var(--lls-radius-pill);
+    background: var(--lls-bg-hover);
+    color: var(--lls-fg-muted);
+    font-size: var(--lls-font-xs);
+    line-height: 1.3;
+    white-space: nowrap;
+}
+.task-queue__sequence { color: var(--lls-fg-muted); font: var(--lls-font-xs) var(--lls-mono); }
+.task-queue__badge::before {
+    display: inline-block;
+    width: 5px;
+    height: 5px;
+    margin-inline-end: 5px;
+    border-radius: 50%;
+    background: currentColor;
+    vertical-align: 0.12em;
+    content: '';
+}
+.task-queue li:is([data-state='running'], [data-state='dispatching']) {
+    background: color-mix(in srgb, var(--lls-info) 8%, var(--lls-bg-elevated));
+    box-shadow: inset 2px 0 var(--lls-info);
+}
+.task-queue li:is([data-state='running'], [data-state='dispatching']) .task-queue__badge { color: var(--lls-info); }
+.task-queue li:is([data-state='unknown'], [data-state='editing']) .task-queue__badge, .task-queue__paused { color: var(--lls-warning); }
+.task-queue li[data-state='failed'] .task-queue__badge { color: var(--lls-error); }
+.task-queue__text { min-width: 0; flex: 1 1 60px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-queue button {
+    min-height: 24px;
+    max-width: 100%;
+    padding: 3px 6px;
+    border: 1px solid transparent;
+    border-radius: var(--lls-radius-sm);
+    background: transparent;
+    color: var(--lls-fg-muted);
+    font: inherit;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+}
+.task-queue button:hover { background: var(--lls-bg-hover); color: var(--lls-fg); }
+.task-queue button:focus-visible, .task-queue textarea:focus-visible { outline: 1px solid var(--lls-border-strong); outline-offset: -1px; }
+.task-queue button.task-queue__toggle { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--lls-space-1) 6px; color: var(--lls-fg); }
+.task-queue__chevron { color: var(--lls-fg-muted); font-size: var(--lls-font-xl); line-height: 1; transition: transform var(--lls-transition-fast); }
+.task-queue__toggle[aria-expanded='true'] .task-queue__chevron { transform: rotate(90deg); }
+.task-queue button.task-queue__stop {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 25px;
+    padding: 0;
+    border-color: var(--lls-border);
+    color: var(--lls-error);
+}
+.task-queue__stop-icon { width: 8px; height: 8px; border-radius: 1px; background: currentColor; }
+.task-queue textarea {
+    flex: 1 1 100%;
+    width: 100%;
+    min-width: 0;
+    padding: 6px 8px;
+    resize: vertical;
+    border: 1px solid var(--vscode-input-border, var(--lls-border));
+    border-radius: var(--lls-radius-sm);
+    background: var(--lls-bg-input);
+    color: var(--vscode-input-foreground, var(--lls-fg));
+    font: inherit;
+}
+.task-queue__attachments, .task-queue__preview, .task-queue__attachment-hint { flex: 1 1 100%; min-width: 0; }
+.task-queue__attachments { gap: var(--lls-space-1); margin: 0; padding: 0; }
+.task-queue__attachments .attachment-pill { min-width: 0; max-width: 100%; }
+.task-queue__attachments .attachment-pill__label { min-width: 0; }
+.task-queue__attachments button.attachment-pill__remove { flex: 0 0 auto; min-height: 0; padding: 0 3px; }
+.task-queue__attachments button.task-queue__preview-button { padding: 0; min-height: 0; text-align: start; }
+.task-queue__preview figure { margin: 0; max-width: 100%; }
+.task-queue__preview img { max-width: 100%; max-height: 120px; object-fit: contain; }
+.task-queue__preview figcaption { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-queue__attachment-hint { color: var(--lls-fg-muted); overflow-wrap: anywhere; }
+.task-queue button:disabled { opacity: 0.5; cursor: default; }
+@media (prefers-reduced-motion: reduce) { .task-queue__chevron { transition: none; } }

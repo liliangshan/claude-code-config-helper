@@ -302,6 +302,8 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
      * 启用 `--include-partial-messages` 后，CLI 会先发 `content_block_delta` 增量，
      * 再补发一条内容完全相同的聚合 `assistant` 事件；不去重会导致正文与思考各渲染两遍。
      */
+    /** Result frames can be repeated by the CLI. Consume each identified terminal receipt once per process. */
+    private readonly consumedResults = new Set<string>();
     private readonly streamedMessageIds = new Set<string>();
 
     /** tool_use_id → 工具卡片 segment 引用，便于 tool_result 回填。 */
@@ -742,6 +744,10 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
 
         // 4. 流结束；result 事件可能同时携带聚合后的正文，需要先兜底输出再结束。
         if (record.type === 'result') {
+            if (typeof record.uuid === 'string' && record.uuid) {
+                if (this.consumedResults.has(record.uuid)) return {type:'done'};
+                this.consumedResults.add(record.uuid);
+            }
             const result = this.parseResultEvent(record);
             // 只有 CLI result 代表整轮结束；message_stop 和工具响应结束不能启动压缩。
             return result.type === 'segments' || result.type === 'done'

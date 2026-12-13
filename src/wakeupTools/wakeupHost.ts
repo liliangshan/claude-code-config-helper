@@ -77,11 +77,13 @@ export class WakeupHost implements WakeupToolExecutor {
         if (!prompt) return this.error('`prompt` is required and must be a non-empty string.');
 
         const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : undefined;
-        const at = this.parseAt(args.at);
+        // Some tool clients fill an unused optional time with null or blank text.
+        const rawAt = typeof args.at === 'string' ? args.at.trim() || undefined : args.at ?? undefined;
+        const at = this.parseAt(rawAt);
         const delaySeconds = this.parseDelaySeconds(args.delaySeconds);
         const intervalSeconds = this.parseDelaySeconds(args.intervalSeconds);
         const repeatCount = this.parseRepeatCount(args.repeatCount);
-        if (args.at !== undefined && at === undefined) return this.error('`at` must be a representable future date.');
+        if (rawAt !== undefined && at === undefined) return this.error('`at` must be a representable future date.');
         if (at === undefined && delaySeconds === undefined) {
             return this.error(
                 'Provide a time: either `delaySeconds` (a positive number of seconds from now) '

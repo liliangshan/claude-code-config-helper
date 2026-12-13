@@ -10,6 +10,7 @@ import { independentChatDefaults } from './defaults';
 import { EditorConversationStore, type EditorConversation, type EditorSettings } from './store';
 import { editorSessionLimit, unopenedEditorHistory } from './history';
 import { postChatAd } from '../chat/topAd';
+import { localEditorOwner, retainEditorOwner } from './localOwners';
 import { EditorChatRuntime } from './runtime';
 
 /** A disposed tab keeps its slot until this specific runtime confirms child exit and lock release. */
@@ -18,6 +19,7 @@ interface EditorEntry {
     runtime?: EditorChatRuntime;
     closing?: Promise<void>;
     closeFailed?: boolean;
+    release?:()=>Promise<void>;
 }
 
 /** Manager tracks opening/closing slots as well as visible panels to avoid duplicate CLI processes. */
@@ -47,7 +49,7 @@ export class EditorChatManager {
         const runtime = entry.runtime;
         if (!runtime) return Promise.reject(new Error('Conversation owner unavailable'));
         entry.closeFailed = false;
-        entry.closing = runtime.close().finally(() => {
+        entry.closing = (entry.release ? entry.release() : runtime.close()).then(()=>{if(this.active.get(id)===entry)this.active.delete(id);}).finally(() => {
             if (this.active.get(id) !== entry) return;
             if (runtime.ownershipReleased) this.active.delete(id);
             else entry.closeFailed = true;
@@ -95,7 +97,7 @@ export class EditorChatManager {
                 if (opened) { if (opened.closing) throw new Error('Conversation is still closing'); opened.panel.reveal(); return; }
                 const entry = entries.find(item => item.id === choice.id)!;
                 if (entry.error) throw new Error(entry.error);
-                if (entry.occupied) {
+                if (entry.occupied && !localEditorOwner(cwd,entry.id)) {
                     await new EditorConversationStore(cwd, entry.id).recover();
                 }
                 existing = entry.conversation;
@@ -104,7 +106,7 @@ export class EditorChatManager {
             const unopened = unopenedEditorHistory(entries, new Set(this.active.keys()));
             const blocked: string[] = [];
             for (const entry of unopened) {
-                if (entry.occupied) {
+                if (entry.occupied && !localEditorOwner(cwd,entry.id)) {
                     try { await new EditorConversationStore(cwd, entry.id).recover(); }
                     catch (error) { blocked.push(`${entry.conversation!.title}: ${String(error)}`); continue; }
                 }
@@ -121,7 +123,9 @@ export class EditorChatManager {
         const id = existing?.conversationId ?? randomUUID();
         const data: EditorConversation = existing ?? { version: 1, conversationId: id, cwd, title: `Chat ${new Date().toLocaleTimeString()}`,
             createdAt: Date.now(), updatedAt: Date.now(), revision: 0, settings, messages: [], lastRunState: 'idle' };
-        const store = new EditorConversationStore(cwd, id); await store.acquire();
+        const shared=localEditorOwner(cwd,id), store = new EditorConversationStore(cwd, id);
+        if(shared){await this.createPanel(shared.data,store,undefined,shared);return;}
+        await store.acquire();
         try {
             await this.assertSessionAvailable(data);
             if (!existing) await store.save(data);
@@ -163,6 +167,8 @@ export class EditorChatManager {
             const maximum = this.maximumOpen();
             if (this.active.size >= maximum) throw new Error(this.limitMessage(maximum));
             const store = new EditorConversationStore(cwd, state.editorConversationId); const data = await store.load();
+            const shared=localEditorOwner(cwd,state.editorConversationId);
+            if(shared){await this.createPanel(shared.data,store,panel,shared);return;}
             try { await store.acquire(); }
             catch (error) {
                 if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
@@ -177,13 +183,14 @@ export class EditorChatManager {
         try { await action; } catch (error) { panel.dispose(); void vscode.window.showWarningMessage(`无法恢复任务会话，请从列表检查占用后恢复：${String(error)}`); }
     }
     /** Reuse shared chat polish, thinking disclosures and owned runtime in an independent editor document. */
-    private async createPanel(data: EditorConversation, store: EditorConversationStore, restoredPanel?: vscode.WebviewPanel): Promise<void> {
+    private async createPanel(data: EditorConversation, store: EditorConversationStore, restoredPanel?: vscode.WebviewPanel, shared?:EditorChatRuntime): Promise<void> {
         const panel = restoredPanel ?? vscode.window.createWebviewPanel('claudeRouter.editorChat', data.title, vscode.ViewColumn.Active, {
             enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, 'media')]
         });
         panel.webview.options = { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, 'media')] };
-        const runtime = new EditorChatRuntime(data, store, panel, this.manager, () => this.open(), () => this.open(true));
-        const entry: EditorEntry = { panel, runtime }; this.active.set(data.conversationId, entry);
+        const runtime = shared ?? new EditorChatRuntime(data, store, panel, this.manager, () => this.open(), () => this.open(true));
+        const view=randomUUID();
+        const entry: EditorEntry = { panel, runtime, release:retainEditorOwner(runtime,view,panel) }; this.active.set(data.conversationId, entry);
         panel.onDidDispose(() => {
             if (this.disposed) return; // VS Code owns tab restoration during window reload.
             void this.closeEntry(data.conversationId, entry).catch(error => {
@@ -199,18 +206,19 @@ export class EditorChatManager {
                     await panel.webview.postMessage({ type: 'from-extension', message: { type: 'clipboard/result', requestId: message.requestId, ok } });
                 })().catch(() => {}); return;
             }
-            void runtime.receive(message).catch(error => { void panel.webview.postMessage({ type: 'from-extension', message: { type: 'toast', level: 'error', text: String(error) } }); });
+            if(entry.closing || this.active.get(data.conversationId)!==entry)return;
+            void runtime.receive(message,view).catch(error => { void panel.webview.postMessage({ type: 'from-extension', message: { type: 'toast', level: 'error', text: String(error) } }); });
         });
         try {
             const root = vscode.Uri.joinPath(this.context.extensionUri, 'media', 'chat');
             let html = await fs.readFile(vscode.Uri.joinPath(root, 'index.html').fsPath, 'utf8');
             const replacements: Record<string, string> = { cspSource: panel.webview.cspSource, nonce: createWebviewNonce() };
-            for (const [key, file] of Object.entries({ permissionStyleUri: 'permissionPicker.css', permissionScriptUri: 'permissionPicker.js', chatPolishStyleUri: 'chatPolish.css', thinkingScriptUri: 'thinking.js', remoteOfficeStyleUri: 'remoteOffice.css', remoteOfficeScriptUri: 'remoteOffice.js', imageStyleUri: 'imageGeneration.css', imageScriptUri: 'imageGeneration.js', styleUri: 'style.css', cacheSolutionScriptUri: 'cacheSolution.js', clipboardUri: 'clipboard.js', markdownLinksUri: 'markdownLinks.js', scriptUri: 'main.js' })) replacements[key] = String(panel.webview.asWebviewUri(vscode.Uri.joinPath(root, file)));
+            for (const [key, file] of Object.entries({ permissionStyleUri: 'permissionPicker.css', permissionScriptUri: 'permissionPicker.js', chatPolishStyleUri: 'chatPolish.css', thinkingScriptUri: 'thinking.js', remoteOfficeStyleUri: 'remoteOffice.css', remoteOfficeScriptUri: 'remoteOffice.js', imageStyleUri: 'imageGeneration.css', imageScriptUri: 'imageGeneration.js', styleUri: 'style.css', cacheSolutionScriptUri: 'cacheSolution.js', clipboardUri: 'clipboard.js', markdownLinksUri: 'markdownLinks.js', taskQueueScriptUri: 'taskQueue.js', scriptUri: 'main.js' })) replacements[key] = String(panel.webview.asWebviewUri(vscode.Uri.joinPath(root, file)));
             html = html.replace(/{{(\w+)}}/g, (match, key: string) => replacements[key] ?? match);
             // Persist identity before asynchronous CLI startup or an early window reload.
             const identity = JSON.stringify({ editorConversationId: data.conversationId, cwd: data.cwd }).replace(/</g, '\\u003c');
             const bootstrap = `<script nonce="${replacements.nonce}">const api=acquireVsCodeApi();api.setState(${identity});window.acquireVsCodeApi=()=>api;</script>`;
-            html = html.replace('<body>', '<body>' + bootstrap);
+            html = html.replace('<body>', '<body data-independent-queue>' + bootstrap);
             if (entry.closing) return; panel.webview.html = html;
             await runtime.start();
         } catch (error) {
@@ -223,7 +231,7 @@ export class EditorChatManager {
     public async prepareCliUpdate(): Promise<{ resume: (path: string) => Promise<string[]>; errors: string[] }> {
         const runtimes: EditorChatRuntime[] = []; const errors: string[] = [];
         for (const entry of this.active.values()) {
-            if (entry.closing || !entry.runtime) continue;
+            if (entry.closing || !entry.runtime || entry.runtime.hasLeftOwner()) continue;
             try { if (await entry.runtime.prepareCliUpdate()) runtimes.push(entry.runtime); }
             catch (error) { errors.push(`${entry.panel.title}: ${String(error)}`); }
         }

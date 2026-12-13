@@ -1,0 +1,196 @@
+/** @file One local task dispatcher per independent runtime, shared by all its presentations. */
+import type { ChatComposerAttachment } from '../chat/protocol';
+import { ChatQueue, type Completion } from './queue';
+import type { Dispatch, Outcome, QueueIdentity } from './model';
+import { queueKey } from './model';
+import { QueuePreparationError, queueMessage, desktopQueueView, requiresDirectQueueSend, type QueueMessage, type QueueRequest, type QueueView } from './protocol';
+import { handleQueueAttachment } from './desktopAttachments';
+import { QueueAttachmentError } from './attachments';
+import { remoteQueueOperation, type RemoteQueueInput, type RemoteQueueContext } from './remote';
+import { notifyRemoteChange, type RemoteRuntime } from '../remoteWorkspace/registry';
+import { QueueLink } from './link';
+
+interface Hooks {
+    runtime:RemoteRuntime;
+    finalReply():string;
+    /** Current workspace-private directory and host-owned conversation generation. */
+    location(): {root:string; id:QueueIdentity} | undefined;
+    /** Capture only the explicitly registered directory for this independent conversation. */
+    desktopBinding?(): string | undefined;
+    predecessor?():import('./queue').LegacyTurn|undefined;
+    /** Only the runtime holding this exact grant can attest to an idle dispatch. */
+    idleOutcome(grant:Dispatch):Outcome|undefined;
+    /** Forget only the original logical dispatch after its durable stop. */
+    settled(grant:Dispatch):void;
+    ready(ownWrite:boolean):boolean;
+    /** An explicit stop in progress is a temporary write gate, not an untracked predecessor. */
+    stopping():boolean;
+    send(grant:Dispatch,text:string,attachments?:ChatComposerAttachment[]):Promise<void>;
+    publish(snapshot:QueueView, editorFor:(item:string)=>string|undefined):void;
+    reply(view:string,message:QueueMessage|{type:'toast';level:'warn';text:string}):void;
+}
+interface Slot { key:string; q:ChatQueue; link:QueueLink }
+
+/** Never schedules from a Webview. One writer lease and one physical invocation for a claimed revision. */
+export class IndependentQueue {
+    private slot?:Slot;
+    private opening?:Promise<Slot>;
+    private generation=0;
+    private fenced=0;
+    private closed=false;
+    private atWrite=false;
+    private pumping=false;
+    private again=false;
+    private active?:{slot:Slot;grant:Dispatch;invoked:boolean};
+    /** Runtime owns readiness, target identity, the final stdin callback and presentation routing. */
+    constructor(private readonly hooks:Hooks) {}
+    /** Opaque process-local reservation used to arbitrate parallel remote/desktop inputs. */
+    get execution():Dispatch|undefined {return this.active?.grant;}
+    /** Compare against the current runtime generation, never an incoming Webview path. */
+    private current(s:Slot):boolean { const l=this.hooks.location(); return !this.closed&&!this.fenced&&this.slot===s&&!!l&&queueKey(l.id)===s.key; }
+    /** Open only after checking identity and acquiring disk ownership. A second window cannot take it over. */
+    private async open():Promise<Slot> {
+        if(this.closed||this.fenced) throw Error('会话正在切换，草稿已保留。');
+        if(this.slot&&this.current(this.slot))return this.slot;
+        if(this.opening)return this.opening;
+        const l=this.hooks.location(), epoch=this.generation;
+        if(!l)throw Error('没有可用的工作区私有存储，草稿已保留。');
+        const open=async()=>{
+            if(this.slot)await this.release();
+            const key=queueKey(l.id);
+            let s:Slot;
+            const link=new QueueLink(this.hooks.runtime);
+            const q=await ChatQueue.open(l.root,l.id,{isCurrent:()=>this.current(s),canWrite:()=>this.hooks.ready(this.atWrite),
+                // Reviewing a recovered checkpoint must not displace an in-memory dispatch or a pending write.
+                stopping:this.hooks.stopping,
+                canReview:()=>!this.active && !this.atWrite,
+                predecessor:this.hooks.predecessor, changed:()=>{if(this.current(s)){this.publish(s);this.wake();}},
+                desktopBinding:this.hooks.desktopBinding,
+                canDispatchRemote:link.allowed,confirmRemote:link.confirm,committed:link.committed,finalReply:this.hooks.finalReply});
+            s={key,q,link}; this.slot=s;
+            if(epoch!==this.generation||!this.current(s)){await this.release();throw Error('会话已改变');} return s;
+        };
+        this.opening=open();try{return await this.opening;}finally{this.opening=undefined;}
+    }
+    /** Reuse identical idle evidence for local and remote stop requests. */
+    private idle(s:Slot,a=this.active){
+        return {
+            outcome:(id:string)=>a && a===this.active && a.slot===s && a.invoked && a.grant.executionId===id && this.current(s)
+                ? this.hooks.idleOutcome(a.grant) : undefined,
+            release:()=>{ if(a && this.active===a){this.active=undefined;this.hooks.settled(a.grant);} }
+        };
+    }
+    /** Publish live work, retained failed text and the latest pause marker. Only its owner can edit an item. */
+    private publish(s:Slot):void {
+        if(!this.current(s))return;
+        const v=s.q.snapshot();
+        this.hooks.publish(desktopQueueView(v,this.idle(s).outcome),item=>v.items.find(i=>i.itemId===item)?.editor);
+        notifyRemoteChange();
+    }
+    /** Route an authenticated remote operation through the existing independent dispatcher. */
+    async receiveRemote(r:RemoteQueueInput,c:RemoteQueueContext,stop:(current:()=>boolean)=>Promise<void>,runId:()=>string) {
+        const s=await this.open();
+        if(!this.current(s)||!c.current())throw Error('STALE_TARGET');
+        s.link.observe(c);
+        const {dispatch,...response}=await remoteQueueOperation(s.q,r,c,stop,runId,()=>this.publish(s),this.idle(s));
+        c.runAfterReply(()=>{if(dispatch)void this.deliver(s,dispatch).catch(()=>{});else this.wake();});
+        return response;
+    }
+    /** Restore pending receipts for this exact independent generation without showing its editor. */
+    async boundQueue():Promise<ChatQueue>{return (await this.open()).q;}
+    /** A paused or editing queue still owns its position ahead of legacy direct sends. */
+    hasPending():boolean {return !!this.slot && this.current(this.slot) && this.slot.q.hasWork();}
+    /** Return the version of this conversation's live private queue without loading a history. */
+    get version():number|undefined {return this.slot && this.current(this.slot) ? this.slot.q.version : undefined;}
+    /** Handle only this runtime's view intent. Receipts go back to their own view, snapshots to all attached views. */
+    async receive(m:QueueRequest,view:string,live:()=>boolean):Promise<void> {
+        const receipt=(accepted:boolean,kind:'saved'|'written')=>{if(live()&&m.type==='queue/submit')this.hooks.reply(view,{type:'queue/receipt',queueId:m.queueId,submissionId:m.submissionId,draftRevision:m.draftRevision,accepted,kind});};
+        try{
+            const s=await this.open();if(!live()||!this.current(s)||(m.type!=='queue/read'&&m.queueId!==s.key))throw Error('原会话已改变，草稿已保留。');
+            if(m.type==='queue/submit'){
+                if(typeof m.text!=='string'||!Number.isSafeInteger(m.draftRevision)||(m.attachments!==undefined&&!Array.isArray(m.attachments)))throw Error('提交内容无效');
+                const directOnly=requiresDirectQueueSend(m);
+                const {dispatch}=await s.q.submit(m.submissionId,m.text,directOnly,directOnly?[]:m.attachments);
+                if(!directOnly)receipt(true,'saved');this.publish(s);
+                if(dispatch){const written=await this.deliver(s,dispatch,directOnly?m.attachments:undefined);if(directOnly)receipt(written,'written');}
+                else if(directOnly)receipt(false,'written');
+            }else if(m.type==='queue/edit'){
+                if(m.action==='save'&&typeof m.text==='string'&&requiresDirectQueueSend({text:m.text}))throw Error('斜杠命令只能在会话空闲时直接发送。');
+                await s.q.edit(m.action,m.itemId,m.revision,view,m.text,m.attachments);
+            }else if(m.type==='queue/pick'||m.type==='queue/preview'){
+                await handleQueueAttachment(s.q,m,view,()=>live()&&this.current(s),v=>this.hooks.reply(view,v));return;
+            }else if(m.type==='queue/stopItem'||m.type==='queue/reviewStop'){
+                if(!m.executionId)throw Error('QUEUE_CONFLICT');
+                if(m.type==='queue/stopItem'){
+                    const idle=this.idle(s);
+                    await s.q.stopItem(m.itemId,m.revision,m.version,undefined,live,idle.outcome,m.executionId);
+                    idle.release();
+                }else await s.q.reviewUnknown({...m,hold:true,current:live});
+            }else if(m.type==='queue/pause'||m.type==='queue/resume'){
+                if(m.version!==s.q.snapshot().queueVersion)throw Error('队列已更新，请按当前状态操作。');
+                if(m.type==='queue/pause')await s.q.pause('manual',{version:m.version,current:live});else await s.q.resume(m.version,m.acknowledgeUnknown);
+            }
+            this.publish(s);this.wake();
+        }catch(error){receipt(false,'saved');if(!live())return;
+            if(m.type==='queue/read')this.hooks.reply(view,{type:'queue/snapshot',snapshot:null});
+            this.hooks.reply(view,{type:'toast',level:'warn',text:error instanceof Error && !('code' in error)?queueMessage(error.message):'队列不可写，请核对其他窗口；草稿已保留。'});
+        }
+    }
+    /** Reserve the original runtime before any async preparation; pre-write failure and ambiguity are distinct. */
+    private async deliver(s:Slot,grant:Dispatch,attachments?:ChatComposerAttachment[]):Promise<boolean>{
+        if(!this.current(s))return false;
+        const a={slot:s,grant,invoked:false};this.active=a;
+        try {
+            const saved = grant.attachments?.length ? await s.q.resolveDispatch(grant,true) : attachments;
+            if (!this.current(s) || this.active !== a) return false;
+            await this.hooks.send(grant,grant.text,saved);
+            if (!a.invoked) throw Error('任务未写入 CLI');
+            return true;
+        } catch (error) {
+            if (this.active === a) {
+                try {
+                    const changed = a.invoked
+                        ? await s.q.finish(grant,'unknown',grant.executionId)
+                        : await s.q.refuse(grant);
+                    if ((changed || error instanceof QueueAttachmentError) && this.current(s)) this.hooks.reply('*', {type:'toast',level:'warn',text:a.invoked
+                        ? '发送结果待核对，队列已暂停，不会自动重发。'
+                        : error instanceof QueueAttachmentError ? error.message
+                        : error instanceof QueuePreparationError ? error.userMessage : '并行任务未写入 CLI，队列已暂停。请检查当前会话的 CLI 或模型配置。'});
+                } finally { this.active=undefined; this.publish(s); }
+            }
+            return false;
+        }
+    }
+    /** The callback invokes the actual stdin operation synchronously after the final owner and target checks. */
+    async write(grant:Dispatch,invoke:()=>Promise<void>):Promise<void>{
+        const a=this.active;if(!a||a.grant!==grant||!this.current(a.slot))throw Error('过期的发送');
+        let pipe:Promise<void>|undefined;this.atWrite=true;
+        try{const ok=await a.slot.q.write(grant,()=>{a.invoked=true;pipe=invoke();void pipe.catch(()=>{});return {runId:grant.executionId};});
+            if(!ok)throw Error('队列已暂停');}finally{this.atWrite=false;}
+        await pipe;this.publish(a.slot);
+    }
+    /** A captured logical execution, not the mutable current task, is required to advance the queue. */
+    async finish(grant:Dispatch|undefined,outcome:Completion,hold=false):Promise<void>{
+        const a=this.active;if(!a||a.grant!==grant||!a.invoked)return;
+        if(await a.slot.q.finish(a.grant,outcome,a.grant.executionId,hold)&&this.active===a){this.active=undefined;this.publish(a.slot);this.wake();}
+    }
+    /** Coalesce readiness signals. The disk claim, not the signal, grants permission to write. */
+    wake():void {
+        const s=this.slot;if(!s||!this.current(s)||this.active||!this.hooks.ready(false))return;
+        if(this.pumping){this.again=true;return;}
+        const v=s.q.snapshot();if(v.pausedReason||v.activeItemId||v.items.find(i=>i.state==='waiting'||i.state==='editing')?.state!=='waiting')return;
+        this.pumping=true;
+        void s.q.claim().then(async g=>{this.publish(s);if(g)await this.deliver(s,g);}).catch(()=>{this.hooks.reply('*',{type:'toast',level:'warn',text:'队列未能安全写入，已停止自动派发。'});}).finally(()=>{this.pumping=false;if(this.again){this.again=false;this.wake();}});
+    }
+    /** Close the write gate synchronously before asking the CLI to stop. */
+    stop():Promise<void>{const s=this.slot;return s?s.q.pause('stopped').then(()=>this.publish(s)):Promise.resolve();}
+    /** A destroyed edit owner cannot silently unlock its old saved text for execution. */
+    async detach(view:string):Promise<void>{const s=this.slot;if(!s)return;await s.q.detachEditor(view);this.publish(s);}
+    /** Prevent delivery across the whole history-switch operation, including disk reads and modal awaits. */
+    fence():()=>Promise<void>{this.fenced++;this.generation++;const s=this.slot;const stop=s?.q.pause();void stop?.catch(()=>{});
+        return async()=>{try{await stop;if(s&&this.slot===s&&queueKey(this.hooks.location()!.id)!==s.key)await this.release();}finally{this.fenced--;}};}
+    /** Retain checkpoints and release only this runtime's writer. Interrupted writes restore as unknown. */
+    private async release():Promise<void>{const s=this.slot;this.slot=undefined;this.active=undefined;if(s)await s.q.close();}
+    /** Invalidate pending opens and reservations before closing the owning runtime. */
+    async close():Promise<void>{this.closed=true;this.generation++;await this.opening?.catch(()=>{});await this.release();}
+}

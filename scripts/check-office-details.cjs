@@ -24,8 +24,13 @@ async function check(driver,url,width,baseline){
     const selector='[data-role="remote-office-open"]';for(let i=0;i<100&&!await ev(`!!document.querySelector('${selector}')`);i++)await new Promise(r=>setTimeout(r,25));
     const pos=await ev(`(()=>{const b=document.querySelector('${selector}');b.scrollIntoView({block:'center'});const r=b.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
     for(const type of ['mousePressed','mouseReleased'])await cmd('Input.dispatchMouseEvent',{type,...pos,button:'left',clickCount:1});
+    const notice=require('../out/remoteWorkspace/status').remoteOfficeLabels('zh-cn').directoryAccess;
+    assert.ok(notice.includes('任务摘要') && notice.includes('电脑附件'));
     const result=await ev(`(()=>{
         const f=officeFixture,p=()=>document.querySelector('dialog[open] .remote-office-dialog__detail');
+        const access=${JSON.stringify(notice)};
+        f.language('zh-cn');f.show('warning',access);
+        const queueAccess=p()?.textContent===access && p().scrollWidth<=p().clientWidth+1;
         const plain=(kind,detail,code)=>{f.show(kind,detail,code);return p()?.textContent===detail;};
         const translated=(code,expected)=>{f.show('error','Context: FIXTURE_PC',code);return p()?.textContent===expected+' ('+code+')';};
         f.language('zh-cn');const literal=[plain('info','Machine: MY_PC'),plain('warning','Directory: API_V2'),plain('info','HTTPS_REQUIRED'),plain('error','Context: STALE_TARGET'),plain('info','Machine: HTTPS_REQUIRED','HTTPS_REQUIRED'),plain('error','Folder: API_V2','not a code')].every(Boolean);
@@ -35,7 +40,7 @@ async function check(driver,url,width,baseline){
         const generic=translated('FIXTURE_UNKNOWN','Impossible de terminer cette étape. Réessayez.');
         const long='设备详情：<fixture>\\nDirectory: '+ 'LONG_DIRECTORY_'.repeat(20)+'API_V2';
         const exact=plain('info',long);const d=p().closest('dialog');const fits=p().scrollWidth<=p().clientWidth+1 && d.scrollWidth<=d.clientWidth+1;
-        return {literal,local,english,special,generic,exact,fits};})()`);
+        return {queueAccess,literal,local,english,special,generic,exact,fits};})()`);
     console.log(JSON.stringify({width,...result}));
     if(!baseline)assert.ok(Object.values(result).every(Boolean),'Detail or fallback mismatch');
     await cmd('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});

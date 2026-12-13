@@ -1,5 +1,5 @@
 /** @file Main-chat command provenance for remote replies; this token never grants or blocks local admission. */
-export const mainRemoteToken: { owner?: object; commandId?: string; target?: string; completed?: boolean; outputCommandId?: string } = {};
+export const mainRemoteToken: { predecessor?: import('../chatQueue/queue').LegacyTurn; verified?:boolean; owner?: object; commandId?: string; target?: string; completed?: boolean; outputCommandId?: string } = {};
 
 /** Match only an unfinished remote command so unrelated local messages do not acquire its reply identity. */
 export function hasMainRemoteToken(commandId?: string): boolean {

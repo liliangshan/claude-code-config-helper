@@ -557,12 +557,13 @@ export function trimInMemoryChatMessages(): void {
  * @param role 消息角色。
  * @param text 消息文本。
  */
-export async function appendLocalChatMessage(role: ChatMessage['role'], text: string, segments?: ChatSegment[], route: ChatRoute = chatRouteState.active): Promise<void> {
+export async function appendLocalChatMessage(role: ChatMessage['role'], text: string, segments?: ChatSegment[], route: ChatRoute = chatRouteState.active, privateAttachmentPrompt = false): Promise<void> {
     const message: ChatMessage = {
         id: `msg-${Date.now()}-${Math.random().toString(16).slice(2)}`,
         role,
         // 同时保存原始 text，方便 user 消息重发与前端 fallback 渲染。
         text,
+        ...(privateAttachmentPrompt ? {privateAttachmentPrompt:true as const} : {}),
         segments: segments ?? [{ kind: 'markdown', text }],
         route,
         createdAt: Date.now()

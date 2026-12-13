@@ -1,0 +1,70 @@
+/** @file Desktop-only Webview intents. The opaque queue ID is a fence, never a path or a routing instruction. */
+import type { QueueItem, QueueSnapshot, PauseReason } from './model';
+import type { ChatComposerAttachment, ChatSegment } from '../chat/protocol';
+import type { QueueAttachmentInput } from './attachments';
+export type QueueAttachmentTarget = {queueId:string; itemId:string; revision:number};
+export type QueueRequest = {type:'queue/read'}
+    | {type:'queue/submit'; queueId:string; submissionId:string; draftRevision:number; text:string; attachments?:ChatComposerAttachment[]}
+    | (QueueAttachmentTarget & {type:'queue/edit'; action:'begin'|'cancel'|'save'|'remove'; text?:string; attachments?:QueueAttachmentInput[]})
+    | (QueueAttachmentTarget & {type:'queue/pick'; requestId:string})
+    | (QueueAttachmentTarget & {type:'queue/preview'; resourceId:string; requestId:string})
+    | (QueueAttachmentTarget & {type:'queue/stopItem'|'queue/reviewStop';version:number;executionId:string})
+    | {type:'queue/pause'|'queue/resume'; queueId:string; version:number; acknowledgeUnknown?:string};
+export interface QueueView { queueId:string; version:number; paused:PauseReason|null; items:QueueViewItem[]; unknownId?:string; idleId?:string }
+type QueueViewItem = Pick<QueueItem,'itemId'|'revision'|'text'|'state'|'sequence'|'failureReason'> & {
+    editableHere?:boolean; attachments?:{resourceId:string; name:string; image:boolean}[];
+};
+export type QueueMessage = {type:'queue/snapshot'; snapshot:QueueView|null}
+    | {type:'queue/receipt'; queueId:string; submissionId:string; draftRevision:number; accepted:boolean; kind:'saved'|'written'}
+    | (QueueAttachmentTarget & {type:'queue/picked'; requestId:string; attachments:ChatComposerAttachment[]})
+    | (QueueAttachmentTarget & {type:'queue/previewResult'; requestId:string; resourceId:string; image:Pick<ChatSegment,'imageUrl'|'alt'|'mediaType'> | null});
+
+/** Select live work in FIFO order. An unknown receipt is live only while it still owns the active slot. */
+export function pendingQueueItems(snapshot: QueueSnapshot): QueueItem[] {
+    return snapshot.items.filter(i => i.itemId === snapshot.activeItemId || i.state === 'waiting' || i.state === 'editing');
+}
+
+/** Build a desktop snapshot for all presentations. Retained failures follow live work, as on mobile,
+ * so an old receipt cannot take the current task's #1. Only the view is numbered, never the checkpoint. */
+export function desktopQueueView(snapshot: QueueSnapshot, idle?:(id:string)=>unknown): QueueView {
+    const {queueId,queueVersion,pausedReason,activeItemId,items} = snapshot;
+    const pending = pendingQueueItems(snapshot);
+    const marker = (pausedReason === 'cancelled' || pausedReason === 'failed')
+        && [...items].reverse().find(i => i.state === pausedReason);
+    const retained = items.filter(i => (i.state === 'failed' && (i.text || i.attachments)) || i === marker);
+    const active=pending.find(i=>i.itemId===activeItemId);
+    const execution=active?.execution;
+    return {queueId,version:queueVersion,paused:pausedReason,
+        idleId:active?.state==='running' && execution?.stage==='written' && idle?.(execution.id) ? execution.id : undefined,
+        unknownId:pending.find(i => i.itemId === activeItemId && i.state === 'unknown')?.execution?.id,
+        items:pending.concat(retained).map(queueViewItem)};
+}
+
+/** Project only safe display fields. The row index changes independently of item identity and revision. */
+function queueViewItem({itemId,revision,state,text,attachments,failureReason}: QueueItem, index: number): QueueViewItem {
+    return {itemId,revision,state,sequence:index+1,text,failureReason,attachments:attachments?.map(a => ({resourceId:a.id,name:a.name,
+        image:/\.(png|jpe?g|gif|webp|bmp|tiff?)$/i.test(a.id)}))};
+}
+
+/** Explain a failed control action without exposing internal codes or dropping work. */
+export function queueMessage(reason:string):string {
+    switch(reason){
+        case 'QUEUE_OFFLINE':return '电脑与中控尚未恢复连接，任务已保留。连接恢复后请点继续。';
+        case 'QUEUE_TARGET_CHANGED':case 'STALE_TARGET':return '当前授权或会话已变化，任务未发送。请核对原账号、目录和会话。';
+        case 'QUEUE_CONFLICT':case 'NOT_FOUND':return '任务已变化，请按最新队列操作。';
+        case 'REVIEW_REQUIRED':return '上一条可能已执行，请先核对结果。系统不会自动重发。';
+        case 'BUSY':return '原会话仍在处理任务，请等待当前操作结束。';
+        default:return reason;
+    }
+}
+
+/** An actionable, credential-free preparation failure safe to show in a local queue. */
+export class QueuePreparationError extends Error {
+    /** Keep the internal error identity separate from the user-facing text. */
+    constructor(message: string, public readonly userMessage: string) { super(message); }
+}
+
+/** Standalone CLI slash commands require live send; absolute paths remain plain text. */
+export function requiresDirectQueueSend(request: {text:string}): boolean {
+    return /^\s*\/[a-z0-9_-]+(?::[a-z0-9_-]+)*(?=\s|$)/i.test(request.text);
+}
