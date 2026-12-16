@@ -2,6 +2,8 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import { EventEmitter, once } from 'events';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import type { IncomingHttpHeaders } from 'node:http';
 import * as vscode from 'vscode';
 
 import { buildCliCommand } from './cliCommand';
@@ -26,6 +28,22 @@ const STATUS_EVENT = 'status';
  * 不理解 Claude stream-json 协议语义，协议包装由后续 `CliAdapter` 负责。
  */
 export class CliProcess implements vscode.Disposable {
+    private mainCapability?: Buffer;
+    constructor(private readonly options?: { mainRelay: true }) {}
+
+    /** Only the running child can supply a main image admission. No capability is returned to callers. */
+    public captureMainRelay(headers: IncomingHttpHeaders): (() => boolean) | undefined {
+        const child=this.child, expected=this.mainCapability;
+        if (!child || !expected) return;
+        const current=()=>this.child===child && this.mainCapability===expected && this.isRunning()
+            && !this.disposed && !this.stopping.has(child) && !this.interrupted.has(child);
+        if (!current()) return;
+        const bearer=headers.authorization?.match(/^Bearer ([a-f0-9]{64})$/i)?.[1];
+        const key=headers['x-api-key'];
+        const matches=(s:unknown)=>typeof s==='string' && /^[a-f0-9]{64}$/.test(s) && timingSafeEqual(Buffer.from(s,'hex'),expected);
+        if (matches(bearer) || matches(key)) return current;
+        return;
+    }
     /** 内部事件总线，用于订阅 chunk / exit / status。 */
     private readonly emitter = new EventEmitter();
 
@@ -124,6 +142,14 @@ export class CliProcess implements vscode.Disposable {
         let child: ChildProcessWithoutNullStreams | undefined;
         try {
             beforeSpawn?.();
+            // Generate only at physical spawn (also recovery/restart). The reusable config,
+            // argv, MCP configuration and environment summaries never contain the capability.
+            this.mainCapability = undefined;
+            if (this.options?.mainRelay && !childEnv.LLS_EDITOR_PRIVATE_RELAY
+                && /^http:\/\/127\.0\.0\.1:\d{1,5}\/normal$/.test(childEnv.ANTHROPIC_BASE_URL ?? '')) {
+                this.mainCapability = randomBytes(32);
+                childEnv.ANTHROPIC_AUTH_TOKEN = childEnv.ANTHROPIC_API_KEY = this.mainCapability.toString('hex');
+            }
             child = spawn(command.file, command.args, { cwd: config.cwd, env: childEnv, stdio: 'pipe', windowsHide: true,
                 windowsVerbatimArguments: command.windowsVerbatimArguments });
             this.child = child;

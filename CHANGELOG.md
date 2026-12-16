@@ -2,6 +2,120 @@
 
 All notable changes to this extension are documented in this file.
 
+## [3.2.139] - 2026-12-16
+
+### Fixed
+
+- The first reply in a new chat now appears in the main chat as soon as it arrives. Previously, the queue could show a completed task while the chat kept showing a spinner. You no longer need to reopen history to see the reply.
+
+## [3.2.138] - 2026-12-16
+
+### Added
+
+- Linked mobile clients can browse task results for the current conversation. With a compatible controller and client, the list includes up to 20 recent tasks across batches, newest first.
+- The extension checks workspace access and verifies the selected result before sharing its details. Viewing results does not resume the queue or rerun a task.
+
+## [3.2.137] - 2026-12-16
+
+### Changed
+
+- View result now opens the selected task in the Task history dialog instead of expanding the queue row. Choose All tasks to browse the full history.
+- Running tasks show the local time of the last model output (HH:mm:ss). Tool heartbeats and usage updates do not advance the clock.
+- Removed routine request recovery and CLI busy/idle logs. Recovery behavior and failure warnings are unchanged.
+
+## [3.2.136] - 2026-12-16
+
+### Changed
+
+- Normal relay requests no longer log context limits, forwarding URLs, authentication details, request headers or usage summaries. Usage tracking and redacted diagnostics for failures and timeouts remain available.
+
+## [3.2.135] - 2026-12-16
+
+### Fixed
+
+- Main chat keeps the original messages and edit draft when a resend fails. If delivery is uncertain, the extension waits for review instead of sending again.
+- Switching conversations restores the original task queue. Checking a missing submission receipt no longer clears a newer draft or its attachments.
+- Paging through long chats preserves the reading position and selection. Replies outside the visible window now update the unread indicator and native task list.
+- Managed attachments no longer expose private file references in restored messages, copies or resend drafts. Resending requires the original verified files.
+- Failed tasks no longer show progress as a final answer. If a saved result cannot be verified, the queue shows only its summary.
+
+### Remote office
+
+- After the controller update, new extension sign-ins are valid for 100 calendar years unless revoked. Existing sign-ins keep their original expiry. Web, Android WebView and mini-program sessions remain at 365 days.
+
+### Upgrade note
+
+- Use matching extension and chat page versions. If a submission is awaiting confirmation, check the original queue before submitting again.
+
+## [3.2.134] - 2026-12-14
+
+### Added
+
+- Task history now shows intermediate model replies in order, including Task Flow continuations. Each reply can be copied separately. Thinking and tool activity are excluded, and the final answer appears only once.
+
+## [3.2.133] - 2026-12-14
+
+### Added
+
+- Open Task history next to Task Flow to review finished tasks, their final answers and completion times. History is shared by conversations in the same trusted workspace, newest first, under `.LLSOAI/task-history/`. Keep this folder private.
+
+## [3.2.132] - 2026-12-14
+
+### Fixed
+
+- Visible thinking now stays with its own model request instead of accumulating above the first tool in a long reply. Each request keeps its own expand/collapse state in the main, left and editor chats.
+
+## [3.2.131] - 2026-12-14
+
+### Changed
+
+- Main and left chat snapshots now share `.LLSOAI/chat/YYYY-MM-DD/<sessionID>/` by local request date. Each day keeps its own latest request. Compaction can back up the same session’s last request from an earlier day. Existing archives are left in place.
+
+## [3.2.130] - 2026-12-14
+
+### Changed
+
+- Main and left parallel request archives use the native CLI session UUID as the folder name. Latest snapshots and compaction backups retain embedded images, including images returned by tools. Credential filtering still applies to text and structured secrets. Treat these local files as private.
+
+## [3.2.129] - 2026-12-14
+
+### Changed
+
+- Main and left parallel chats now automatically save a local, redacted upstream request snapshot per conversation in `.LLSOAI/chat/` in trusted workspaces. Compaction preserves the previous snapshot and its own input separately. These files can contain private messages, tool output and code. Exclude them from source control, web serving and uploads.
+
+## [3.2.128] - 2026-12-14
+
+### Changed
+
+- The built-in prompt now asks models to use loaded tools directly, avoid duplicate ToolSearch queries, and try at most one different query before switching to an alternative or reporting a blocker.
+
+## [3.2.127] - 2026-12-14
+
+### Fixed
+
+- Task Flow now includes the exact task ID in continuation prompts. Invalid IDs and unchanged statuses no longer trigger unlimited retries in the main, left or editor chats.
+- After three automatic retries without progress, the workflow pauses without advancing its steps or starting the next queued request.
+
+## [3.2.126] - 2026-12-14
+
+### Changed
+
+- The main, left and editor chats now show Task Flow progress and the task queue in one compact, theme-aware panel. Both lists start collapsed and open independently. Queue controls remain available when folded.
+- The queue badge counts all unfinished tasks, including the current turn exactly once. Completed, cancelled and retained failed items are not included.
+
+## [3.2.125] - 2026-12-13
+
+### Added
+
+- With a compatible controller, the Web and WeChat workbenches can show read-only Task Flow progress for the selected main or parallel conversation. Expand the panel above the task queue to see step titles, descriptions and status. Progress updates do not dispatch a task or change queue order. Large lists show a partial-view notice.
+
+## [3.2.124] - 2026-12-13
+
+### Fixed
+
+- Large parallel conversations no longer need a full in-memory transcript for each checkpoint. Existing large histories are streamed on first open and moved to a paged format on save. Keep `history-bodies/` together with `meta.json` when backing up a session. Older versions cannot open converted sessions.
+- Native history restoration reads recent records from the end of the file. Tool calls without a confirmed result now show Interrupted after host recovery instead of continuing to spin or appearing successful. Unconfirmed queue items still require review and are never automatically replayed.
+
 ## [3.2.123] - 2026-12-13
 
 ### Changed

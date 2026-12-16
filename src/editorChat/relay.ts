@@ -8,12 +8,14 @@ import { OpenAIChatProxyAdapter } from '../relay/openaiChatProxy';
 import { OpenAIResponsesProxyAdapter } from '../relay/openaiResponsesProxy';
 import { readRequestBody, parseModelField } from '../relay/router';
 import { isClaudeCompactCommandRequest } from '../relay/summCommand';
+import { isClaudeCodeSideTrackRequest } from '../relay/taskRequestInjection';
+import type { RequestArchiveTarget } from '../relay/requestArchive';
 import { CompactionFailureGuard, forwardDedicatedCompaction, writeCompactionFailure } from '../relay/compactionFailure';
 import { isLlsCcaiTaskTriggered } from '../llsTask/detector';
 import { relayDiagnosticSecrets } from '../relay/failureDiagnostics';
 import { RequestOutcomeReporter, type RelayRequestOutcome } from '../relay/requestOutcome';
 import { RequestUsageRegistry } from '../chatRuntime/requestUsage';
-import { createRequestUsageContext } from '../relay/requestUsage';
+import { createRequestUsageContext, readRequestSessionId } from '../relay/requestUsage';
 import type { UsageReport } from '../relay/usageReporter';
 import type { LlsTaskService } from '../llsTask/service';
 import type { EditorContinuation } from './continuation';
@@ -22,6 +24,8 @@ import { parseMessagesRequest, InvalidMessagesRequest, writeInvalidMessages } fr
 import { refreshImageToolsForRequest } from '../imageTools/entry';
 import { readHttpToolRequest } from '../httpTools/transport';
 import type { EditorSettings } from './store';
+import type { CloudAdmission } from '../cloudStorage/types';
+import { authorizedAdapter } from '../cloudStorage/relayAdmission';
 
 /** One authenticated network listener belongs to one runtime; closing it never affects the sidebar. */
 export class EditorRelay {
@@ -43,7 +47,9 @@ export class EditorRelay {
     public listenerGeneration = 0;
     /** Inject provider access, isolated workflow state and a session-specific usage sink. */
     public constructor(private readonly manager: ConfigManager, private readonly service: LlsTaskService,
-        private readonly continuation: EditorContinuation, private readonly usage: (report: UsageReport) => void) {}
+        private readonly continuation: EditorContinuation, private readonly usage: (report: UsageReport) => void,
+        private readonly captureArchiveTarget?: () => RequestArchiveTarget | undefined,
+        private readonly captureCloud?: (current:()=>boolean) => CloudAdmission | undefined) {}
     /** Start loopback listener and route only requests carrying its capability URL. */
     public async start(): Promise<void> {
         this.server = http.createServer((req, res) => { void this.handle(req, res).catch(error => {
@@ -93,8 +99,12 @@ export class EditorRelay {
         }
         if (!this.active) { this.rejectRequest(res, 'EDITOR_RELAY_INACTIVE'); return; }
         const sessionId = this.sessionId;
+        const archiveTarget = pathname.endsWith('/v1/messages') ? this.captureArchiveTarget?.() : undefined;
         const settings = this.settings;
         const generationToken = this.token;
+        const generation = this.listenerGeneration;
+        const cloud = pathname.endsWith('/v1/messages') ? this.captureCloud?.(() => this.active
+            && generationToken === this.token && generation === this.listenerGeneration && !res.destroyed && !res.writableEnded) : undefined;
         const usageGeneration = this.usageRegistry.generationToken();
         this.inFlight++;
         try {
@@ -158,6 +168,10 @@ export class EditorRelay {
                 if (dedicatedCompaction) { failCompaction('The configured compaction model is unavailable.'); return; }
                 throw new Error('Selected model unavailable');
             }
+            // Read the CLI's original metadata before the relay binds usage to its provisional view ID.
+            // After session/init only the captured runtime identity can choose the archive directory.
+            const archive = archiveTarget?.pendingCliSession
+                ? { ...archiveTarget, incomingSessionId: readRequestSessionId(body) } : archiveTarget;
             body.model = model.modelId;
             body.metadata = { ...(body.metadata as object ?? {}), session_id: sessionId };
             req.headers = { 'content-type': 'application/json' };
@@ -179,10 +193,12 @@ export class EditorRelay {
             try {
                 if (!compact) body = await refreshImageToolsForRequest(body) as Record<string, unknown>;
                 const context = { req, res, provider, modelId: model.modelId, rawBody: JSON.stringify(body), parsedBody: body,
+                    archiveTarget: compact || !isClaudeCodeSideTrackRequest(body) ? archive : undefined,
                     llsTaskCreateTriggered: triggered, compactCommandTriggered: compact, reasoningEffort: compact || settings.reasoningEffort === 'auto' ? undefined : settings.reasoningEffort,
                     usageContext, usageRegistry: this.usageRegistry, usageGeneration, outcome };
-                if (dedicatedCompaction) await this.compactionFailures.forward(sessionId, res, outcome, () => forwardDedicatedCompaction(adapter, context));
-                else await adapter.handle(context);
+                const dispatch = authorizedAdapter(adapter, compact || !isClaudeCodeSideTrackRequest(body) ? cloud : undefined,this.continuation);
+                if (dedicatedCompaction) await this.compactionFailures.forward(sessionId, res, outcome, () => forwardDedicatedCompaction(dispatch, context));
+                else await dispatch.handle(context);
             } catch (error) { outcome.fail('upstream_connect', (error as NodeJS.ErrnoException).code, false, error instanceof Error ? error.message : undefined); throw error; }
             finally { outcome.end(res.statusCode); }
         } finally { this.inFlight--; if (!this.inFlight) this.onIdle?.(); }

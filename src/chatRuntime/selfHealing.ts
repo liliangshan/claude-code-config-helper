@@ -102,7 +102,6 @@ export const requestRecoveryController = new RequestRecoveryController({
         signal.throwIfAborted();
     },
     notify: state => {
-        Logger.info(`[request-recovery] state=${state.state} turn=${state.turnId} generation=${state.generation} attempt=${state.attemptsUsed} next=${state.nextRetryAt ?? '-'}`);
         if (state.state === 'awaiting_request') {
             clearHttpExpectation('awaiting_request');
             const identity = { ...state };

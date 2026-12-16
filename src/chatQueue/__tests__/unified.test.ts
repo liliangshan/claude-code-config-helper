@@ -136,6 +136,11 @@ for(const source of clients)for(const operator of clients)test(`shared ${source}
     if(local)await stop(()=>live===grant.executionId);
     else await apply({op:'stop',queueVersion:q.version,runId:live},operator,stop);
     const next=(await q.claim())!;assert.equal(next.itemId,b.itemId);
+    const afterStop=desktopQueueView(q.snapshot());
+    assert.deepEqual(afterStop.batch?.rows.map(row=>[row.number,row.itemId,row.state]),
+        [[1,a.itemId,'cancelled'],[2,b.itemId,'dispatching']]);
+    assert.equal(afterStop.batch?.currentItemId,b.itemId);
+    assert.deepEqual(afterStop.items.map(row=>[row.sequence,row.itemId]),[[1,b.itemId]]);
     await q.write(next,g=>{writes.push(g.text);return {};});
     await q.finish(next,'unknown');
     const view=desktopQueueView(q.snapshot()),review=(await apply({op:'read'})).snapshot!.items[0];

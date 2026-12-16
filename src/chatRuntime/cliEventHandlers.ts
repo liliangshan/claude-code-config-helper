@@ -8,7 +8,9 @@
  * 上层协作函数通过 {@link configureCliEventHandlers} 注入，
  * 避免反向 import 造成循环依赖。
  */
-import { observeQueueResult, staleQueueResult, holdQueuePermission } from '../chatQueue/mainAdmission';
+import { modelResponseAt, parsedTurn } from '../chat/cli/replyEvidence';
+import { mainLease, observeQueueResult, staleQueueResult, holdQueuePermission } from '../chatQueue/mainAdmission';
+import { holdResendOutput } from './resendStage';
 import { randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
 import { isBuiltinBrowserPermissionTool } from '../browserTools/tools';
@@ -28,7 +30,8 @@ import { permissionLabels } from './permissionLabels';
 import { applyPendingNativeCompactionPolicy, getChatCliConfigService, getChatCliSessionStore } from './cliLifecycle';
 import type { RecoveryIdentity, RequestRecoveryController } from './requestRecovery';
 import { requestUsageRegistry } from './requestUsage';
-import { appendAssistantSegments, chatSessionState, finishActiveAssistantMessage, getTokenBudgetServiceRef, pushSessionTitleToWebview, schedulePersistChatSession } from './chatSession';
+import { observeNativeOutput } from './nativeHistoryBinding';
+import { appendAssistantSegments, chatSessionState, finishActiveAssistantMessage, flushPersistedChatSession, getTokenBudgetServiceRef, pushSessionTitleToWebview, schedulePersistChatSession } from './chatSession';
 import {
     chatSessionRouteById,
     getSessionIdForRoute,
@@ -94,9 +97,46 @@ export function notifyPermissionDeniedToUser(resultText: string): void {
  * @param source 事件来源路由；taskFlow 复用 normal CLI，事件仍以 `'normal'` 上报。
  */
 export async function handleParsedCliEvent(event: ParsedCliEvent, source: ChatRoute = 'normal', recoveryIdentity?: RecoveryIdentity): Promise<void> {
+    if (source === 'normal') {
+        // A full staging buffer may omit display deltas, never terminal evidence. The
+        // fallback captures only the small result metadata, not an oversized segment.
+        const terminal = (event.type==='segments' || event.type==='done') && event.turnFinished
+            ? {type:'done' as const,turnFinished:true,turnResult:event.turnResult && {
+                isError:event.turnResult.isError,subtype:event.turnResult.subtype,sessionId:event.turnResult.sessionId
+            }} : undefined;
+        if (holdResendOutput(recoveryIdentity,event,()=>applyParsedEvent(event,source,recoveryIdentity),
+            terminal ? ()=>applyParsedEvent(terminal,source,recoveryIdentity) : undefined)) return;
+    }
+    return applyParsedEvent(event,source,recoveryIdentity);
+}
+
+/** Buffered output must re-enter the same parser consumer, not pass through admission twice. */
+async function applyParsedEvent(event: ParsedCliEvent, source: ChatRoute, recoveryIdentity?: RecoveryIdentity): Promise<void> {
     const recovery = deps?.recoveryController;
     const identity = recoveryIdentity;
-    if ((event.type === 'done' || event.type === 'segments') && event.turnFinished && staleQueueResult(identity,event.turnResult?.sessionId)) return;
+    const lease = mainLease();
+    const output = event.type === 'done' || event.type === 'segments';
+    const parsed = parsedTurn(event);
+    if (output && lease?.owner && (staleQueueResult(identity,event.turnResult?.sessionId) ||
+        (parsed && parsed !== lease.reply?.turn))) return;
+    if (output && parsed && source === 'normal' && (!lease || lease.terminal)) {
+        // A second result must not create an assistant bubble, decrement the CLI
+        // counter again, or finish a successor. Only the original unknown can change.
+        if (event.turnFinished && identity && event.turnResult?.reply?.turn === parsed &&
+            (!lease || lease.terminal === 'unknown')) {
+            const {lateMainResult} = await import('../chatQueue/mainHost');
+            await lateMainResult(identity,event.turnResult,event.type === 'segments' ? event.segments : []);
+        }
+        if (event.turnFinished) return;
+    }
+    const reply = output && event.turnFinished && source==='normal' && !hiddenCliResponseTurnsByRoute[source]
+        ? chatSessionState.messages.find(row=>row.id===chatSessionState.activeAssistantMessageId) : undefined;
+    if (source==='normal' && !hiddenCliResponseTurnsByRoute[source] && (event.type==='segments' || event.type==='done')
+        && (event.turnFinished || (event.type==='segments' && event.nativeReceipt))) {
+        const row=chatSessionState.messages.find(m=>m.id===chatSessionState.activeAssistantMessageId);
+        observeNativeOutput(row,identity?.turnId,event.type==='segments'?event.nativeReceipt:undefined,
+            !!event.turnFinished && !event.turnResult?.isError && (!event.turnResult?.sessionId || event.turnResult.sessionId===chatSessionState.sessionId));
+    }
     try {
     switch (event.type) {
         case 'api/retry':
@@ -117,6 +157,11 @@ export async function handleParsedCliEvent(event: ParsedCliEvent, source: ChatRo
             if (hiddenCliResponseTurnsByRoute[source] > 0) {
                 if (event.turnFinished) hiddenCliResponseTurnsByRoute[source] = Math.max(0, hiddenCliResponseTurnsByRoute[source] - 1);
                 return;
+            }
+            // Text may be buffered until block_stop. Count only a parsed response from this owned turn.
+            if (source === 'normal' && parsed && lease?.owner && !lease.terminal && parsed === lease.reply?.turn) {
+                const at = modelResponseAt(event);
+                if (at) lease.modelResponse?.(at);
             }
             // message_stop ends an API message, not the CLI turn. Keep tool results, final prose and usage on the same reply.
             if (event.segments.length) {
@@ -142,7 +187,12 @@ export async function handleParsedCliEvent(event: ParsedCliEvent, source: ChatRo
             Logger.error(`Chat CLI 事件错误：${event.message}${event.detail ? ` :: ${event.detail}` : ''}`);
             await requireDeps().showChatToast('error', event.detail ? `${event.message}：${event.detail}` : event.message);
             return;
-        case 'session/init':
+        case 'session/init': {
+            const adapter=routes.normal.adapter,epoch=chatSessionState.remoteTargetEpoch;
+            const first=!chatSessionState.sessionId;
+            const {bindMainSession}=await import('../chatQueue/mainHost');
+            const current=()=>adapter===routes.normal.adapter && epoch===chatSessionState.remoteTargetEpoch;
+            if (!current() || !await bindMainSession(event.sessionId,event.launchCwd,adapter) || !current()) return;
             chatSessionRouteById.set(event.sessionId, source);
             // taskFlow 复用 normal CLI 进程，session_id 同时记到两条路由，
             // 保证 usageSink 在活动路由为 taskFlow 时也能拿到正确会话。
@@ -152,14 +202,24 @@ export async function handleParsedCliEvent(event: ParsedCliEvent, source: ChatRo
             chatSessionState.sessionId = event.sessionId;
             chatSessionState.cwd = event.launchCwd;
             chatSessionState.reportedCwd = event.cwd;
+            void getChatViewHost()?.bindMainHistory?.();
             notifyRemoteChange();
-            schedulePersistChatSession();
+            const stillSelected=()=>adapter===routes.normal.adapter && chatSessionState.sessionId===event.sessionId
+                && chatSessionState.cwd===event.launchCwd;
+            // Persist the promoted private pointer immediately, not at the next output debounce.
+            if(first && chatSessionState.queueGeneration){
+                try {await flushPersistedChatSession();}
+                catch {schedulePersistChatSession();Logger.warn('首次会话绑定已保存，缓存指针待刷新。');}
+                if(!stillSelected())return;
+            }else schedulePersistChatSession();
             // In-memory identity must survive a failed project write; never resume a different session silently.
             try { await getChatCliSessionStore()?.writeSessionId(event.launchCwd, event.sessionId, source); }
             catch { Logger.warn('无法保存项目会话标识；本次仍使用当前 CLI 会话。'); }
+            if(!stillSelected())return;
             if (getImageService()) await imageScope(event.launchCwd, 'main', event.sessionId, 'Chat').catch(() => {});
-            void pushSessionTitleToWebview(event.launchCwd, event.sessionId);
+            if(stillSelected())void pushSessionTitleToWebview(event.launchCwd, event.sessionId);
             return;
+        }
         case 'compact/status':
             if (identity) recovery?.setBlocked(identity, 'compaction', event.status === 'compacting');
             handleCliCompactStatus(event, source);
@@ -196,7 +256,7 @@ export async function handleParsedCliEvent(event: ParsedCliEvent, source: ChatRo
             }
             await restoreMainModelAfterTaskFlow('cli-result');
             await applyPendingNativeCompactionPolicy();
-            observeQueueResult(event, identity);
+            if (source==='normal' && lease && mainLease()===lease) observeQueueResult(event, identity, reply);
             notifyRemoteChange();
         }
     }

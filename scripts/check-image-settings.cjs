@@ -45,10 +45,17 @@ async function exercise(driver,url,width,baseline){
     await click(check);await ev('fixture.reply(true)');const checkSuccess=await ev(`health().includes('not been tested') && !$('.image-picker__feedback').textContent`);
     await click(remove);const deleteMarked=await ev(`$('${remove}').getAttribute('aria-pressed')==='true' && $('${key}').disabled && $('#image-key-status').textContent!=='No key saved'`);await click(remove);
     const memoryOnly=await ev(`!localStorage.length && !sessionStorage.length && !document.body.innerHTML.includes('offline-canary')`);
-    await click(save);await ev('fixture.reply(true)');await ev('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');const cleared=await ev(`!$('.image-picker').open && !$('${key}').value`);
+    // HTMLDialogElement.close() queues its close event. Wait for the form reset
+    // before opening the next case, rather than racing that event with the next click.
+    const watchClose=()=>ev(`void(window.closedPicker=new Promise(resolve=>{
+        const timer=setTimeout(()=>resolve(false),3000);
+        $('.image-picker').addEventListener('close',()=>{clearTimeout(timer);resolve(true);},{once:true});
+    }))`);
+    const closed=async()=>assert.equal(await ev('window.closedPicker'),true,'Dialog close did not settle');
+    await watchClose();await click(save);await ev('fixture.reply(true)');await closed();const cleared=await ev(`!$('.image-picker').open && !$('${key}').value`);
     await ev('fixture.provider()');await click(chip);await ev('fixture.drop()');const noFallback=()=>ev(`$('select[name="providerModel"]').value!=='alternative'`);
     const removedLive=await noFallback();const before=await ev('fixture.metrics().saves');await click(save);const blocked=await ev(`fixture.metrics().saves===${before}`);
-    if(!blocked)await ev('fixture.reply(false)');await click('.image-picker__close');await click(chip);const removedOnOpen=await noFallback();
+    if(!blocked)await ev('fixture.reply(false)');await watchClose();await click('.image-picker__close');await closed();await click(chip);const removedOnOpen=await noFallback();
     const missingPlaceholder=await ev(`$('select[name="providerModel"]').selectedOptions[0]?.disabled && $('select[name="providerModel"]').selectedOptions[0]?.textContent.includes('chosen')`);
     // Only an explicit selection can replace the missing ID. A cancelled draft and its late receipt must not affect the next opening.
     if(!baseline) {
@@ -56,8 +63,9 @@ async function exercise(driver,url,width,baseline){
         await ev(`const select=$('select[name="providerModel"]');select.value='alternative';select.dispatchEvent(new Event('input',{bubbles:true}));select.dispatchEvent(new Event('change',{bubbles:true}))`);
         await click(check);assert.equal(await ev('fixture.metrics().checks'),3);await ev('fixture.reply(true)');
         await click('.image-picker__source-option:last-child span');await click(key);await cmd('Input.insertText',{text:'offline-canary'});await click(save);
+        await watchClose();
         for(const type of ['keyDown','keyUp']) await cmd('Input.dispatchKeyEvent',{type,key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
-        await ev('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');assert.ok(await ev(`!$('.image-picker').open && !$('${key}').value`),'Escape must discard the password even during a save');
+        await closed();assert.ok(await ev(`!$('.image-picker').open && !$('${key}').value`),'Escape must discard the password even during a save');
         await click(chip);await ev('fixture.reply(true)');assert.ok(await ev(`$('.image-picker').open && !$('${key}').value && !$('.image-picker__reload').disabled`),'Old receipt must not close or lock the new dialog');
     }
     const fits=await ev(`$('.image-picker__body').scrollWidth <= $('.image-picker__body').clientWidth+1`);
@@ -67,5 +75,5 @@ async function exercise(driver,url,width,baseline){
 }
 
 /** Run with private scratch files and a disposable Chrome profile, never a live image service. */
-async function main(){const tmp=await fs.mkdtemp(path.join(os.tmpdir(),'image-settings-'));let driver;try{const file=path.join(tmp,'chat.html');await fs.writeFile(file,await html(host));driver=browser(tmp);for(const width of [320,760])await exercise(driver,pathToFileURL(file).href,width,process.argv.includes('--baseline'));}finally{if(driver)await driver.close();await fs.rm(tmp,{recursive:true,force:true});}}
+async function main(){const tmp=await fs.mkdtemp(path.join(os.tmpdir(),'image-settings-'));let driver;try{const file=path.join(tmp,'chat.html');await fs.writeFile(file,await html(host));driver=browser(tmp);for(const width of [320,760])await exercise(driver,pathToFileURL(file).href,width,process.argv.includes('--baseline'));}finally{if(driver)await driver.close();await fs.rm(tmp,{recursive:true,force:true,maxRetries:4});}}
 main().catch(e=>{console.error(e.message);process.exitCode=1;});

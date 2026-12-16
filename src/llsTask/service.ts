@@ -39,6 +39,15 @@ export class LlsTaskService implements vscode.Disposable {
 
     /** 当前任务流快照。 */
     private snapshot: LlsTaskSnapshot = { workflow: null, updatedAt: Date.now() };
+    /** A display change must not invalidate queue edits or depend on a new CLI turn. */
+    private progressRevision = 0;
+
+    /** Select only steps belonging to this editor instance, or to the main store's pinned root. */
+    public taskProgress(mainRoot?: string) {
+        if (mainRoot !== undefined && !this.store?.ownsMainRoot(mainRoot)) return undefined;
+        const tasks = this.snapshot.workflow?.tasks;
+        return tasks?.length ? { version: this.progressRevision, tasks } : undefined;
+    }
 
     /** 任务流续推前压缩待拦截的过期时间戳；0 表示没有待拦截请求。 */
     private preContinueCompactionUntil = 0;
@@ -49,11 +58,8 @@ export class LlsTaskService implements vscode.Disposable {
     /** 上一次 active workflow 响应是否没有调用任务流状态更新工具。 */
     private workflowUpdateMissing = false;
 
-    /** 当前任务流最近一次有效回写的任务 ID 与状态，用于识别连续无变化更新。 */
-    private lastTaskUpdate = '';
-
-    /** 最近一次回写是否重复且没有实际变化；用于增强下一次续推提示。 */
-    private repeatedTaskUpdate = false;
+    /** Volatile feedback only: never checkpoint a rejected or redundant model request. */
+    private updateHint = '';
 
     /** 持久化防抖定时器句柄；undefined 表示当前没有待落盘的写。 */
     private persistTimer: NodeJS.Timeout | undefined;
@@ -97,6 +103,8 @@ export class LlsTaskService implements vscode.Disposable {
         if (allCompleted) return false;
         this.restoring = true;
         try {
+            this.workflowUpdateMissing = false;
+            this.updateHint = '';
             this.snapshot = loaded;
             this.emitChange();
         } finally {
@@ -210,8 +218,7 @@ export class LlsTaskService implements vscode.Disposable {
     public clear(): void {
         this.workflowCreationPending = false;
         this.workflowUpdateMissing = false;
-        this.lastTaskUpdate = '';
-        this.repeatedTaskUpdate = false;
+        this.updateHint = '';
         this.snapshot = { workflow: null, updatedAt: Date.now() };
         if (this.persistTimer) {
             clearTimeout(this.persistTimer);
@@ -227,7 +234,9 @@ export class LlsTaskService implements vscode.Disposable {
      * 标记上一轮 active workflow 响应没有调用状态更新工具。
      */
     public markWorkflowUpdateMissing(): void {
-        if (!this.hasActiveWorkflow() || this.workflowUpdateMissing) return;
+        if (!this.hasActiveWorkflow()) return;
+        this.updateHint = '';
+        if (this.workflowUpdateMissing) return;
         this.workflowUpdateMissing = true;
         this.emitChange();
     }
@@ -284,20 +293,19 @@ export class LlsTaskService implements vscode.Disposable {
         const promptSuffix = snapshot.originalUserPrompt
             ? `\n\nOriginal request: ${snapshot.originalUserPrompt}`
             : '';
-        const missingSuffix = this.workflowUpdateMissing
+        const missingSuffix = this.workflowUpdateMissing && !this.updateHint
             ? `\n\n${texts.continuePromptWhenToolMissing}`
             : '';
         const lines = [
             texts.continuePrompt,
-            ...(nextLine ? ['', nextLine] : []),
+            '', nextLine,
+            `${texts.continueTaskId} taskId: ${JSON.stringify(nextTask.id)}`,
             ...(descriptionLine ? [descriptionLine] : []),
             '',
             updateInstruction
         ];
-        const repeatedSuffix = this.repeatedTaskUpdate
-            ? `\n\nRepeated status update detected: no task state changed. Do not call ${LLS_CCAI_TASK_TOOL_NAME} again with the same task ID and unchanged status. Work on the next actionable task: id=${nextTask.id}, status=${nextTask.status}, title=${nextTask.title}. If it is still in progress, perform its actual work first; only update its status when it genuinely changes. Do not skip unfinished tasks or mark them completed without doing the work.`
-            : '';
-        return `${lines.join('\n')}${pathSuffix}${promptSuffix}${missingSuffix}${repeatedSuffix}`;
+        const hint = this.updateHint ? `\n\n${this.updateHint}` : '';
+        return `${lines.join('\n')}${pathSuffix}${promptSuffix}${missingSuffix}${hint}`;
     }
 
     /**
@@ -345,41 +353,44 @@ export class LlsTaskService implements vscode.Disposable {
         if (!workflow) {
             return { ok: false, updated: 0, progress: '0/0', message: 'No active workflow.' };
         }
-        this.clearWorkflowUpdateMissing();
-        if (!Array.isArray(updates)) {
-            return { ok: false, updated: 0, progress: this.buildProgressText(workflow), message: 'Invalid updates.' };
+        // Apply the last valid status for each ID once. A -> B -> A in one batch is not progress.
+        const pending = new Map<LlsTaskWorkflow['tasks'][number], LlsTaskStatus>();
+        const problems = new Set<string>();
+        if (!Array.isArray(updates) || !updates.length) problems.add('Expected a non-empty updates array.');
+        for (const update of Array.isArray(updates) ? updates : []) {
+            if (!update || typeof update.taskId !== 'string' || !update.taskId) {
+                problems.add('Missing or invalid taskId.');
+                continue;
+            }
+            const task = workflow.tasks.find(item => item.id === update.taskId);
+            if (!task) {
+                problems.add('Unknown taskId. Use the exact taskId, not the list number.');
+                continue;
+            }
+            if (!VALID_STATUSES.has(update.status)) {
+                problems.add('Invalid status. Use pending, in_progress or completed.');
+                continue;
+            }
+            pending.set(task, update.status);
         }
-        let changed = 0;
-        let repeated = false;
-        for (const update of updates) {
-            if (!update || typeof update.taskId !== 'string' || !VALID_STATUSES.has(update.status)) continue;
-            const task = workflow.tasks.find((item) => item.id === update.taskId);
-            if (!task) continue;
-            const key = JSON.stringify([task.id, update.status]);
-            if (task.status === update.status && this.lastTaskUpdate === key) repeated = true;
-            this.lastTaskUpdate = key;
-            if (task.status === update.status) continue;
-            task.status = update.status;
-            changed += 1;
+        const changes = [...pending].filter(([task, status]) => task.status !== status);
+        const detail = [...problems].join(' ');
+        if (!changes.length) {
+            const progress = this.buildProgressText(workflow);
+            this.updateHint = detail || 'Repeated status update detected: no task state changed. Do not repeat the same status. For the current task, perform its actual work first; never mark unfinished work completed.';
+            return { ok: !problems.size, updated: 0, progress, message: `No task status changed: ${progress}. ${this.updateHint}` };
         }
-        this.repeatedTaskUpdate = repeated && changed === 0;
-        if (changed > 0) {
-            this.snapshot = {
-                ...this.snapshot,
-                workflow: { ...workflow, tasks: workflow.tasks.map((task) => ({ ...task })) },
-                updatedAt: Date.now()
-            };
-            this.emitChange();
-        }
-        const progress = this.buildProgressText(this.snapshot.workflow ?? workflow);
-        return {
-            ok: true,
-            updated: changed,
-            progress,
-            message: changed > 0
-                ? `Workflow status updated: ${progress}.`
-                : `No task status changed: ${progress}. Do not repeat an update with the same task ID and unchanged status. ${this.buildContinuePrompt()}`
+        this.updateHint = '';
+        this.workflowUpdateMissing = false;
+        for (const [task, status] of changes) task.status = status;
+        this.snapshot = {
+            ...this.snapshot,
+            workflow: { ...workflow, tasks: workflow.tasks.map(task => ({ ...task })) },
+            updatedAt: Date.now()
         };
+        this.emitChange();
+        const progress = this.buildProgressText(workflow);
+        return { ok: true, updated: changes.length, progress, message: `Workflow status updated: ${progress}.${detail ? ` ${detail}` : ''}` };
     }
 
     /**
@@ -399,8 +410,8 @@ export class LlsTaskService implements vscode.Disposable {
         try {
             const normalized = this.normalizeWorkflow(workflow as Partial<LlsTaskWorkflow>);
             this.createdGeneration = randomUUID();
-            this.lastTaskUpdate = '';
-            this.repeatedTaskUpdate = false;
+            this.workflowUpdateMissing = false;
+            this.updateHint = '';
             const trimmedPath = planningDocumentPath.trim();
             const trimmedPrompt = originalUserPrompt.trim();
             this.snapshot = {
@@ -505,6 +516,7 @@ export class LlsTaskService implements vscode.Disposable {
      * 「从磁盘载入即又写回磁盘」的无谓写。
      */
     private emitChange(): void {
+        this.progressRevision = Math.max(this.progressRevision + 1, Date.now());
         this.changeEmitter.fire(this.getSnapshot());
         if (!this.restoring) this.persist();
     }

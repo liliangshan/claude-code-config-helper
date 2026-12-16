@@ -293,7 +293,9 @@ test('contextLength 配置生效 → threshold 为原生内部预留后的估算
     assert.equal(snap.threshold, 67000);
 });
 
-test('updateCliUsage 不会用 CLI contextWindow 覆盖用户手填的 contextLength', () => {
+test('updateCliUsage 保留配置的上下文长度，预算更新不输出常规日志', t => {
+    const { Logger } = require('../../../logger') as typeof import('../../../logger');
+    const info = t.mock.method(Logger, 'info', () => {});
     const { service, store } = buildService({ contextLength: 200000 });
     service.beforeSend({
         sessionId: 's1', providerId: 'p1', modelId: 'm',
@@ -304,6 +306,7 @@ test('updateCliUsage 不会用 CLI contextWindow 覆盖用户手填的 contextLe
     assert.equal(snap.contextLimit, 200000);
     assert.equal(snap.threshold, 162000);
     assert.equal(snap.current.outputTokens, 500);
+    assert.equal(info.mock.callCount(), 0);
 });
 
 test('updateCliUsage 在用户未配置 contextLength 时仍保留静态上下文上限', () => {

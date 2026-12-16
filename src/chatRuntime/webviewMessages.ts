@@ -9,7 +9,8 @@
  * 仍留在 extension.ts 的函数通过 {@link configureWebviewMessages} 注入，
  * 避免反向 import 造成循环依赖。
  */
-import { receiveMainQueue, beginQueueSwitch, stopMainQueue, withMainQueueStop, ownsMainQueueItem } from '../chatQueue/mainHost';
+import { receiveMainDraft, receiveMainQueue, beginMainResend, beginQueueSwitch, selectMainHistory, stopMainQueue, withMainQueueStop, ownsMainQueueItem } from '../chatQueue/mainHost';
+import { needsReview, resendTarget, type ResendStatus } from './resendStage';
 import type { QueueRequest } from '../chatQueue/protocol';
 import { requestRecoveryController, postRecoveryState } from './selfHealing';
 import * as vscode from 'vscode';
@@ -46,9 +47,7 @@ import {
     appendAssistantSegments,
     appendLocalChatMessage,
     chatSessionState,
-    clearPersistedChatSession,
     ensureSidebarHistoryRestored,
-    flushPersistedChatSession,
     extractSessionTitle,
     getTokenBudgetServiceRef,
     parseSessionJsonl,
@@ -113,6 +112,7 @@ let deps: WebviewMessagesDeps | undefined;
  * 严格按 Webview 到达顺序完成，同时不阻塞取消、日志和 AskUserQuestion 回答。
  */
 let orderedMessageQueue: Promise<void> = Promise.resolve();
+let activeResend:string|undefined;
 
 /** 装配 webviewMessages 依赖，必须在 activate 早期调用一次。 */
 export function configureWebviewMessages(value: WebviewMessagesDeps): void {
@@ -159,10 +159,10 @@ async function dispatchLocalSend(message: Extract<WebviewToExtension, { type: 'u
         const prompt = buildPromptWithAttachments(message.text, message.attachments);
         const segments = await buildUserDisplaySegments(prompt, message.attachments);
         signal.throwIfAborted();
-        await appendLocalChatMessage('user', prompt, segments);
+        const userRow=await appendLocalChatMessage('user', prompt, segments);
         requireDeps().armHttpExpectation(prompt);
         (await import('../remoteWorkspace/mainRuntime')).beginMainNotificationRun();
-        await sendUserMessageToCli(prompt, { composerInput: message.text, signal });
+        await sendUserMessageToCli(prompt, { userRow, composerInput: message.text, signal, sourceAttachments: message.attachments });
         accepted = true;
     } finally {
         if (message.submissionId) await getChatViewHost()?.postMessage({ type: 'composer/sendReceipt', submissionId: message.submissionId, accepted });
@@ -171,20 +171,99 @@ async function dispatchLocalSend(message: Extract<WebviewToExtension, { type: 'u
 
 /** Serialize sends behind history switches; cancellation, tool replies and navigation remain immediate. */
 export async function handleChatWebviewMessage(message: WebviewToExtension): Promise<void> {
+    if (message.type.startsWith('mainHistory/')) {
+        // A pure view request must never pause or wake the queue, cancel recovery, restart or replay UI actions.
+        if (message.type === 'mainHistory/viewport' || message.type === 'mainHistory/older' || message.type === 'mainHistory/newer' || message.type === 'mainHistory/latest' || message.type === 'mainHistory/native') {
+            await getChatViewHost()?.receiveMainHistory(message);
+        }
+        return;
+    }
+    if (getChatViewHost()?.mainHistoryReadOnly && (message.type==='user/send' || message.type==='user/resend' || message.type==='queue/submit')) return;
+    if (message.type==='composer/pendingDraft' || message.type==='composer/recoverDraft') return receiveMainDraft(message);
     if (message.type.startsWith('queue/')) return receiveMainQueue(message as QueueRequest);
-    const endSwitch = ['session/clear','session/resume','user/resend'].includes(message.type) ? beginQueueSwitch() : undefined;
+    const host = getChatViewHost();
+    if (activeResend && message.type === 'user/send') {
+        if (message.submissionId) await host?.postMessage({type:'composer/sendReceipt',submissionId:message.submissionId,accepted:false});
+        return;
+    }
+    if (message.type === 'user/resend') {
+        const {id,generation,text}=message;
+        const view=host?.getRemoteOfficeTarget?.(),rows=chatSessionState.messages;
+        const row=rows.find(m=>m.id===id),epoch=chatSessionState.remoteTargetEpoch;
+        if (!host || !view || !generation) return;
+        const requestId=message.requestId ?? randomUUID(); // older paged Webviews
+        if(typeof requestId!=='string' || !/^[\w.:-]{1,128}$/.test(requestId))return;
+        const sameView=()=>host===getChatViewHost() && view===host.getRemoteOfficeTarget();
+        let unavailable=row?.attachmentUnavailable===true;
+        const reply=async(status:ResendStatus)=>{
+            if(!sameView())return;
+            const missing=status==='rejected' && unavailable;
+            await host.postMessage({type:'user/resendResult',requestId,id,generation,status,
+                ...(missing?{attachmentUnavailable:true as const}:{}),
+                ...(status==='confirmed'?{nextGeneration:host.mainHistoryGeneration}:{})});
+            if(status!=='confirmed' && !missing && sameView() && generation===host.mainHistoryGeneration)await showChatToast('warn',status==='unknown'
+                ? '发送结果待核对，已保留原消息，请勿重复发送。':'本次未重发，已保留原消息和编辑稿。请核对会话、附件和队列状态。');
+        };
+        if (activeResend===requestId) return;
+        if (!row || !host.canResend(id,generation) || (message.managed && !row.privateAttachmentPrompt) ||
+            !Object.keys(message).every(k=>['type','id','generation','requestId','text','managed'].includes(k))) {
+            if (message.requestId && generation===host.mainHistoryGeneration) await reply('rejected');
+            return;
+        }
+        const current=()=>sameView() && epoch===chatSessionState.remoteTargetEpoch && rows===chatSessionState.messages
+            && rows.includes(row) && host.canResend(id,generation);
+        const target=resendTarget(id,chatSessionState.cwd,chatSessionState.sessionId,epoch);
+        if(needsReview(target))return reply('unknown');
+        let reservation:ReturnType<typeof beginMainResend>;
+        try {reservation=beginMainResend(row,current);}catch{return reply('rejected');}
+        activeResend=requestId;
+        const run=orderedMessageQueue.then(async()=>{
+            let endHistory:(()=>void)|undefined;
+            let status:ResendStatus='rejected';
+            try {
+                if(current()){
+                    endHistory=host.beginHistorySwitch();
+                    status=await handleUserResend(row,text,requestId,target,reservation,current,()=>{unavailable=true;});
+                }
+            } finally {
+                try {endHistory?.();}finally{activeResend=undefined;reservation.release();await reply(status);}
+            }
+        });
+        orderedMessageQueue=run.catch(()=>undefined);
+        return run;
+    }
+    // Register the ordered operation before any asynchronous work, even a lazy import.
+    // A failed target check must leave recovery, office dialogs and the live CLI intact.
+    if (message.type === 'session/clear' || message.type === 'session/resume') {
+        const endSwitch = beginQueueSwitch();
+        let endHistory: (() => void) | undefined;
+        try {
+            endHistory = host?.beginHistorySwitch?.();
+        } catch (error) {
+            await endSwitch();
+            throw error;
+        }
+        const run = orderedMessageQueue.then(async () => {
+            try { await dispatchChatWebviewMessage(message); }
+            finally {
+                try { endHistory?.(); } finally { await endSwitch(); }
+            }
+        });
+        orderedMessageQueue = run.catch(() => undefined);
+        return run;
+    }
     // A cancelled queued submission must never reach stdin after a long prepare/compaction wait.
     if (message.type === 'user/cancel') {
         const runId = mainComposerRunID(), target = mainRemoteRuntime.remoteTarget();
+        const generation=host?.mainHistoryGeneration, view=host?.getRemoteOfficeTarget?.();
+        if (message.viewGeneration!==generation) return;
         if (message.queueItemId !== undefined && (!runId || !ownsMainQueueItem(message.queueItemId))) return;
         for (const controller of pendingLocalSends) controller.abort();
         // Capture the clicked turn before any await. A delayed stop may never select its successor.
-        if (runId) return mainRemoteRuntime.stopRemote!(() => mainComposerRunID() === runId && mainRemoteRuntime.remoteTarget() === target);
+        if (runId) return mainRemoteRuntime.stopRemote!(() => mainComposerRunID() === runId && mainRemoteRuntime.remoteTarget() === target
+            && host===getChatViewHost() && host?.getRemoteOfficeTarget?.()===view && host?.mainHistoryGeneration===generation);
         await stopMainQueue().catch(() => {});
         if (mainComposerRunID() || mainRemoteRuntime.remoteTarget() !== target) return;
-    }
-    if (message.type === 'session/clear' || message.type === 'session/resume') {
-        (await import('../remoteWorkspace/officeDialog')).cancelOfficeDialog('main');
     }
     if (message.type.startsWith('remoteOffice/')) {
         const host = getChatViewHost();
@@ -198,7 +277,7 @@ export async function handleChatWebviewMessage(message: WebviewToExtension): Pro
     }
     if (message.type.startsWith('imageGeneration/')) return receiveImageMessage('main', message as ImageWebviewRequest);
     // 在入队前取消恢复，避免旧恢复趁附件读取或会话切换排队期间发送。
-    if (['user/send', 'user/resend', 'user/cancel', 'session/clear', 'session/resume', 'model/select'].includes(message.type)) {
+    if (['user/send', 'user/cancel', 'model/select'].includes(message.type)) {
         requireDeps().cancelPendingResend(`webview:${message.type}`);
     }
     // 代码预览只影响显示，不改变会话；避免被等待压缩或长时间附件处理阻塞。
@@ -209,10 +288,16 @@ export async function handleChatWebviewMessage(message: WebviewToExtension): Pro
     if (controller) pendingLocalSends.add(controller);
     const run = orderedMessageQueue.then(() => message.type === 'user/send' && controller
         ? dispatchLocalSend(message, controller.signal) : dispatchChatWebviewMessage(message))
-        .finally(async () => { if (controller) pendingLocalSends.delete(controller); if (endSwitch) await endSwitch(); });
+        .finally(() => { if (controller) pendingLocalSends.delete(controller); });
     // 单条消息失败只交给对应调用方，队列继续服务后续消息。
     orderedMessageQueue = run.catch(() => undefined);
     return run;
+}
+
+/** ChatViewHost owns the bounded projection; requested pages never enter this initialization path. */
+async function postMainSession(replace = false): Promise<void> {
+    await getChatViewHost()?.postMessage({ type: 'session/init', messages: chatSessionState.messages,
+        cliPath: getChatCliConfigService()?.getConfig().cliPath ?? '', ...(replace ? { replace: true } : {}) });
 }
 
 /**
@@ -231,11 +316,11 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
         case 'webview/ready':
             await ensureSidebarHistoryRestored();
             await postChatUiLanguage();
-            await getChatViewHost()?.postMessage({
-                type: 'session/init',
-                messages: chatSessionState.messages,
-                cliPath: getChatCliConfigService()!.getConfig().cliPath ?? ''
-            });
+            await postMainSession();
+            if (chatSessionState.messages.some(row=>row.role==='user' && needsReview(resendTarget(row.id,chatSessionState.cwd,
+                chatSessionState.sessionId,chatSessionState.remoteTargetEpoch)))) {
+                await showChatToast('warn','上次重发的发送结果待核对，请勿重复发送。');
+            }
             await getChatViewHost()?.postMessage({ type: 'chat/running', running: !!mainComposerRunID() });
             await replayMainQuestions();
             const titleCwd = getChatCliConfigService()?.getConfig().cwd;
@@ -320,11 +405,7 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
         case 'cli/selectPath':
             await selectChatCli();
             await postChatUiLanguage();
-            await getChatViewHost()?.postMessage({
-                type: 'session/init',
-                messages: chatSessionState.messages,
-                cliPath: getChatCliConfigService()!.getConfig().cliPath ?? ''
-            });
+            await postMainSession();
             return;
         case 'cli/restartOnly': // Compatibility for a Webview loaded before the unified restart action.
         case 'cli/restart':
@@ -353,40 +434,23 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
             await appendAssistantSegments([{ kind: 'markdown', text: '\n（已请求取消当前输出）\n' }], true);
             return;
         }
-        case 'user/resend':
-            await handleUserResend(message.id, message.text);
-            return;
-        case 'session/clear':
-            (await import('../remoteWorkspace/mainRuntime')).interruptMainRemote(false);
-            await resetImageIdentity(getChatCliConfigService()?.getConfig().cwd ?? '', 'main');
+        case 'session/clear': {
+            const office=await import('../remoteWorkspace/officeDialog');
+            const config=getChatCliConfigService()?.getConfig();
+            const cwd=config?.cwd ?? chatSessionState.cwd ?? '';
+            await selectMainHistory({cwd,configDir:config?.cliEnv?.CLAUDE_CONFIG_DIR,messages:[]},async()=>{
+                office.cancelOfficeDialog('main');
+                await stopSidebarForHistorySwitch();
+            },()=>resetImageIdentity(cwd,'main'));
             requestUsageRegistry.clearRequestUsageBindings();
-            chatSessionState.remoteTargetEpoch = randomUUID();
-            chatSessionState.messages = [];
+            routes.normal.sessionId = '';
+            routes.taskFlow.sessionId = '';
+            chatSessionRouteById.clear();
             notifyRemoteChange();
-            chatSessionState.activeAssistantMessageId = undefined;
             requireDeps().clearHttpExpectation('session_clear');
             requireDeps().cancelPendingResend('session_clear');
-            await clearPersistedChatSession();
-            // 同步抹掉 Claude CLI 端的 session 上下文：
-            //   1) 删除 .LLSOAI/chat-session.json 中保存的 sessionId，下次启动 CLI
-            //      就不会再 --resume 旧会话，CC 那边历史也随之失效；
-            //   2) 后台重启 CLI，让用户下一条消息直接进入全新空上下文。
-            //
-            // 注意：这里只清 Chat/CLI 上下文，不清 LLS CCAI 任务流；右上角清空
-            // 会话应保留当前 workflow，用户仍可通过任务流菜单单独清空任务流。
-            try {
-                const cwd = getChatCliConfigService()?.getConfig().cwd;
-                if (cwd) {
-                    await getChatCliSessionStore()?.clearSessionId(cwd, 'normal');
-                    routes.normal.sessionId = '';
-                    routes.taskFlow.sessionId = '';
-                    chatSessionRouteById.clear();
-                    await getChatViewHost()?.postMessage({ type: 'session/title', title: '', sessionId: '' });
-                    Logger.info(`[session/clear] 已删除 normal CLI sessionId 文件：cwd=${cwd}`);
-                }
-            } catch (err) {
-                Logger.warn('[session/clear] 删除 CLI sessionId 失败：' + (err instanceof Error ? err.message : String(err)));
-            }
+            await getChatViewHost()?.postMessage({ type: 'session/title', title: '', sessionId: '' });
+            // The CLI pointer is already cleared. Keep the independent CC workflow intact.
             requireDeps().cancelAutoContinue('session/clear');
             try {
                 await restartChatCliPair({ silent: true });
@@ -395,12 +459,9 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
                 Logger.warn('[session/clear] Chat CLI pair 重启失败：' + (err instanceof Error ? err.message : String(err)));
             }
             await postChatUiLanguage();
-            await getChatViewHost()?.postMessage({
-                type: 'session/init',
-                messages: chatSessionState.messages,
-                cliPath: getChatCliConfigService()!.getConfig().cliPath ?? ''
-            });
+            await postMainSession();
             return;
+        }
         case 'session/set-title': {
             const cwd = getChatCliConfigService()?.getConfig().cwd;
             if (!cwd) {
@@ -428,30 +489,31 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
             const jsonlPath = path.join(resolveClaudeProjectDir(cwd, config?.cliEnv.CLAUDE_CONFIG_DIR), `${targetSessionId}.jsonl`);
             Logger.info(`[session/resume] 解析历史 JSONL：cwd=${cwd} path=${jsonlPath}`);
             // Read and validate before stopping the old process or replacing any cached transcript.
-            const historyMessages = await parseSessionJsonl(jsonlPath, { strict: true });
-            if (chatSessionState.sessionId === targetSessionId) requestUsageRegistry.restoreSegmentUsage(targetSessionId, historyMessages, chatSessionState.messages);
+            const historyMessages = await parseSessionJsonl(jsonlPath, { strict: true, expectedSessionId: targetSessionId });
             const resumeTitle = await extractSessionTitle(jsonlPath);
-            requireDeps().clearHttpExpectation('session_resume');
-            requireDeps().cancelPendingResend('session_resume');
-            await stopSidebarForHistorySwitch();
-            await resetImageIdentity(cwd, 'main');
-            await getChatCliSessionStore()?.writeSessionId(cwd, targetSessionId, 'normal');
-            requestUsageRegistry.clearRequestUsageBindings();
-            if (mainSessionId() !== targetSessionId) {
-                interruptMainRemote(false);
-                chatSessionState.remoteTargetEpoch = randomUUID();
+            const office = await import('../remoteWorkspace/officeDialog');
+            const latest = getChatCliConfigService()?.getConfig();
+            const root = latest?.cwd ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd();
+            if (root !== cwd || latest?.cliEnv.CLAUDE_CONFIG_DIR !== config?.cliEnv.CLAUDE_CONFIG_DIR) {
+                throw new Error('History workspace changed');
             }
+            const leaving = mainSessionId() !== targetSessionId;
+            await selectMainHistory({cwd,configDir:config?.cliEnv.CLAUDE_CONFIG_DIR,sid:targetSessionId,messages:historyMessages},async()=>{
+                office.cancelOfficeDialog('main');
+                requireDeps().clearHttpExpectation('session_resume');
+                requireDeps().cancelPendingResend('session_resume');
+                await stopSidebarForHistorySwitch();
+            },async()=>{
+                if (!leaving) requestUsageRegistry.restoreSegmentUsage(targetSessionId, historyMessages, chatSessionState.messages);
+                await resetImageIdentity(cwd, 'main');
+            });
+            requestUsageRegistry.clearRequestUsageBindings();
             routes.normal.sessionId = targetSessionId;
             routes.taskFlow.sessionId = targetSessionId;
             chatSessionRouteById.clear(); chatSessionRouteById.set(targetSessionId, 'normal');
-            chatSessionState.messages = historyMessages;
-            chatSessionState.activeAssistantMessageId = undefined;
-            chatSessionState.sessionId = targetSessionId; chatSessionState.cwd = cwd;
-            chatSessionState.reportedCwd = cwd; // Explicit history switch, not a shell directory change.
             notifyRemoteChange();
-            await flushPersistedChatSession();
             Logger.info(`[session/resume] 推送历史消息：sessionId=${targetSessionId}, messages=${historyMessages.length}`);
-            await getChatViewHost()?.postMessage({ type: 'session/init', messages: historyMessages, cliPath: config?.cliPath ?? '', replace: true });
+            await postMainSession(true);
             await getChatViewHost()?.postMessage({ type: 'session/title', title: resumeTitle, sessionId: targetSessionId });
             try { await restartChatCliPair({ silent: true }); }
             catch (error) {

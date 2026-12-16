@@ -87,6 +87,8 @@ test('left entry opens chat directly with its own history drawer and repeated cl
         await Promise.all([left.showConversation(), left.showConversation()]);
         await (left as any).receive({ type: 'leftSessions/list' });
         assert.equal(opened, 1); assert.equal(htmlWrites, writes); assert.equal(closed, 0);
+        const retiredListener = incoming;
+        assert.ok(retiredListener);
         mount.dispose(); mount = undefined;
         assert.equal(closed, 0); assert.equal(incoming, undefined);
         assert.equal(left.session.activeId, data.conversationId);
@@ -95,6 +97,8 @@ test('left entry opens chat directly with its own history drawer and repeated cl
         const toolbarActions: string[] = [];
         t.mock.method(left.session, 'editTitle', async () => { toolbarActions.push('left-rename'); });
         t.mock.method(left.session, 'receive', async (message: { type: string }) => { toolbarActions.push(message.type); });
+        retiredListener({type:'queue/result',requestId:'old-page'});
+        assert.deepEqual(toolbarActions, [], 'a pending event from the old mount cannot target the new chat');
         await left.runToolbarAction('rename'); await left.runToolbarAction('restart');
         assert.deepEqual(toolbarActions, ['left-rename', 'cli/restart']);
         const commandsBeforeHistory = commands.length;

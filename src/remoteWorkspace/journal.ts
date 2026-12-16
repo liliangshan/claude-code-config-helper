@@ -2,6 +2,15 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
+import { redactCloudText } from '../cloudStorage/redaction';
+
+function protectReceipt(value:JournalEntry):JournalEntry {
+  const entry={...value};
+  for (const key of ['result','finalReply'] as const) {
+    if (typeof entry[key]==='string') entry[key]=redactCloudText(entry[key]);
+  }
+  return entry;
+}
 
 /** Durable task provenance, including the chat scope that accepted it. */
 export interface JournalEntry {
@@ -52,7 +61,7 @@ export class CommandJournal {
           value.seq += 1;
         }
       }
-      this.entries = parsed;
+      this.entries = Object.fromEntries(Object.entries(parsed as Record<string,JournalEntry>).map(([id,value])=>[id,protectReceipt(value)]));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
@@ -107,7 +116,7 @@ export class CommandJournal {
     const operation = this.operations.then(async () => {
       const next = {
         ...this.entries,
-        [entry.id]: { ...entry, updatedAt: Date.now() },
+        [entry.id]: { ...protectReceipt(entry), updatedAt: Date.now() },
       };
       for (const [id, value] of Object.entries(next)) {
         if (!value.acked) continue;

@@ -184,6 +184,9 @@ test('parallel editor messages, settings, closing and resume do not affect anoth
             assert.equal(event.images[0].fileUri, require('node:url').pathToFileURL(event.images[0].absolutePath).toString());
             assert.equal((a.runtime as any).cli, cliBefore); assert.equal(a.value.draft?.text, 'unsent draft');
             assert.equal(JSON.stringify(b.value.messages), otherBefore);
+            // finishTurn sets the in-memory idle flag before the terminal checkpoint
+            // commits. Don't race the independent reader against that atomic rename.
+            await a.store['queue'];
             assert.ok((await new EditorConversationStore(cwd, a.value.conversationId).load()).messages.some(message => message.id === `image-result-${imageTask.taskId}`));
             assert.equal(await (a.runtime as any).appendImageResult({ ...imageScope, id: 'b'.repeat(64) }, imageTask), false);
         } finally { scopeStub.mock.restore(); }

@@ -1,4 +1,4 @@
-/** @file Explicitly enabled, metadata-only Relay diagnostics; no HTTP or chat bodies on disk. */
+/** @file Optional metadata-only Relay diagnostics. Workspace request bodies are handled separately by requestArchive.ts. */
 import * as fs from 'fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import * as os from 'os';
@@ -6,6 +6,12 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 
 import { Logger } from '../logger';
+import { redactCloudText } from '../cloudStorage/redaction';
+
+/** Last boundary for correlation metadata (including legacy callers). Never write link-bearing IDs. */
+function metadata(data:object):string {
+    return JSON.stringify(data,(_key,value)=>typeof value==='string'?redactCloudText(value):value)+'\n';
+}
 
 /** 落盘目录名（位于工作区根或临时目录下）。 */
 const DEBUG_DIR_NAME = '.LLSOAI';
@@ -56,7 +62,26 @@ export interface DebugRecordEntry {
     error?: string;
 }
 
-/** 工具参数 JSON 异常的单次流式响应证据；响应正文不截断、不修复。 */
+export interface ExchangeSummary {
+    requestId?:string;
+    sessionId?:string;
+    protocol:'anthropic'|'responses'|'chat';
+    startedAt:number;
+    endedAt:number;
+    responseStatus?:number;
+    requestBytes:number;
+    responseBytes:number;
+}
+
+/** Send only counts and correlation metadata across the diagnostic boundary. */
+export function exchangeSummary(entry:DebugRecordEntry):ExchangeSummary {
+    const protocol=entry.upstreamUrl.includes('/responses')?'responses':entry.upstreamUrl.includes('/chat/completions')?'chat':'anthropic';
+    return {requestId:entry.requestId,sessionId:entry.sessionId,protocol,startedAt:entry.startedAt,endedAt:entry.endedAt,
+        responseStatus:entry.responseStatus,requestBytes:Buffer.byteLength(entry.upstreamRequestBody??entry.requestBody),
+        responseBytes:Buffer.byteLength(entry.responseBody)};
+}
+
+/** 工具参数 JSON 异常仅记录数量和传输状态。 */
 export interface ToolJsonErrorSnapshot {
     /** 实际上游协议。 */
     protocol: 'responses';
@@ -85,6 +110,13 @@ export interface ToolJsonErrorSnapshot {
     originalResponseUnavailable?: boolean;
 }
 
+/** Match the host's local calendar for both request snapshots and optional relay diagnostics. */
+export function relayLocalDate(time: number): string {
+    const d = new Date(time);
+    const pad = (n: number): string => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 /** Opt-in relay diagnostics. Persist structural metadata only, never HTTP or message payloads. */
 export class DebugRecorder {
     /**
@@ -92,22 +124,11 @@ export class DebugRecorder {
      */
     public constructor(public readonly isEnabled: () => boolean = () => false) {}
 
-    /**
-     * 兼容旧调用的空实现：不再把出站请求 body 落盘为 `test-<时间戳>.json`。
-     *
-     * 该调试落盘仅用于排查偶发 400 等问题，正式使用时会在 `.LLSOAI/` 里堆积大量
-     * 单请求文件，故移除写盘逻辑，仅保留方法签名以兼容现有调用点。
-     *
-     * @param bodyText 已注入工具、即将发送到上游的请求体文本。
-     */
-    public async recordRequestBody(bodyText: string): Promise<void> {
-        void bodyText;
-    }
-
     /** Record opt-in error timing/status and sizes without retaining error bodies or user input. */
-    public async recordUpstreamError(status: number, requestBody: string, responseBody: string): Promise<void> {
+    public async recordUpstreamError(status: number, request: string|number, response: string|number): Promise<void> {
         if (!this.isEnabled()) return;
-        await this.writeError(`error-${status}`, { status, requestBytes: Buffer.byteLength(requestBody), responseBytes: Buffer.byteLength(responseBody) });
+        const bytes=(value:string|number)=>typeof value==='number'?value:Buffer.byteLength(value);
+        await this.writeError(`error-${status}`, { status, requestBytes:bytes(request), responseBytes:bytes(response) });
     }
 
     /** 工具 JSON 错误快照串行落盘，避免并发请求绕过保留数量限制。 */
@@ -189,12 +210,12 @@ export class DebugRecorder {
             try {
                 const now = Date.now();
                 const root = path.join(await this.resolveDir(), 'error');
-                const dir = path.join(root, this.formatDate(now));
+                const dir = path.join(root, relayLocalDate(now));
                 await fs.mkdir(dir, { recursive: true });
                 if (!this.isEnabled()) return;
                 await this.pruneErrorSnapshots(root);
                 if (!this.isEnabled()) return;
-                await fs.writeFile(path.join(dir, `${prefix}-${now}-${randomUUID()}.json`), JSON.stringify(data) + '\n', { flag: 'wx', mode: 0o600 });
+                await fs.writeFile(path.join(dir, `${prefix}-${now}-${randomUUID()}.json`), metadata(data), { flag: 'wx', mode: 0o600 });
             } catch { Logger.warn('写入 Relay 错误诊断失败'); }
         };
         this.toolJsonWriteQueue = this.toolJsonWriteQueue.then(save, save);
@@ -214,14 +235,13 @@ export class DebugRecorder {
     }
 
     /** Save a metadata-only summary of a chat exchange; IDs used for grouping never become path components verbatim. */
-    public async recordChatSnapshot(entry: DebugRecordEntry): Promise<void> {
+    public async recordChatSnapshot(entry: DebugRecordEntry | ExchangeSummary): Promise<void> {
         if (!this.isEnabled()) return;
-        const session = entry.sessionId || this.readSessionId(entry.requestBody) || 'unknown-session';
+        const session = entry.sessionId || ('requestBody' in entry && this.readSessionId(entry.requestBody)) || 'unknown-session';
         const key = createHash('sha256').update(session).digest('hex').slice(0, 32);
-        const protocol = entry.upstreamUrl.includes('/responses') ? 'responses' : entry.upstreamUrl.includes('/chat/completions') ? 'chat' : 'anthropic';
+        const {protocol, requestBytes, responseBytes} = 'requestBody' in entry ? exchangeSummary(entry) : entry;
         await this.writeChatMetadata(entry.startedAt, `session-${key}.json`, { requestId: entry.requestId, protocol,
-            startedAt: entry.startedAt, endedAt: entry.endedAt, status: entry.responseStatus,
-            requestBytes: Buffer.byteLength(entry.requestBody), responseBytes: Buffer.byteLength(entry.responseBody) });
+            startedAt: entry.startedAt, endedAt: entry.endedAt, status: entry.responseStatus, requestBytes, responseBytes });
     }
 
     /** Record the compact decision without passing the recorder headers, URL, prompt or upstream content. */
@@ -234,9 +254,9 @@ export class DebugRecorder {
     /** Share the dynamic switch and private file mode for chat and compact snapshots. */
     private async writeChatMetadata(time: number, filename: string, data: object): Promise<void> {
         try {
-            const dir = path.join(await this.resolveDir(), 'chat', this.formatDate(time));
+            const dir = path.join(await this.resolveDir(), 'chat', relayLocalDate(time));
             await fs.mkdir(dir, { recursive: true });
-            if (this.isEnabled()) await fs.writeFile(path.join(dir, filename), JSON.stringify(data) + '\n', { mode: 0o600 });
+            if (this.isEnabled()) await fs.writeFile(path.join(dir, filename), metadata(data), { mode: 0o600 });
         } catch { Logger.warn('写入 Relay 诊断摘要失败'); }
     }
 
@@ -279,18 +299,6 @@ export class DebugRecorder {
             return folders[0].uri.fsPath;
         }
         return path.join(os.tmpdir(), TMP_FALLBACK_DIR_NAME);
-    }
-
-    /**
-     * 把时间戳格式化为按天聚合的文件名前缀。
-     *
-     * @param time 时间戳毫秒值。
-     * @returns yyyy-MM-dd 日期字符串。
-     */
-    private formatDate(time: number): string {
-        const d = new Date(time);
-        const pad = (n: number, len = 2): string => String(n).padStart(len, '0');
-        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
     }
 
     /**

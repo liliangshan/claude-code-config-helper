@@ -1,11 +1,16 @@
 /** @file Single-writer desktop queue. Only the runtime adapter supplies readiness, stdin and terminal evidence. */
 import { randomUUID } from 'node:crypto';
 import { Binding, Dispatch, nonempty, Outcome, PauseReason, QueueIdentity, QueueItem, queueKey, QueueSnapshot, RemoteQueueOwner, SubmissionReceipt } from './model';
+import { attachmentRowId, bindAttachments, canBindAttachments, frozenFiles } from './attachmentProjection';
 import { QueueStore } from './store';
+import { appendBatchItem, recordBatchResult, updateBatchRow } from './batch';
 import { QueueAttachmentError, type QueueAttachmentInput } from './attachments';
-import type { ChatComposerAttachment } from '../chat/protocol';
+import type { ChatComposerAttachment, ChatMessage } from '../chat/protocol';
+import { TaskReplies } from './taskReplies';
+import type { ReplyProof } from '../chat/cli/replyEvidence';
 import type { QueueEvent } from './model';
 import { safeMailReply } from '../remoteWorkspace/mailReply';
+import { normalizeHistory, type HistoryItem, type HistoryWriter } from './history';
 
 /** Only a user stop confirmed by the owning runtime may advance like success. Its receipt is still cancelled. */
 export type Completion = Outcome | 'stopped';
@@ -20,6 +25,8 @@ export class LegacyTurn {
 
 type Gate = {
     predecessor?: () => LegacyTurn | undefined; changed?: () => void; isCurrent: () => boolean; canWrite: () => boolean;
+    /** History validation blocks new work without invalidating an already admitted grant. */
+    admissionBlocked?: () => boolean;
     /** A live stop blocks physical sends without turning newly submitted work into an orphan. */
     stopping?: () => boolean;
     canReview?: () => boolean; desktopBinding?: () => string | undefined;
@@ -27,6 +34,8 @@ type Gate = {
     confirmRemote?:(binding:string)=>Promise<void>;
     committed?:(queue:ChatQueue,event:Omit<QueueEvent,'binding'>)=>void;
     finalReply?:()=>string;
+    /** Optional workspace-local history is never dispatch evidence or part of a remote receipt. */
+    captureHistory?:()=>HistoryWriter | undefined;
 };
 /** A remote review addresses the original dispatch, even after a restart without a live process. */
 interface RemoteReview {
@@ -94,6 +103,11 @@ function recordResult(s:QueueSnapshot, item:QueueItem, reply?:()=>string):Omit<Q
     return event;
 }
 
+function advanceVersion(s: QueueSnapshot): void {
+    s.queueVersion++;
+    if (s.displayBatch) s.displayBatch.atVersion = s.queueVersion;
+}
+
 /** Host-owned FIFO for one immutable conversation identity. All state changes commit before resolving. */
 export class ChatQueue {
     private serial: Promise<void> = Promise.resolve();
@@ -104,6 +118,48 @@ export class ChatQueue {
     /** Reserve legacy direct-send admission while a new workspace model is being committed. */
     private pendingModelChanges = 0;
     private invoked?: string;
+    /** Kept in memory only; a restored unknown must not borrow an unrelated runtime's answer. */
+    private history?: { id: string; writer: HistoryWriter; answers: TaskReplies };
+    /** Only an inconclusive CLI result can be upgraded by a later result from the
+     * same live send. Stops, switch holds and restored checkpoints do not opt in. */
+    private admitted?: { id:string; turn:symbol; owner:WeakRef<ChatMessage>; inconclusive:boolean };
+
+    /** The live writer supplies the exact assistant message at stdin admission, never a history scan. */
+    public trackAssistant(executionId: string, message: ChatMessage, turn?:symbol): void {
+        if (this.invoked !== executionId || message.role !== 'assistant') return;
+        if (turn) this.admitted = {id:executionId,turn,owner:new WeakRef(message),inconclusive:false};
+        if (this.history?.id !== executionId) return;
+        try { this.history.answers.track(message,turn); } catch { /* History must not block the send. */ }
+    }
+    /** Not a transition. Only change() consumes this evidence, after the run and stage checks. */
+    public observeReply(executionId:string, message:ChatMessage, turn:symbol, outcome:Outcome, proof?:ReplyProof):void {
+        const admitted = this.admitted;
+        if (this.invoked !== executionId || admitted?.id !== executionId || admitted.turn !== turn ||
+            admitted.owner.deref() !== message || (proof && proof.turn !== turn)) return;
+        admitted.inconclusive = outcome === 'unknown' && !!proof;
+        if (this.history?.id !== executionId) return;
+        try { this.history.answers.observe(message,turn,outcome,proof); } catch { /* Fail closed on optional text. */ }
+    }
+
+    /** Correct only a live, still-unreviewed CLI result. The previous writer lane
+     * may still be committing unknown, so check the durable row inside change(). */
+    public async lateResult(proof:ReplyProof, outcome:'failed'|'succeeded', segments:ChatMessage['segments'],
+        current:(owner:ChatMessage)=>boolean):Promise<boolean> {
+        const admitted = this.admitted;
+        if (!admitted?.inconclusive || admitted.turn !== proof.turn || this.closing) return false;
+        return this.change(s=>{
+            const row = active(s,{queueId:this.id,executionId:admitted.id});
+            const owner = admitted.owner.deref();
+            if (!owner || !current(owner) || this.admitted !== admitted || !this.gate.isCurrent() ||
+                !admitted.inconclusive || row?.state !== 'unknown' || row.execution?.stage !== 'written' ||
+                row.execution.runId !== admitted.id || this.invoked !== admitted.id) return {changed:false,value:false};
+            if (this.history?.id === admitted.id) {
+                try { this.history.answers.observe(owner,admitted.turn,outcome,proof,segments); }
+                catch { /* No optional answer can prevent a verified terminal commit. */ }
+            }
+            return this.settle(s,row,outcome,true);
+        });
+    }
     private predecessor?: LegacyTurn;
 
     /** The disk marker remains conservative on crashes; never clear manual, stopped or replaced holds. */
@@ -121,11 +177,11 @@ export class ChatQueue {
     private constructor(private readonly store: QueueStore, private state: QueueSnapshot, private readonly gate: Gate) {}
 
     /** Open under the host's private storage. Recovery never interprets a missing runtime as success. */
-    public static async open(privateStorage: string, identity: QueueIdentity, gate: Gate): Promise<ChatQueue> {
+    public static async open(privateStorage: string, identity: QueueIdentity, gate: Gate, requireCheckpoint = false): Promise<ChatQueue> {
         const store = new QueueStore(privateStorage, queueKey(identity));
         await store.acquire();
         try {
-            const s = await store.read();
+            const s = await store.read(requireCheckpoint);
             const recovered:Omit<QueueEvent,'binding'>[]=[];
             const live = s.items.some(i => ['waiting','editing','dispatching','running','unknown'].includes(i.state) && (i.state !== 'unknown' || s.activeItemId === i.itemId));
             // Older checkpoints may contain a late verified result with an orphaned review marker.
@@ -141,7 +197,7 @@ export class ChatQueue {
                     }
                 }
                 s.pausedReason = s.activeItemId ? 'unknown' : s.pausedReason ?? 'restarted';
-                s.queueVersion++;
+                advanceVersion(s);
                 await store.save(s);
             }
             // Sweep only after reading/validating a committed checkpoint. Corrupt checkpoints keep their resources.
@@ -155,6 +211,11 @@ export class ChatQueue {
         } catch (error) { await store.release(); throw error; }
     }
 
+    /** A selected queue must remain the exact locked checkpoint, including during selection. */
+    public async checkWriter():Promise<void>{
+        if(this.closing || this.faulted)throw Error('STALE_TARGET');
+        await this.store.check();
+    }
     /** Give views an isolated copy of the last committed version, including submission receipts. */
     public snapshot(): QueueSnapshot { return structuredClone(this.state); }
     /** Expose the committed version without cloning the checkpoint for a status heartbeat. */
@@ -167,6 +228,22 @@ export class ChatQueue {
     }
     /** Return the opaque queue identity without projecting task bodies. */
     public get id():string {return this.state.queueId;}
+
+    /** Return only a detached locator for a committed result, never a work grant.
+     * Reading a result must not open, publish, resume or claim anything. */
+    public resultReference(batchId: string, itemId: string, prior = false) {
+        const batch = this.state.displayBatch;
+        if (this.closing || this.faulted || !this.gate.isCurrent()) return;
+        // The desktop and legacy mobile routes may never resolve a previous batch.
+        const rows = prior ? this.state.priorResults : batch && batch.id===batchId && batch.atVersion===this.state.queueVersion ? batch.rows : undefined;
+        const row = rows?.find(r=>r.itemId === itemId);
+        if (!row?.detailRef?.integrity || !row.resultPreview) return;
+        const item = this.state.items.find(i=>i.itemId === itemId);
+        if (!item || item.directOnly || item.execution?.stage !== 'written' || item.execution.id !== row.detailRef.executionId
+            || (item.state !== 'succeeded' && item.state !== 'failed')) return;
+        return {ref:{...row.detailRef,integrity:{...row.detailRef.integrity}}, status:item.state, preview:row.resultPreview} as const;
+    }
+
     /** Silent metadata-only commit: an ACK must not invalidate a user's pending pause/edit click. */
     public ackResult(event:QueueEvent):Promise<void> {
         return this.change(s=>{
@@ -182,6 +259,22 @@ export class ChatQueue {
     public hasWork(): boolean {
         return this.faulted || this.pendingSubmissions > 0 || this.pendingModelChanges > 0 || !!this.state.activeItemId
             || this.state.items.some(i => i.state === 'waiting' || i.state === 'editing');
+    }
+
+    /** Read only the local receipt on the writer lane. Unlike a mutation, failure here must
+     * never trigger resource collection, queue recovery, a publication or a dispatch. */
+    public readSubmission(id:string,current:()=>boolean) {
+        const read=this.serial.then(async()=>{
+            const valid=()=>!this.closing && !this.faulted && this.gate.isCurrent() && current();
+            if(!valid())throw Error('STALE_TARGET');
+            await this.store.check();
+            if(!valid())throw Error('STALE_TARGET');
+            const s=this.state, item=s.items.find(row=>row.submissionId===id);
+            return {version:s.queueVersion,exists:!!item,owner:item?.remote?undefined:item?.desktopReceipt,
+                direct:!!item?.directOnly,free:!s.activeItemId && !s.pausedReason && !this.hasWork() && !this.pendingPauses};
+        });
+        this.serial=read.then(()=>{},()=>{});
+        return read;
     }
 
     /** Read after earlier writes settle; a faulted checkpoint cannot confirm that a submission is absent. */
@@ -224,18 +317,51 @@ export class ChatQueue {
                 throw error;
             }
             if (result.changed) {
-                if (!result.internal) next.queueVersion++;
+                if (!result.internal) advanceVersion(next);
                 // There is exactly one active item. Compare it by immutable offset, not by the visible row.
                 const prior=this.state.items.find(i=>i.itemId===this.state.activeItemId);
                 const row=prior && next.items[prior.sequence-1];
+                const claimed = next.activeItemId && next.activeItemId !== this.state.activeItemId
+                    ? next.items.find(item => item.itemId === next.activeItemId) : undefined;
                 const event=row && prior && row.state!==prior.state && row.execution?.id===prior.execution?.id
-                    ? recordResult(next,row,this.gate.finalReply) : undefined;
+                    ? recordResult(next,row,row.state === 'failed' ? undefined : this.gate.finalReply) : undefined;
+                // A failure receipt may carry a verified explanation, never the
+                // conversation-wide fallback (which may be a progress update).
+                const history = event && this.history?.id === event.executionId ? this.history : undefined;
+                let record:HistoryItem|undefined;
+                if (history && prior && event && event.status !== 'unknown') {
+                    try {
+                        // Only written turns own answers. Preparation failures may still
+                        // have a history entry with no final result or detail reference.
+                        const answers = row?.execution?.stage === 'written' ? history.answers.finish(event.status) : {result:''};
+                        if (event.status === 'failed' && answers.result) {
+                            const receipt = next.pendingResults?.at(-1);
+                            if (receipt?.executionId === event.executionId && receipt.status === 'failed') {
+                                const safe = safeMailReply(answers.result);
+                                if (safe.text) { receipt.result = safe.text; receipt.truncated = safe.truncated; }
+                            }
+                        }
+                        record=normalizeHistory(history.writer.area,{status:event.status,completedAt:event.occurredAt,
+                            task:prior.text ?? '',...answers,attachments:prior.attachments?.map(a=>a.name) ?? []});
+                        recordBatchResult(next,prior,event,record,history.writer.rootKey);
+                    } catch { /* Optional display text must not block the terminal commit. */ }
+                }
                 // A failed sync can follow a successful rename. Do not collect against either version until reopened.
                 try { await this.store.save(next); } catch (error) { this.faulted = true; throw error; }
                 this.state = next;
                 if(event) {
                     try {this.gate.committed?.(this,event);} catch { /* Durable evidence remains pending. */ }
                 }
+                // The pre-commit row still has the submitted text and attachment names. Never use
+                // current editor focus, the next queued input, or the last reply on a preparation error.
+                try {
+                    if (claimed?.execution && !claimed.directOnly) {
+                        const writer = this.gate.captureHistory?.();
+                        if (writer) this.history = {id:claimed.execution.id, writer, answers:new TaskReplies()};
+                    }
+                    if (record && history && event) await history.writer.write(event.executionId,record);
+                } catch { /* Optional history must not fault the durable queue or replay stdin. */ }
+                if (!next.activeItemId) { this.history = undefined; this.admitted = undefined; }
                 if (result.collect) await this.store.collect(next).catch(() => {});
             }
             return result.value;
@@ -253,27 +379,33 @@ export class ChatQueue {
     }
 
     /** Freeze input before publishing a receipt; a duplicate never prepares files or receives another grant. */
-    public submit(submissionId: string, text: string, directOnly = false, input: readonly QueueAttachmentInput[] = [], remote?: RemoteMutation): Promise<Submission> {
+    public submit(submissionId: string, text: string, directOnly = false, input: readonly QueueAttachmentInput[] = [], remote?: RemoteMutation, viewCurrent?:()=>boolean, desktopReceipt?:string): Promise<Submission> {
         const preceding = this.gate.predecessor?.();
         // Capture before asynchronous preparation. Never give an offline draft to a later login.
         const desktop = !remote && !directOnly ? this.gate.desktopBinding?.() : undefined;
+        const checkAdmission = () => {
+            if (this.closing || this.gate.admissionBlocked?.() || !this.gate.isCurrent() || (remote && !remote.current()) || (viewCurrent && !viewCurrent())) {
+                throw new Error('STALE_TARGET');
+            }
+        };
         this.pendingSubmissions++;
         return this.change<Submission>(async s => {
-            if (!this.gate.isCurrent() || (remote && !remote.current())) throw new Error('STALE_TARGET');
+            checkAdmission();
             if (!nonempty(submissionId) || typeof text !== 'string' || !Array.isArray(input)
                 || (!nonempty(text) && !input.length && !remote?.prepareImages) || (directOnly && (input.length || remote?.prepareImages))) throw new Error('INVALID_TASK');
             const old = s.items.find(i => i.submissionId === submissionId);
             const receipt = (i: QueueItem, duplicate: boolean): SubmissionReceipt => ({submissionId, itemId:i.itemId,
                 revision:i.revision, queueVersion:s.queueVersion + (duplicate ? 0 : 1), duplicate});
             if (old) {
+                if (!remote && (old.remote || old.desktopReceipt!==desktopReceipt || !!old.directOnly!==directOnly)) throw Error('SUBMISSION_CONFLICT');
                 if (remote && (!old.remote || old.remote.binding !== remote.owner.binding || old.remote.fingerprint !== remote.owner.fingerprint)) throw new Error('SUBMISSION_CONFLICT');
                 return {changed:false, value:{receipt:receipt(old, true)}};
             }
             const inputs = remote?.prepareImages ? await remote.prepareImages() : input;
-            if (!this.gate.isCurrent() || this.closing || (remote && !remote.current())) throw new Error('STALE_TARGET');
+            checkAdmission();
             if (!nonempty(text) && !inputs.length) throw new Error('INVALID_TASK');
             const attachments = inputs.length ? await this.store.attachments.prepare(inputs) : undefined;
-            if (!this.gate.isCurrent() || this.closing || (remote && !remote.current())) throw new Error('STALE_TARGET');
+            checkAdmission();
             const empty = !s.activeItemId && !s.items.some(i => i.state === 'waiting' || i.state === 'editing');
             const authorized = !remote || this.gate.canDispatchRemote?.(remote.owner) === true;
             const stopping = this.gate.stopping?.() === true;
@@ -285,11 +417,14 @@ export class ChatQueue {
                 s.pausedReason = 'untracked';
                 if (turn) this.follow(turn);
             }
+            if (desktopReceipt!==undefined && (remote || !/^[a-f0-9]{64}$/.test(desktopReceipt))) throw Error('INVALID_TASK');
             const item: QueueItem = {submissionId, itemId:randomUUID(), sequence:s.items.length + 1, revision:1,
+                ...(desktopReceipt ? {desktopReceipt} : {}),
                 origin:direct ? 'direct' : 'queued', state:'waiting', text, ...(directOnly ? {directOnly:true} : {}),
                 ...(attachments ? {attachments} : {}), ...(remote ? {remote:remote.owner} : {})};
             if (!remote && !directOnly) item.desktopBinding = desktop && desktop === this.gate.desktopBinding?.() ? desktop : null;
             if ((attachments || remote) && s.schema===1) s.schema = 2;
+            appendBatchItem(s, item);
             s.items.push(item);
             return {changed:true, value:{receipt:receipt(item, false), dispatch:direct ? bind(s, item) : undefined}};
         }).finally(() => { this.pendingSubmissions--; });
@@ -318,11 +453,17 @@ export class ChatQueue {
         return !binding || !this.sharedDesktop(item,binding) || !this.gate.canDispatchRemote?.({binding});
     }
 
+    /** A delayed delivery may cross a history change that revoked its not-yet-written claim. */
+    public ownsClaim(ref: Dispatch): boolean {
+        const item = active(this.state, ref);
+        return !this.closing && !this.faulted && item?.state === 'dispatching' && item.revision === ref.revision;
+    }
+
     /** Claim exactly the current head. A locked head blocks the rest; concurrent wakes share no grant. */
     public claim(): Promise<Dispatch | undefined> {
         return this.change(s => {
             const head = s.items.find(i => i.state === 'waiting' || i.state === 'editing');
-            if (this.closing || this.pendingPauses || s.pausedReason || s.activeItemId || !head
+            if (this.closing || this.gate.admissionBlocked?.() || this.pendingPauses || s.pausedReason || s.activeItemId || !head
                 || !this.gate.isCurrent()) return {changed:false, value:undefined};
             if (this.remoteBlocked(head)) {
                 s.pausedReason = 'remote-unavailable';
@@ -352,11 +493,48 @@ export class ChatQueue {
             const prior = new Set(i.historyAttachmentIds);
             const ids = [...new Set([...prior, ...(i.attachments ?? []).map(a => a.id)])];
             const changed = retainForHistory && ids.length > prior.size;
-            if (changed) i.historyAttachmentIds = ids;
+            if (changed) {
+                i.historyAttachmentIds = ids;
+                // No source paths, selection text or binary data enter this manifest.
+                if (!i.remote && !i.directOnly && i.attachments && canBindAttachments(i.attachments) && !prior.size) {
+                    i.historyManifest={revision:i.revision,executionId:ref.executionId,messageId:attachmentRowId(ref),files:frozenFiles(i.attachments)};
+                }
+            }
             return {changed, value:resolved};
         });
         if (unavailable) throw new QueueAttachmentError();
         return attachments;
+    }
+
+    /** A Webview supplies only a message ID and edited body. Rebuild the ordered
+     * manifest from the owning checkpoint, never from a caller's paths or bytes. */
+    public resendAttachments(row: ChatMessage, nextId:string, current:()=>boolean): Promise<{
+        files:ChatComposerAttachment[]; binding:NonNullable<ChatMessage['attachmentBinding']>
+    }> {
+        return this.change(async s => {
+            const link=row.attachmentBinding;
+            const item=link && s.items.find(i=>i.itemId===link.itemId);
+            const manifest=item?.historyManifest;
+            const valid=()=>!this.closing && this.gate.isCurrent() && current();
+            if (!valid() || row.role!=='user' || row.privateAttachmentPrompt!==true || !link || link.queueId!==s.queueId ||
+                !item || item.remote || item.directOnly || item.revision!==link.revision || item.execution?.stage!=='written' ||
+                item.execution.id!==link.executionId || item.execution.runId!==link.executionId ||
+                !['running','succeeded','cancelled','failed'].includes(item.state) || !manifest ||
+                manifest.messageId!==attachmentRowId(link) || manifest.executionId!==link.executionId || manifest.revision!==link.revision ||
+                !manifest.files.length || manifest.files.length!==item.historyAttachmentIds?.length ||
+                !manifest.files.every((a,index)=>a.id===item.historyAttachmentIds![index]) ||
+                bindAttachments({...link,attachments:manifest.files},row.id).digest!==link.digest) throw new QueueAttachmentError();
+            // Also check the durable owner: do not repair a changed checkpoint by
+            // implicitly treating a stale in-memory grant as authoritative.
+            const disk=await this.store.read(true);
+            const saved=disk.items[item.sequence-1];
+            if (disk.queueVersion!==s.queueVersion || saved?.itemId!==item.itemId || saved.revision!==item.revision ||
+                saved.execution?.id!==link.executionId || saved.execution.stage!=='written' || saved.execution.runId!==link.executionId ||
+                saved.state!==item.state || JSON.stringify(saved.historyManifest)!==JSON.stringify(manifest) || !valid()) throw new QueueAttachmentError();
+            const files=await this.store.attachments.resolve(manifest.files);
+            if (!valid()) throw new QueueAttachmentError();
+            return {changed:false,value:{files,binding:bindAttachments({...link,attachments:manifest.files},nextId)}};
+        });
     }
 
     /** Resolve a saved attachment only in the exact displayed revision. Preview does not change queue state. */
@@ -395,6 +573,7 @@ export class ChatQueue {
                 const remaining = i.historyAttachmentIds.filter(id => !ids.has(id));
                 if (remaining.length === i.historyAttachmentIds.length) continue;
                 changed = true;
+                delete i.historyManifest;
                 if (remaining.length) i.historyAttachmentIds = remaining;
                 else delete i.historyAttachmentIds;
             }
@@ -505,11 +684,11 @@ export class ChatQueue {
 
     /** Begin, save, cancel or remove with compare-and-swap semantics on the same lane as claim(). */
     public edit(action: 'begin'|'save'|'cancel'|'remove', itemId: string, revision: number, editor: string, text?: string,
-        input?: readonly QueueAttachmentInput[], remote?: RemoteEdit): Promise<number> {
+        input?: readonly QueueAttachmentInput[], remote?: RemoteEdit, viewCurrent?:()=>boolean): Promise<number> {
         // A desktop save can publish an older draft. Never silently move it to an account selected mid-save.
         const savingFor = !remote && action==='save' ? this.gate.desktopBinding?.() : undefined;
         return this.change(async s => {
-            if (!this.gate.isCurrent() || !nonempty(editor) || (remote && !remote.current())) throw new Error('STALE_TARGET');
+            if (!this.gate.isCurrent() || !nonempty(editor) || (remote && !remote.current()) || (viewCurrent && !viewCurrent())) throw new Error('STALE_TARGET');
             const i = s.items.find(v => v.itemId === itemId);
             if (!i) throw Error(remote ? 'NOT_FOUND' : 'QUEUE_CONFLICT');
             const desktopEdit = remote && !i.remote ? remote : undefined;
@@ -531,10 +710,10 @@ export class ChatQueue {
                 const mobile = remote?.prepareImages;
                 if (mobile && previous?.some(a => !a.remoteImage)) throw new Error('QUEUE_CONFLICT');
                 const inputs = mobile ? await mobile() : input;
-                if (!this.gate.isCurrent() || this.closing || (remote && !remote.current())) throw new Error('STALE_TARGET');
+                if (!this.gate.isCurrent() || this.closing || (remote && !remote.current()) || (viewCurrent && !viewCurrent())) throw new Error('STALE_TARGET');
                 const attachments = inputs === undefined ? previous : await this.store.attachments.prepare(inputs, previous);
                 if (!nonempty(text) && !attachments?.length) throw new Error('INVALID_TASK');
-                if (!this.gate.isCurrent() || this.closing || (remote && !remote.current())) throw new Error('STALE_TARGET');
+                if (!this.gate.isCurrent() || this.closing || (remote && !remote.current()) || (viewCurrent && !viewCurrent())) throw new Error('STALE_TARGET');
                 if (attachments?.length) { i.attachments = attachments; if (s.schema === 1) s.schema = 2; }
                 else delete i.attachments;
                 if (desktopEdit) {
@@ -552,8 +731,10 @@ export class ChatQueue {
             else if (action === 'cancel' && owned) { i.state = 'waiting'; delete i.editor; }
             else if (action === 'remove' && (i.state === 'waiting' || i.state === 'failed' || owned)) {
                 i.state = 'removed'; delete i.text; delete i.attachments; delete i.failureReason; delete i.editor; delete i.execution;
+                delete i.historyManifest;
             }
             else throw new Error('QUEUE_CONFLICT');
+            if (action === 'save' || action === 'remove') updateBatchRow(s, i);
             return {changed:true, value:++i.revision, collect:!!previous && previous !== i.attachments};
         });
     }
@@ -570,6 +751,23 @@ export class ChatQueue {
             }
             return {changed:edits.length>0,value:undefined};
         });
+    }
+
+    /** Only a validated departure can orphan work. Check under the writer lock, after any
+     * in-flight submission or terminal commit. Do not replace an existing review or user hold. */
+    public holdForSwitch(leaving = true): Promise<void> {
+        this.pendingPauses++;
+        return this.change(s => {
+            if (!leaving && !s.activeItemId) return {changed:false, value:undefined};
+            const active = s.items.find(i => i.itemId === s.activeItemId);
+            const unwritten = active?.state === 'dispatching' && this.invoked !== active.execution?.id;
+            if (unwritten) unclaim(s, active);
+            this.predecessor = undefined;
+            const pending = !!s.activeItemId || s.items.some(i => i.state === 'waiting' || i.state === 'editing');
+            const hold = pending && !s.pausedReason;
+            if (hold) s.pausedReason = 'stopped';
+            return {changed: unwritten || hold, value: undefined};
+        }).finally(() => { this.pendingPauses--; });
     }
 
     /** Close admission synchronously before stop/cancel. A claimed but certainly unwritten head stays pending. */
@@ -638,10 +836,10 @@ export class ChatQueue {
 
     /** Explicitly resume remaining work at a viewed version. Skipping an unknown requires its exact ID and
      * preserves its original unknown receipt; fresh dispatches can only target later waiting items. */
-    public async resume(version: number, acknowledgeUnknown?: string, remoteCurrent?: () => boolean, binding?:string): Promise<void> {
-        if (!remoteCurrent || remoteCurrent()) await this.confirmHead(version);
+    public async resume(version: number, acknowledgeUnknown?: string, remoteCurrent?: () => boolean, binding?:string, viewCurrent?:()=>boolean): Promise<void> {
+        if ((!remoteCurrent || remoteCurrent()) && (!viewCurrent || viewCurrent())) await this.confirmHead(version);
         return this.change(s => {
-            if (!this.gate.isCurrent() || (remoteCurrent && !remoteCurrent())) throw new Error('STALE_TARGET');
+            if (!this.gate.isCurrent() || (remoteCurrent && !remoteCurrent()) || (viewCurrent && !viewCurrent())) throw new Error('STALE_TARGET');
             if (version !== s.queueVersion) throw new Error('QUEUE_CONFLICT');
             const i = s.items.find(v => v.itemId === s.activeItemId);
             if (remoteCurrent && i?.state==='unknown') throw Error('REVIEW_REQUIRED');

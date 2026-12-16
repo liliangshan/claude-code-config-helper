@@ -194,7 +194,7 @@ export function createCliLifecycleServices(configService: ChatCliConfigService):
         return setup.verifyExisting(true);
     });
     chatCliSessionStore = new ChatCliSessionStore();
-    routes.normal.process = new CliProcess();
+    routes.normal.process = new CliProcess({ mainRelay: true });
 }
 
 /** 取 Chat CLI 配置服务实例，未装配时返回 undefined。 */
@@ -414,15 +414,28 @@ export function restartMainCliFromRemote(stillCurrent: () => boolean): Promise<v
 
 /** Stop and detach the previous main CLI before replacing its displayed transcript or saved session identity. */
 export async function stopSidebarForHistorySwitch(): Promise<void> {
+    // Drain already parsed results outside cliStartQueue: applying a pending policy at the
+    // end of a turn may itself enqueue a lifecycle operation and must not wait on this stop.
+    const prior = routes.normal.adapter;
+    if (prior) await outputBarriers.get(prior);
     const action = cliStartQueue.then(async () => {
         if (!routes.normal.process) return;
+        const process = routes.normal.process, adapter = routes.normal.adapter;
+        const previous = chatCliCancelState.requested;
         chatCliCancelState.requested = true;
-        requireDeps().cancelPendingResend('session_resume');
-        requireDeps().clearHttpExpectation('session_resume');
+        try {
+            requireDeps().cancelPendingResend('session_resume');
+            requireDeps().clearHttpExpectation('session_resume');
+            // A failed stop must keep the old subscription able to deliver its own terminal event.
+            await process.stop();
+            if (routes.normal.process !== process || routes.normal.adapter !== adapter) throw Error('STALE_TARGET');
+        } catch (error) {
+            chatCliCancelState.requested = previous;
+            throw error;
+        }
         routes.normal.adapterSubscription?.dispose(); routes.normal.adapterSubscription = undefined;
-        routes.normal.adapter?.dispose(); routes.normal.adapter = undefined;
+        adapter?.dispose(); routes.normal.adapter = undefined;
         clearMainQuestions();
-        await routes.normal.process.stop();
         resetAllRouteBusy();
         await requireDeps().finishActiveAssistantMessage();
     });
@@ -434,12 +447,17 @@ export async function stopSidebarForHistorySwitch(): Promise<void> {
 export function stopMainCliTurn(stillCurrent: () => boolean, beforeStop: () => void, afterStop: () => void): Promise<void> {
     const action = cliStartQueue.then(async () => {
         if (!stillCurrent() || !routes.normal.process?.isRunning()) throw new Error('STALE_TARGET');
+        const previous = chatCliCancelState.requested;
         beforeStop();
-        const process = routes.normal.process, replyId = requireDeps().getActiveAssistantId();
+        const process = routes.normal.process, adapter = routes.normal.adapter, replyId = requireDeps().getActiveAssistantId();
         const runId = mainComposerRunID();
-        await process.stop();
+        try { await process.stop(); }
+        catch (error) {
+            if (routes.normal.process === process && mainComposerRunID() === runId) chatCliCancelState.requested = previous;
+            throw error;
+        }
         const now = mainComposerRunID();
-        if (routes.normal.process !== process || (now && now !== runId)) throw new Error('STALE_TARGET');
+        if (routes.normal.process !== process || routes.normal.adapter !== adapter || (now && now !== runId)) throw new Error('STALE_TARGET');
         routes.normal.adapterSubscription?.dispose(); routes.normal.adapterSubscription = undefined;
         routes.normal.adapter?.dispose(); routes.normal.adapter = undefined;
         clearMainQuestions();

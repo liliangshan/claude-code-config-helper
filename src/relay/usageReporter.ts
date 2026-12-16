@@ -297,18 +297,14 @@ export class UsageReporter {
             this.registry.recordRequestUsage(this.report.summary);
         }
         this.reported = true;
-        // 每个上游请求独立汇总一次，不等待 CLI 整轮 result；缺失字段不冒充实际用量。
-        const { model, inputTokens, outputTokens, cacheCreationInputTokens, cacheReadInputTokens } = this.report;
-        const totalInput = this.report.summary?.totalInputTokens;
-        const rate = this.report.summary?.cacheHitRate;
-        const hitRate = rate === undefined ? 'N/A' : `${rate.toFixed(2)}%`;
-        const modelLabel = safeRelayDiagnostic(model || this.report.context?.modelId || this.requestedModel || 'unknown', this.diagnosticSecrets, 160);
-        const requestId = safeRelayDiagnostic(this.report.context?.requestId, this.diagnosticSecrets, 80) || 'unavailable';
+        // Keep metering independent of logs; only failures need a diagnostic, without usage counts.
         const evidence = this.diagnostic?.();
         const state = this.status === 'timeout' ? 'timeout' : evidence?.status === 'error' || evidence?.status === 'aborted' ? evidence.status : this.status;
-        const line = `[usage] 请求结束：requestId=${requestId} model=${modelLabel} status=${state} 输入合计=${totalInput ?? 'N/A'} 输出=${outputTokens ?? 'N/A'} 未缓存输入=${inputTokens ?? 'N/A'} 缓存读取=${cacheReadInputTokens ?? 'N/A'} 缓存写入=${cacheCreationInputTokens ?? 'N/A'} 缓存命中率=${hitRate}`;
-        if (state === 'error' || state === 'timeout') Logger.warn(line, evidence);
-        else Logger.info(line, state === 'aborted' ? evidence : undefined);
+        if (state === 'error' || state === 'timeout') {
+            const modelLabel = safeRelayDiagnostic(this.report.model || this.report.context?.modelId || this.requestedModel || 'unknown', this.diagnosticSecrets, 160);
+            const requestId = safeRelayDiagnostic(this.report.context?.requestId, this.diagnosticSecrets, 80) || 'unavailable';
+            Logger.warn(`[usage] 请求异常：requestId=${requestId} model=${modelLabel} status=${state}`, evidence);
+        }
         if (!this.sink) {
             this.reported = true;
             return;

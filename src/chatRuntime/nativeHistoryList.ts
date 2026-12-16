@@ -38,7 +38,9 @@ function firstUserText(head: string): string {
     const start = head.indexOf('"role":"user"');
     if (start < 0) return '';
     const match = head.slice(start).match(/"text"\s*:\s*"((?:[^"\\]|\\.)*)"/);
-    return match ? match[1].replace(/\\n/g, ' ').replace(/\\"/g, '"').trim() : '';
+    if (!match) return '';
+    try { return String(JSON.parse('"'+match[1]+'"')).replace(/[\r\n]+/g,' ').trim(); }
+    catch { return ''; }
 }
 
 /** Read one file through one descriptor. Never select directories, symlinks, or sidechain sessions. */

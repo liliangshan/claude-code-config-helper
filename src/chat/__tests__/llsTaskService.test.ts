@@ -43,6 +43,7 @@ test('buildContinuePrompt: 活跃任务流续推提示词只推第一条未完�
     // 续推消息只点名第一条未完成任务（带原始编号 + 状态 + 描述），不再罗列完整序列。
     assert.ok(prompt.startsWith('请继续执行当前 llsccai-task 任务流。'), '应以基础续推语开头');
     assert.ok(prompt.includes('下一个待执行任务: 1. [in_progress] 继续执行'), '应点名带编号与状态的下一个待执行任务');
+    assert.ok(prompt.includes('taskId: "task-1"'), '回写必须提供原始 ID，不能从显示序号推断');
     assert.ok(prompt.includes('继续执行任务流'), '应包含该任务的描述');
     assert.ok(prompt.includes('update_llsccai_task_workflow'), '应指示调用状态回写工具');
 });

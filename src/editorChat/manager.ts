@@ -121,12 +121,14 @@ export class EditorChatManager {
             await vscode.commands.executeCommand('claudeRouter.openConfigPanel'); throw new Error('请先在主区选择 CLI 和模型');
         }
         const id = existing?.conversationId ?? randomUUID();
-        const data: EditorConversation = existing ?? { version: 1, conversationId: id, cwd, title: `Chat ${new Date().toLocaleTimeString()}`,
+        let data: EditorConversation = existing ?? { version: 1, conversationId: id, cwd, title: `Chat ${new Date().toLocaleTimeString()}`,
             createdAt: Date.now(), updatedAt: Date.now(), revision: 0, settings, messages: [], lastRunState: 'idle' };
         const shared=localEditorOwner(cwd,id), store = new EditorConversationStore(cwd, id);
         if(shared){await this.createPanel(shared.data,store,undefined,shared);return;}
         await store.acquire();
         try {
+            // List entries deliberately omit messages; reload the selected record under its writer lock.
+            if (existing) data = await store.load();
             await this.assertSessionAvailable(data);
             if (!existing) await store.save(data);
         } catch (error) { await store.release(); throw error; }
@@ -166,7 +168,7 @@ export class EditorChatManager {
             }
             const maximum = this.maximumOpen();
             if (this.active.size >= maximum) throw new Error(this.limitMessage(maximum));
-            const store = new EditorConversationStore(cwd, state.editorConversationId); const data = await store.load();
+            const store = new EditorConversationStore(cwd, state.editorConversationId);
             const shared=localEditorOwner(cwd,state.editorConversationId);
             if(shared){await this.createPanel(shared.data,store,panel,shared);return;}
             try { await store.acquire(); }
@@ -175,8 +177,11 @@ export class EditorChatManager {
                 await store.recover();
                 await store.acquire();
             }
-            try { await this.assertSessionAvailable(data); }
-            catch (error) { await store.release(); throw error; }
+            let data: EditorConversation;
+            try {
+                data = await store.load();
+                await this.assertSessionAvailable(data);
+            } catch (error) { await store.release(); throw error; }
             await this.createPanel(data, store, panel);
         });
         this.operations = action.catch(() => {});
@@ -213,11 +218,11 @@ export class EditorChatManager {
             const root = vscode.Uri.joinPath(this.context.extensionUri, 'media', 'chat');
             let html = await fs.readFile(vscode.Uri.joinPath(root, 'index.html').fsPath, 'utf8');
             const replacements: Record<string, string> = { cspSource: panel.webview.cspSource, nonce: createWebviewNonce() };
-            for (const [key, file] of Object.entries({ permissionStyleUri: 'permissionPicker.css', permissionScriptUri: 'permissionPicker.js', chatPolishStyleUri: 'chatPolish.css', thinkingScriptUri: 'thinking.js', remoteOfficeStyleUri: 'remoteOffice.css', remoteOfficeScriptUri: 'remoteOffice.js', imageStyleUri: 'imageGeneration.css', imageScriptUri: 'imageGeneration.js', styleUri: 'style.css', cacheSolutionScriptUri: 'cacheSolution.js', clipboardUri: 'clipboard.js', markdownLinksUri: 'markdownLinks.js', taskQueueScriptUri: 'taskQueue.js', scriptUri: 'main.js' })) replacements[key] = String(panel.webview.asWebviewUri(vscode.Uri.joinPath(root, file)));
+            for (const [key, file] of Object.entries({ permissionStyleUri: 'permissionPicker.css', permissionScriptUri: 'permissionPicker.js', chatPolishStyleUri: 'chatPolish.css', thinkingScriptUri: 'thinking.js', remoteOfficeStyleUri: 'remoteOffice.css', remoteOfficeScriptUri: 'remoteOffice.js', imageStyleUri: 'imageGeneration.css', imageScriptUri: 'imageGeneration.js', styleUri: 'style.css', cacheSolutionScriptUri: 'cacheSolution.js', clipboardUri: 'clipboard.js', markdownLinksUri: 'markdownLinks.js', taskQueueScriptUri: 'taskQueue.js', taskHistoryScriptUri: 'taskHistory.js', scriptUri: 'main.js' })) replacements[key] = String(panel.webview.asWebviewUri(vscode.Uri.joinPath(root, file)));
             html = html.replace(/{{(\w+)}}/g, (match, key: string) => replacements[key] ?? match);
             // Persist identity before asynchronous CLI startup or an early window reload.
             const identity = JSON.stringify({ editorConversationId: data.conversationId, cwd: data.cwd }).replace(/</g, '\\u003c');
-            const bootstrap = `<script nonce="${replacements.nonce}">const api=acquireVsCodeApi();api.setState(${identity});window.acquireVsCodeApi=()=>api;</script>`;
+            const bootstrap = `<script nonce="${replacements.nonce}">const api=acquireVsCodeApi();api.setState({...api.getState(),...${identity}});window.acquireVsCodeApi=()=>api;</script>`;
             html = html.replace('<body>', '<body data-independent-queue>' + bootstrap);
             if (entry.closing) return; panel.webview.html = html;
             await runtime.start();

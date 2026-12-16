@@ -214,66 +214,66 @@
     });
     /** 补齐任务流顶部 Todo 状态卡片文案，避免静态翻译长行继续膨胀。 */
     Object.assign(chatTranslations.en, {
-        taskTodoTitle: 'Todos',
-        taskTodoToggleAria: 'Toggle CC task flow todos',
-        taskTodoOpen: 'Open CC task flow',
+        taskTodoTitle: 'Task flow',
+        taskTodoToggleAria: 'Expand or collapse task flow',
+        taskTodoRetry: 'Retry workflow creation',
         taskTodoStatusPending: 'Pending',
         taskTodoStatusInProgress: 'In progress',
         taskTodoStatusCompleted: 'Completed',
         taskTodoStatusBlocked: 'Blocked'
     });
     Object.assign(chatTranslations['zh-cn'], {
-        taskTodoTitle: '待办事项',
-        taskTodoToggleAria: '展开/折叠 CC 任务流待办事项',
-        taskTodoOpen: '打开 CC 任务流',
-        taskTodoStatusPending: '待处理',
+        taskTodoTitle: '任务流',
+        taskTodoToggleAria: '展开或收起任务流',
+        taskTodoRetry: '重试创建任务流',
+        taskTodoStatusPending: '待执行',
         taskTodoStatusInProgress: '进行中',
         taskTodoStatusCompleted: '已完成',
-        taskTodoStatusBlocked: '已阻塞'
+        taskTodoStatusBlocked: '受阻'
     });
     Object.assign(chatTranslations['zh-tw'], {
-        taskTodoTitle: '待辦事項',
-        taskTodoToggleAria: '展開/收合 CC 任務流待辦事項',
-        taskTodoOpen: '開啟 CC 任務流',
-        taskTodoStatusPending: '待處理',
+        taskTodoTitle: '任務流程',
+        taskTodoToggleAria: '展開或收合任務流程',
+        taskTodoRetry: '重新建立任務流程',
+        taskTodoStatusPending: '待執行',
         taskTodoStatusInProgress: '進行中',
         taskTodoStatusCompleted: '已完成',
-        taskTodoStatusBlocked: '已阻塞'
+        taskTodoStatusBlocked: '受阻'
     });
     Object.assign(chatTranslations.ko, {
-        taskTodoTitle: '할 일',
-        taskTodoToggleAria: 'CC 작업 흐름 할 일 접기/펼치기',
-        taskTodoOpen: 'CC 작업 흐름 열기',
+        taskTodoTitle: '작업 흐름',
+        taskTodoToggleAria: '작업 흐름 접기/펼치기',
+        taskTodoRetry: '작업 흐름 만들기 재시도',
         taskTodoStatusPending: '대기 중',
         taskTodoStatusInProgress: '진행 중',
-        taskTodoStatusCompleted: '완료됨',
+        taskTodoStatusCompleted: '완료',
         taskTodoStatusBlocked: '차단됨'
     });
     Object.assign(chatTranslations.ja, {
-        taskTodoTitle: 'Todo',
-        taskTodoToggleAria: 'CC タスクフローの Todo を展開/折りたたみ',
-        taskTodoOpen: 'CC タスクフローを開く',
-        taskTodoStatusPending: '保留中',
-        taskTodoStatusInProgress: '進行中',
+        taskTodoTitle: 'タスクフロー',
+        taskTodoToggleAria: 'タスクフローを展開/折りたたみ',
+        taskTodoRetry: 'タスクフローの作成を再試行',
+        taskTodoStatusPending: '待機中',
+        taskTodoStatusInProgress: '実行中',
         taskTodoStatusCompleted: '完了',
         taskTodoStatusBlocked: 'ブロック中'
     });
     Object.assign(chatTranslations.fr, {
-        taskTodoTitle: 'Tâches',
-        taskTodoToggleAria: 'Déplier/replier les tâches du flux CC',
-        taskTodoOpen: 'Ouvrir le flux de tâches CC',
+        taskTodoTitle: 'Plan de tâches',
+        taskTodoToggleAria: 'Déplier ou replier le plan de tâches',
+        taskTodoRetry: 'Réessayer de créer le plan',
         taskTodoStatusPending: 'En attente',
         taskTodoStatusInProgress: 'En cours',
-        taskTodoStatusCompleted: 'Terminé',
-        taskTodoStatusBlocked: 'Bloqué'
+        taskTodoStatusCompleted: 'Terminée',
+        taskTodoStatusBlocked: 'Bloquée'
     });
     Object.assign(chatTranslations.de, {
-        taskTodoTitle: 'Aufgaben',
-        taskTodoToggleAria: 'CC-Aufgabenfluss-Todos ein-/ausklappen',
-        taskTodoOpen: 'CC-Aufgabenfluss öffnen',
+        taskTodoTitle: 'Aufgabenablauf',
+        taskTodoToggleAria: 'Aufgabenablauf ein-/ausklappen',
+        taskTodoRetry: 'Aufgabenablauf erneut erstellen',
         taskTodoStatusPending: 'Ausstehend',
-        taskTodoStatusInProgress: 'In Bearbeitung',
-        taskTodoStatusCompleted: 'Abgeschlossen',
+        taskTodoStatusInProgress: 'In Arbeit',
+        taskTodoStatusCompleted: 'Erledigt',
         taskTodoStatusBlocked: 'Blockiert'
     });
 
@@ -561,6 +561,7 @@
     const vscode = acquireVsCodeApi();
     const imageGenerationUi = window.createImageGenerationUi?.(post);
     const remoteOfficeUi = window.createRemoteOfficeUi?.(post, text => chatClipboard.write(text));
+    let taskHistoryUi;
     const thinkingUi = window.createThinkingUi(DEFAULT_CHAT_LANGUAGE);
     let thinkingRenderMessageId = '';
     let thinkingConversationId = '';
@@ -659,9 +660,10 @@
         compacting: false,
         renderedCompactions: new Set()
     };
+    // Disclosure is local to the displayed workflow and never controls its execution.
     const taskFlowTodoState = {
         snapshot: null,
-        collapsed: false
+        collapsed: true
     };
     const claudeTodoState = {
         todos: [],
@@ -696,6 +698,7 @@
     function applyI18n() {
         imageGenerationUi?.language(currentLanguage);
         remoteOfficeUi?.language(currentLanguage);
+        taskHistoryUi?.language(currentLanguage);
         document.documentElement.lang = currentLanguage;
         document.querySelectorAll('[data-i18n]').forEach(function (el) { el.textContent = t(el.dataset.i18n); });
         document.querySelectorAll('[data-i18n-title]').forEach(function (el) { el.setAttribute('title', t(el.dataset.i18nTitle)); });
@@ -726,7 +729,9 @@
         if (lastTokenMeterInfo) renderTokenMeter(lastTokenMeterInfo);
         renderTaskFlowModelOptions();
         renderModelPickerCompactionList();
+        renderTaskFlowTodoPanel();
         renderClaudeTodoPanel();
+        renderSubmission();
         setChatRunning(composerState.chatRunning);
         rerenderMessagesFromDom();
     }
@@ -763,14 +768,10 @@
         var panel = document.createElement('section');
         panel.className = 'taskFlowTodoPanel_07S1Yg';
         panel.dataset.role = 'task-flow-todo-panel';
-        // 优先插在 context-panel 之前；如果上下文面板已被移除，则插在 footer
-        // 的最前面，确保位置稳定。
-        var anchor = composerShellEl.querySelector('[data-role="context-panel"]');
-        if (anchor && anchor.parentNode === composerShellEl) {
-            composerShellEl.insertBefore(panel, anchor);
-        } else {
-            composerShellEl.insertBefore(panel, composerShellEl.firstChild);
-        }
+        // Keep the workflow above the queue. Native TodoWrite and draft attachments remain separate.
+        var card = composerShellEl.querySelector('[data-role="task-panel"]');
+        if (!card) return null;
+        card.prepend(panel);
         return panel;
     }
 
@@ -797,12 +798,15 @@
             var errorPanel = ensureTaskFlowTodoPanel();
             if (!errorPanel) return;
             errorPanel.textContent = '';
+            errorPanel.dataset.error = 'true';
+            errorPanel.dataset.collapsed = 'true';
+            errorPanel.setAttribute('aria-label', t('taskTodoTitle'));
             var errorText = document.createElement('span');
             errorText.textContent = snapshot.lastError + ' ';
             var retry = document.createElement('button');
             retry.type = 'button';
-            retry.textContent = /^zh/.test(currentLanguage) ? '重试创建任务流' : 'Retry workflow creation';
-            retry.style.cssText = 'color:var(--vscode-textLink-foreground);background:none;border:0;text-decoration:underline;cursor:pointer';
+            retry.textContent = t('taskTodoRetry');
+            retry.className = 'task-flow__retry';
             retry.addEventListener('click', function () {
                 retry.disabled = true;
                 post({ type: 'taskFlow/retryCreate' });
@@ -816,91 +820,103 @@
             return;
         }
 
-        var workflow = snapshot.workflow;
-        var tasks = workflow.tasks;
-        var completed = tasks.filter(function (task) { return task.status === 'completed'; }).length;
-        var panel = ensureTaskFlowTodoPanel();
+        const tasks = snapshot.workflow.tasks;
+        const completed = tasks.filter(task => task.status === 'completed').length;
+        const current = tasks.find(task => task.status === 'in_progress') || tasks.find(task => task.status === 'blocked');
+        const count = `${completed}/${tasks.length}`;
+        const panel = ensureTaskFlowTodoPanel();
         if (!panel) return;
-        panel.textContent = '';
-        panel.dataset.collapsed = taskFlowTodoState.collapsed ? 'true' : 'false';
+        const oldList = panel.querySelector('.taskFlowTodoList_07S1Yg');
+        const scrollTop = oldList?.scrollTop || 0;
+        const listFocused = oldList && document.activeElement === oldList;
+        const headerFocused = document.activeElement === panel.querySelector('.taskFlowTodoHeader_07S1Yg');
+        delete panel.dataset.error;
+        panel.dataset.collapsed = String(taskFlowTodoState.collapsed);
+        panel.setAttribute('aria-label', t('taskTodoTitle'));
 
-        var header = document.createElement('button');
+        const header = document.createElement('button');
         header.type = 'button';
-        header.className = 'taskFlowTodoHeader_07S1Yg';
+        header.className = 'taskFlowTodoHeader_07S1Yg task-panel__toggle';
         header.setAttribute('aria-expanded', String(!taskFlowTodoState.collapsed));
-        header.setAttribute('aria-label', t('taskTodoToggleAria'));
+        header.title = t('taskTodoToggleAria');
         header.addEventListener('click', function () {
             taskFlowTodoState.collapsed = !taskFlowTodoState.collapsed;
             renderTaskFlowTodoPanel();
         });
-
-        var chevron = document.createElement('span');
-        chevron.className = 'taskFlowTodoChevron_07S1Yg';
-        chevron.textContent = '›';
-        var title = document.createElement('span');
-        title.className = 'taskFlowTodoTitle_07S1Yg';
-        title.textContent = t('taskTodoTitle') + '(' + completed + '/' + tasks.length + ')';
-        var spacer = document.createElement('span');
-        spacer.className = 'taskFlowTodoHeaderSpacer_07S1Yg';
-        var openIcon = document.createElement('span');
-        openIcon.className = 'taskFlowTodoOpenIcon_07S1Yg';
-        openIcon.title = t('taskTodoOpen');
-        openIcon.textContent = '☷';
-        header.append(chevron, title, spacer, openIcon);
-        panel.appendChild(header);
-
+        const chevron = document.createElement('span');
+        chevron.className = 'task-panel__chevron';
+        chevron.setAttribute('aria-hidden', 'true');
+        const title = document.createElement('span');
+        title.className = 'task-panel__heading';
+        title.textContent = t('taskTodoTitle');
+        const badge = document.createElement('span');
+        badge.className = 'task-panel__count';
+        badge.textContent = count;
+        header.append(chevron, title, badge);
+        if (taskFlowTodoState.collapsed && current?.title) {
+            const summary = document.createElement('span');
+            summary.className = 'task-flow__current';
+            summary.textContent = current.title;
+            summary.title = `${getTaskFlowStatusLabel(current.status)} · ${current.title}`;
+            header.append(summary);
+        }
+        const meter = document.createElement('progress');
+        meter.className = 'task-flow__meter';
+        meter.max = tasks.length;
+        meter.value = completed;
+        meter.title = `${t('taskTodoStatusCompleted')} · ${count}`;
+        meter.setAttribute('aria-label', t('taskTodoStatusCompleted'));
+        panel.replaceChildren(header, meter);
+        if (headerFocused) header.focus({preventScroll:true});
         if (taskFlowTodoState.collapsed) return;
 
-        var list = document.createElement('div');
+        const list = document.createElement('div');
         list.className = 'taskFlowTodoList_07S1Yg';
-        tasks.forEach(function (task) {
-            var item = document.createElement('div');
+        list.setAttribute('role', 'list');
+        list.tabIndex = 0;
+        tasks.forEach(function (task, index) {
+            const item = document.createElement('div');
             item.className = 'taskFlowTodoItem_07S1Yg taskFlowTodoItem_07S1Yg--' + (task.status || 'pending');
-            var dot = document.createElement('span');
+            item.setAttribute('role', 'listitem');
+            const status = document.createElement('span');
+            status.className = 'task-flow__status';
+            const dot = document.createElement('span');
             dot.className = 'taskFlowTodoStatusDot_07S1Yg';
-            dot.setAttribute('aria-label', getTaskFlowStatusLabel(task.status));
-            // in_progress 用纯 CSS 旋转动画代替原来的"圆圈+实心点"占位，
-            // completed 显示对勾，其它（pending/blocked）保持空。
-            dot.textContent = task.status === 'completed' ? '✓' : '';
-            var textWrap = document.createElement('span');
+            dot.setAttribute('aria-hidden', 'true');
+            dot.textContent = task.status === 'completed' ? '✓' : task.status === 'blocked' ? '!' : '';
+            status.append(dot, getTaskFlowStatusLabel(task.status));
+            const textWrap = document.createElement('span');
             textWrap.className = 'taskFlowTodoText_07S1Yg';
-            var text = document.createElement('span');
+            const text = document.createElement('span');
             text.className = 'taskFlowTodoItemTitle_07S1Yg';
-            text.textContent = task.title || task.id || '';
+            text.textContent = `${index + 1}. ${task.title || task.id || ''}`;
             textWrap.appendChild(text);
             if (task.description) {
-                var desc = document.createElement('span');
+                const desc = document.createElement('span');
                 desc.className = 'taskFlowTodoItemDesc_07S1Yg';
                 desc.textContent = task.description;
                 textWrap.appendChild(desc);
             }
-            item.append(dot, textWrap);
+            item.append(status, textWrap);
             list.appendChild(item);
         });
         panel.appendChild(list);
+        list.scrollTop = scrollTop;
+        if (listFocused) list.focus({preventScroll:true});
     }
 
-    /**
-     * 保存扩展端推送的任务流快照并刷新顶部 Todo 状态卡片。
-     *
-     * @param {any} snapshot 任务流快照。
+    /** Refresh progress without reopening a folded list or carrying an old choice into a different plan.
+     * @param {any} snapshot The current conversation's host-owned workflow snapshot, or null after a clear.
      */
     function updateTaskFlowTodoStatus(snapshot) {
-        try {
-            // eslint-disable-next-line no-console
-            console.log('[chat] taskFlow/status received', snapshot && snapshot.workflow ? {
-                title: snapshot.workflow.title,
-                tasks: snapshot.workflow.tasks ? snapshot.workflow.tasks.length : 0,
-                hasComposerShell: !!composerShellEl
-            } : 'no workflow');
-        } catch (_e) { /* noop */ }
+        const previous = taskFlowTodoState.snapshot?.workflow;
+        const next = snapshot?.workflow;
+        if (!previous || !next?.tasks?.length || previous.title !== next.title ||
+            previous.tasks.length !== next.tasks.length || previous.tasks.some((task, i) => task.id !== next.tasks[i].id)) {
+            taskFlowTodoState.collapsed = true;
+        }
         taskFlowTodoState.snapshot = snapshot || null;
         renderTaskFlowTodoPanel();
-        try {
-            var panel = composerShellEl && composerShellEl.querySelector('[data-role="task-flow-todo-panel"]');
-            // eslint-disable-next-line no-console
-            console.log('[chat] taskFlow/status rendered panel?', !!panel);
-        } catch (_e2) { /* noop */ }
     }
 
     /**
@@ -918,11 +934,7 @@
         var panel = document.createElement('section');
         panel.className = 'claudeTodoPanel_07S1Yg';
         panel.dataset.role = 'claude-todo-panel';
-        var taskFlowPanel = composerShellEl.querySelector('[data-role="task-flow-todo-panel"]');
-        if (taskFlowPanel && taskFlowPanel.parentNode === composerShellEl) {
-            taskFlowPanel.insertAdjacentElement('afterend', panel);
-            return panel;
-        }
+        // Keep native TodoWrite outside the combined task card, even when the flow arrives later.
         var anchor = composerShellEl.querySelector('[data-role="context-panel"]');
         if (anchor && anchor.parentNode === composerShellEl) {
             composerShellEl.insertBefore(panel, anchor);
@@ -1024,8 +1036,8 @@
      *
      * @param {any[]} messages 当前可见/缓存消息。
      */
-    function syncClaudeTodoFromMessages(messages) {
-        var latest = [];
+    function syncClaudeTodoFromMessages(messages, keepIfAbsent = false) {
+        var latest;
         function visitSegment(segment) {
             if (segment && segment.kind === 'tool' && segment.tool && segment.tool.name === 'TodoWrite') {
                 var input = segment.tool.input || tryParseJSON(segment.tool.detail);
@@ -1035,7 +1047,7 @@
         (messages || []).forEach(function (message) {
             (message.segments || []).forEach(visitSegment);
         });
-        updateClaudeTodoStatus(latest);
+        if (latest !== undefined || !keepIfAbsent) updateClaudeTodoStatus(latest || []);
     }
 
     /** 根据当前缓存的 CLI 状态刷新状态栏文案。 */
@@ -1061,6 +1073,9 @@
      * @param {unknown} message WebviewToExtension 消息对象。
      */
     function post(message) {
+        if ((message.type?.startsWith('queue/') || message.type === 'user/cancel') && mainHistory?.active) {
+            message = {...message, viewGeneration:mainHistory.generation};
+        }
         vscode.postMessage(message);
     }
 
@@ -1521,7 +1536,13 @@
      *   不渲染右侧 × 按钮，点击/Enter/Space 触发 activateDefaultAttachment。
      * - 其它来源（manual / drop / paste）：实线 pill，显示 × 移除按钮。
      */
-    function renderAttachments() {
+    function renderAttachments(changed=true) {
+        const files = activeFiles();
+        if (changed && desktopQueueView && (files.length!==previousFiles.length || files.some((item,i)=>item!==previousFiles[i]))) {
+            composerRevision++;
+            syncComposerDraft();
+        }
+        previousFiles=files;
         updateComposerAction();
         if (!attachmentsEl) return;
         attachmentsEl.innerHTML = '';
@@ -2075,18 +2096,25 @@
      * @param {'info' | 'success' | 'warn' | 'error'} level 提示级别。
      * @param {string} text 提示文本。
      */
-    function showToast(level, text) {
+    function hideChatToast() {
+        if (!toastEl) return;
+        window.clearTimeout(toastTimer);
+        toastEl.classList.remove('chat-toast--visible');
+        toastEl.setAttribute('aria-hidden', 'true');
+        toastEl.textContent = '';
+        delete toastEl.dataset.viewGeneration;
+    }
+
+    function showToast(level, text, viewGeneration) {
         if (!toastEl) return;
         if (toastTimer) window.clearTimeout(toastTimer);
+        if (viewGeneration) toastEl.dataset.viewGeneration = viewGeneration;
+        else delete toastEl.dataset.viewGeneration;
         toastEl.textContent = text || '';
         toastEl.dataset.level = level || 'info';
         toastEl.classList.add('chat-toast--visible');
         toastEl.setAttribute('aria-hidden', 'false');
-        toastTimer = window.setTimeout(() => {
-            toastEl.classList.remove('chat-toast--visible');
-            toastEl.setAttribute('aria-hidden', 'true');
-            toastEl.textContent = '';
-        }, 5000);
+        toastTimer = window.setTimeout(hideChatToast, 5000);
     }
 
     /**
@@ -2133,7 +2161,7 @@
         sendEl.title = composerState.compacting ? '正在压缩上下文…' : label;
         sendEl.setAttribute('aria-label', label);
         sendEl.dataset.mode = stop ? 'stop' : 'send';
-        sendEl.disabled = composerState.compacting || (desktopQueueView && (!hasDraft || !!pendingSidebarSend));
+        sendEl.disabled = composerState.compacting || (desktopQueueView && (!hasDraft || !!pendingSidebarSend || !!composerEl?.readOnly || !!composerEl?.hasAttribute?.('data-native-history')));
         queuePanel?.controls(desktopQueueView && composerState.chatRunning);
     }
 
@@ -2155,7 +2183,7 @@
         const selectors = [
             '[data-role="model-select"]',
             '[data-role="permission-mode-select"]',
-            '[data-role="composer-shortcut-bar"] .composer-shortcut-button:not([data-role="remote-office-open"])'
+            '[data-role="composer-shortcut-bar"] .composer-shortcut-button:not([data-role="remote-office-open"]):not([data-role="task-history-open"])'
         ];
         for (const sel of selectors) {
             const nodes = document.querySelectorAll(sel);
@@ -2247,6 +2275,7 @@
         event.stopPropagation();
         composerState.dragDepth = 0;
         setDropActive(false);
+        if (composerEl?.readOnly) return;
         const paths = [];
         const transfer = event.dataTransfer;
         if (!transfer) {
@@ -3169,11 +3198,6 @@
         return name === 'Agent' || name === 'Task' || name === 'EnterPlanMode' || name === 'ExitPlanMode';
     }
 
-    /** Keep one presentation-only disclosure key per assistant reply; each member retains its own request identity. */
-    function thinkingSegmentKey() {
-        return JSON.stringify([thinkingRenderMessageId, 'thinking']);
-    }
-
     /** Render shared segments and visible-thinking disclosures; do not alter tool execution or usage data.
      *
      * @param {HTMLElement} container 消息内容容器。
@@ -3182,7 +3206,7 @@
     function appendSegment(container, segment) {
         if (!segment || isHiddenChatToolSegment(segment)) return;
         if (typeof thinkingUi !== 'undefined' && thinkingUi && thinkingUi.visible(segment)) {
-            thinkingUi.render(container, segment, thinkingSegmentKey());
+            thinkingUi.render(container, segment, thinkingRenderMessageId);
             return;
         }
         if (segment.kind === 'code') {
@@ -3331,8 +3355,11 @@
      */
     function forceScrollToBottomSettled() {
         if (!messagesEl) return;
+        if (mainHistory?.active) return mainHistory.settleBottom();
+        // A localization redraw may schedule legacy corrections before session/init.
+        // Once the paged window owns scrolling, those must not undo a user's scroll.
         const scroll = function () {
-            if (messagesEl) messagesEl.scrollTop = messagesEl.scrollHeight;
+            if (messagesEl && !mainHistory?.active) messagesEl.scrollTop = messagesEl.scrollHeight;
         };
         scroll();
         requestAnimationFrame(function () {
@@ -3455,7 +3482,15 @@
 
     /** Render ordinary file links or ownership-checked generated-image actions without loading remote image URLs. */
     function appendFileRef(container, segment) {
-        if (!segment.filePath) return;
+        if (!segment.filePath) {
+            if (segment.text) {
+                const label = document.createElement('span');
+                label.className = 'file-ref managed-file-label';
+                label.textContent = segment.text;
+                container.appendChild(label);
+            }
+            return;
+        }
         const link = document.createElement('button');
         link.type = 'button';
         link.className = 'file-ref';
@@ -3628,10 +3663,16 @@
     function rerenderMessagesFromDom() {
         if (!messagesEl) return;
         if (chatClipboard.defer('messages', messagesEl, rerenderMessagesFromDom)) return;
+        if (activeResendEditor && (mainHistory?.active || activeResendEditor.managed)) {
+            activeResendEditor.redraw = true;
+            return;
+        }
         thinkingUi.language(currentLanguage);
         var messages = cloneMessagesForCache(renderedMessagesCache);
-        var wasAtBottom = isScrolledNearBottom();
+        var wasAtBottom = mainHistory?.active ? mainHistory.following() : isScrolledNearBottom();
+        var anchor = !wasAtBottom && mainHistory?.active && mainHistory.capture();
         var previousScrollTop = messagesEl.scrollTop;
+        if (mainHistory?.active) closeActiveResendEditor();
         var expandedTools = new Set(Array.from(messagesEl.querySelectorAll('[data-segment-id].root_ZUQaOA:not(.is-collapsed)')).map(function (node) { return node.dataset.segmentId; }));
         var openDetails = new Set(Array.from(messagesEl.querySelectorAll('details[open][data-segment-id]')).map(function (node) { return node.dataset.segmentId; }));
         renderEmptyState();
@@ -3658,7 +3699,9 @@
             }
             if (node instanceof HTMLDetailsElement && !node.classList.contains('thinking-disclosure') && openDetails.has(node.dataset.segmentId)) node.open = true;
         });
+        mainHistory?.observeRows();
         if (wasAtBottom) forceScrollToBottomSettled();
+        else if (anchor) mainHistory.restore(anchor);
         else messagesEl.scrollTop = previousScrollTop;
     }
 
@@ -4083,7 +4126,7 @@
             bodyRendered = true;
             renderToolBody(body, name, input, resultText, isError, tool, segment);
         };
-        if (!historyReplayMode && name === 'TodoWrite' && input && Array.isArray(input.todos)) {
+        if (!historyReplayMode && name === 'TodoWrite' && input && Array.isArray(input.todos) && !mainHistory?.tracksContent) {
             updateClaudeTodoStatus(input.todos);
         }
         root.appendChild(body);
@@ -4785,6 +4828,7 @@
             case 'running': return '';
             case 'success': return '✓';
             case 'failed': return '✗';
+            case 'interrupted': return 'Ⅱ';
             case 'permission_denied': return '🔒';
             case 'pending':
             default: return '○';
@@ -4802,6 +4846,7 @@
             case 'running': return t('toolRunning');
             case 'success': return t('toolSuccess');
             case 'failed': return t('toolFailed');
+            case 'interrupted': return t('toolInterrupted');
             case 'permission_denied': return t('toolPermissionDenied');
             case 'pending':
             default: return t('toolPending');
@@ -4936,6 +4981,7 @@
      */
     function getUserMessageEditableText(message) {
         if (!message) return '';
+        if (message.privateAttachmentPrompt) return typeof message.text === 'string' ? message.text : '';
         if (typeof message.text === 'string') return message.text;
         if (!Array.isArray(message.segments)) return '';
         var parts = [];
@@ -4962,25 +5008,43 @@
      */
     function closeActiveResendEditor() {
         if (!activeResendEditor) return;
+        if (activeResendEditor.warning && toastEl?.textContent === activeResendEditor.warning) hideChatToast();
         activeResendEditor.item.classList.remove('userMessageContainer_07S1Yg--editing');
         activeResendEditor.editor.remove();
         activeResendEditor.messageBubble.hidden = false;
         activeResendEditor.actions.hidden = false;
+        const {redraw, item} = activeResendEditor;
         activeResendEditor = null;
+        mainHistory?.scheduleFeedback();
+        if (redraw) queueMicrotask(() => { if (item.isConnected) rerenderMessagesFromDom(); });
     }
 
-    /**
-     * 提交重发编辑框内容。
-     *
-     * 扩展端会按 id 截断该 user 消息及其后的上下文，再用这里提交的编辑文本开启
-     * 新一轮发送；空白内容不提交，避免误删上下文。
-     *
-     * @param {any} message 待重发的 user 消息。
-     * @param {HTMLTextAreaElement} textarea 重发编辑框。
-     */
+    /** Missing copies cannot be replaced by editing the message body. */
+    function attachmentWarning() {
+        return ({'zh-cn':'附件不可用，请重新选择。','zh-tw':'附件無法使用，請重新選擇。',
+            ja:'添付ファイルを選び直してください。',ko:'첨부 파일을 다시 선택하세요.',
+            de:'Anhänge nicht verfügbar. Bitte erneut auswählen.',fr:'Pièces jointes indisponibles. Sélectionnez-les à nouveau.'})[currentLanguage]
+            || 'Attachments unavailable. Please select them again.';
+    }
+
     function submitResendEditor(message, textarea) {
         var text = textarea.value.trim();
-        if (!message || !message.id || !text) return;
+        if (!message || !message.id || (!text && !message.privateAttachmentPrompt)) return;
+        if (message.attachmentUnavailable) { showToast('warn', attachmentWarning()); return; }
+        if (mainHistory?.active || message.privateAttachmentPrompt) {
+            const edit = activeResendEditor;
+            if (edit?.editor.contains(textarea) && !edit.requestId && !edit.review && generationForSend() && (!mainHistory?.active || mainHistory.canResend(message.id))) {
+                edit.requestId = crypto.randomUUID();
+                edit.generation = generationForSend();
+                edit.selection = [textarea.selectionStart, textarea.selectionEnd, textarea.selectionDirection];
+                textarea.readOnly = true;
+                edit.sendBtn.disabled = edit.cancelBtn.disabled = true;
+                edit.editor.setAttribute('aria-busy', 'true');
+                post({ type: 'user/resend', requestId: edit.requestId, id: message.id, text, generation: edit.generation,
+                    ...(message.privateAttachmentPrompt ? {managed:true} : {}) });
+            }
+            return;
+        }
         scrollAfterNextPendingAssistant = true;
         setChatRunning(true);
         closeActiveResendEditor();
@@ -5000,7 +5064,7 @@
      * @param {HTMLElement} actions 原操作按钮栏。
      */
     function openResendEditor(message, item, messageBubble, actions) {
-        if (!message || !message.id || !(item instanceof HTMLElement)) return;
+        if (!message || !message.id || !(item instanceof HTMLElement) || activeResendEditor?.requestId) return;
         closeActiveResendEditor();
 
         var editor = document.createElement('div');
@@ -5038,7 +5102,7 @@
         textarea.addEventListener('keydown', function (event) {
             if (event.key === 'Escape') {
                 event.preventDefault();
-                closeActiveResendEditor();
+                if (!activeResendEditor?.requestId) closeActiveResendEditor();
                 return;
             }
             if (event.shiftKey && event.key === 'Enter') return; // Shift+Enter 保留换行。
@@ -5052,7 +5116,13 @@
         actions.hidden = true;
         item.classList.add('userMessageContainer_07S1Yg--editing');
         item.insertBefore(editor, actions);
-        activeResendEditor = { item: item, editor: editor, messageBubble: messageBubble, actions: actions };
+        activeResendEditor = { item, editor, messageBubble, actions, textarea, sendBtn, cancelBtn, managed:!!message.privateAttachmentPrompt };
+        if (message.attachmentUnavailable) {
+            sendBtn.disabled = true;
+            sendBtn.title = activeResendEditor.warning = attachmentWarning();
+            showToast('warn', activeResendEditor.warning);
+        }
+        mainHistory?.scheduleFeedback();
         autoResizeResendEditor(textarea);
         textarea.focus();
         textarea.setSelectionRange(textarea.value.length, textarea.value.length);
@@ -5253,7 +5323,7 @@
      *
      * @param {any} message ChatMessage 对象。
      */
-    function appendMessage(message) {
+    function appendMessage(message, destination = messagesEl, index) {
         if (!messagesEl) return;
         var empty = messagesEl.querySelector('.emptyState_07S1Yg');
         if (empty) empty.remove();
@@ -5276,17 +5346,21 @@
             item.dataset.route = message.route || 'normal';
             if (message.modelLabel) item.dataset.modelLabel = String(message.modelLabel);
         }
-        // 每条消息节点写入位置坐标 dataset.index：
-        // 取追加之前的 .message_07S1Yg 兄弟数量（emptyState 已在前面被移除）作为
-        // 当前消息的下标。该索引与扩展端 chatMessages 数组的下标一一对应，是
-        // `messages/truncate` 协议按位置寻址的依据。
-        item.dataset.index = String(messagesEl.querySelectorAll('.message_07S1Yg').length);
+        // Paged main chat addresses rows by ID. Only legacy views use the local index for truncation.
+        item.dataset.index = String(index ?? messagesEl.querySelectorAll('.message_07S1Yg').length);
 
         // 用户消息使用气泡样式
         if (message.role === 'user') {
             var userMsg = document.createElement('div');
             userMsg.className = 'userMessage_07S1Yg';
-            if (message.text && !message.privateAttachmentPrompt && !String(message.id || '').startsWith('image-result-')) {
+            if (message.privateAttachmentPrompt) {
+                // Private rows contain only the authored body and inert attachment labels.
+                if (message.text) appendUserText(userMsg, message.text);
+                else appendUserText(userMsg, '〔附件〕');
+                for (const part of message.segments || []) {
+                    if (part.kind === 'image' || part.kind === 'fileRef') appendSegment(userMsg, part);
+                }
+            } else if (message.text && !String(message.id || '').startsWith('image-result-')) {
                 // 直接按原文渲染，不做 trim 过滤
                 appendUserText(userMsg, String(message.text));
             } else if (message.segments) {
@@ -5304,11 +5378,13 @@
             item.appendChild(userMsg);
             // 在 user 消息下方追加"重发"操作按钮：点击后扩展端会截断该消息
             // 及其之后所有上下文，再以同样文本作为新一轮 user 消息重新发送。
-            if (!String(message.id || '').startsWith('image-result-')) item.appendChild(buildUserActionsBar(message, item, userMsg));
-            messagesEl.appendChild(item);
+            if (!String(message.id || '').startsWith('image-result-') && (!mainHistory?.active || mainHistory.canResend(message.id))) {
+                item.appendChild(buildUserActionsBar(message, item, userMsg));
+            }
+            destination.appendChild(item);
             // 若当前发送动作正在等待 pending assistant 占位，则不要在 user 消息阶段
             // 抢先滚动；最终滚动交给 pending 动画渲染后的 assistant 分支处理。
-            if (!historyReplayMode && !scrollAfterNextPendingAssistant) {
+            if (!historyReplayMode && !scrollAfterNextPendingAssistant && !mainHistory?.active) {
                 // user 消息是用户刚刚发出的：无论之前在哪儿，都强制滚到底让用户
                 // 立即看到自己刚发的内容（重发场景也走这条路径，因此不需要额外
                 // 依赖 forceScrollToBottomOnce flag）。
@@ -5332,7 +5408,7 @@
         item.appendChild(content);
         ensureAssistantMessageContainer(item);
         var _wasAtBottomAsst = historyReplayMode ? false : isScrolledNearBottom();
-        messagesEl.appendChild(item);
+        destination.appendChild(item);
         if (thinkingUi) thinkingUi.settle(content, !!message.pending && !historyReplayMode);
         if (historyReplayMode) return;
         reconcileRequestUsageHeaders();
@@ -5421,7 +5497,7 @@
         // Keep selected nodes alive during streaming; replay from the complete cache on deselection.
         if (chatClipboard.defer('messages', item, rerenderMessagesFromDom)) return;
         // 记录渲染前的滚动状态：只有用户已经在底部附近时才跟随。
-        var wasAtBottom = isScrolledNearBottom();
+        var wasAtBottom = mainHistory?.active ? mainHistory.following() : isScrolledNearBottom();
         // 更新 pending 状态
         if (item.dataset.role === 'assistant') {
             if (!historyOnly) setChatPendingFromMessage(!!pending);
@@ -5576,33 +5652,203 @@
     const queuePanel = window.createChatQueuePanel?.(document.querySelector('[data-role="task-queue"]'), post, () => currentLanguage,
         () => t('stopResponse'), text => copyTextWithFallback(text, () => showToast('success', t('copySuccess'))), {
             badge: fileBadge, pickLabel: () => t('attachFile'), removeLabel: name => tf('removeAttachment', {name}),
-            previewLabel: name => (String(currentLanguage).startsWith('zh') ? '预览：' : 'Preview: ') + name,
-            unavailableLabel: () => String(currentLanguage).startsWith('zh') ? '附件预览不可用，请检查附件。' : 'Attachment preview unavailable.',
             renderImage: appendImageSegment
-        });
+        }, (...args) => taskHistoryUi?.openResult(...args));
     let pendingSidebarSend;
     let composerRevision = 0;
-    /** Clear only an unchanged draft after the matching main CLI write. Never replay an uncertain send. */
+    let independentGeneration, receiptNotice, receiptTimer, noticeTimer, parkedDraft, previousFiles=[], restoredOriginal;
+    const submissionLabels = {
+        'zh-cn':['正在核对发送状态…','发送结果待核对，请勿重复发送。','重新核对','保留原稿并另写','已保存到队列','命令已写入','未发送，草稿已保留。','正在处理，请稍后核对。','查看原稿','返回新稿','请先核对原稿，再发送新消息。'],
+        'zh-tw':['正在核對傳送狀態…','傳送結果待核對，請勿重複傳送。','重新核對','保留原稿並另寫','已儲存至佇列','指令已寫入','未傳送，已保留草稿。','正在處理，請稍後核對。','查看原稿','返回新稿','請先核對原稿，再傳送新訊息。'],
+        en:['Checking submission…','Delivery unconfirmed. Do not resend.','Check again','Keep draft and start another','Saved to queue','Command sent','Not sent. Draft retained.','Still processing. Check again shortly.','View original','Back to new draft','Check the original before sending a new message.'],
+        ja:['送信状態を確認中…','送信結果は不明です。再送しないでください。','再確認','下書きを残して新規作成','キューに保存しました','コマンド送信済み','未送信。下書きを保持しました。','処理中です。後でもう一度確認してください。','元の下書き','新しい下書きに戻る','新規送信の前に元の送信状態を確認してください。'],
+        ko:['전송 확인 중…','전송 여부가 불분명합니다. 재전송하지 마세요.','다시 확인','초안 유지 후 새로 작성','대기열에 저장됨','명령 전송됨','전송되지 않아 초안을 보관했습니다.','처리 중입니다. 잠시 후 확인하세요.','원본 보기','새 초안으로','새 메시지를 보내기 전에 원본을 확인하세요.'],
+        fr:['Vérification de l’envoi…','Envoi incertain. Ne renvoyez pas le message.','Revérifier','Garder le brouillon et en créer un autre','Ajouté à la file','Commande envoyée','Non envoyé. Brouillon conservé.','En cours. Revérifiez plus tard.','Voir l’original','Revenir au brouillon','Vérifiez le premier envoi avant de poursuivre.'],
+        de:['Sendevorgang wird geprüft…','Versand unklar. Nicht erneut senden.','Erneut prüfen','Entwurf behalten und neu schreiben','In der Warteschlange gespeichert','Befehl gesendet','Nicht gesendet. Entwurf behalten.','In Bearbeitung. Später erneut prüfen.','Original ansehen','Zurück zum Entwurf','Vor dem Senden zuerst das Original prüfen.']
+    };
+    const submissionBar = document.createElement('div');
+    submissionBar.className = 'requestRecoveryStatus submission-status';
+    submissionBar.hidden = true;
+    submissionBar.dataset.role = 'submission-status';
+    if (desktopQueueView) contextPanelEl?.before(submissionBar);
+    const generationForSend = () => mainHistory?.generation || independentGeneration;
+    const activeFiles = () => composerState.attachments.filter(item => item.source !== 'default');
+    function originalDraft(sent) {
+        if (!sent || sent.value === undefined) return false;
+        const files = activeFiles();
+        return composerEl.value === sent.value && files.length === sent.attachments.length && files.every((item,i) => item === sent.attachments[i]);
+    }
+    function rememberSubmission(sent) {
+        // VS Code page state holds only correlation, never text, paths or attachment data.
+        try {
+            const state = {...vscode.getState()};
+            if (sent) state.pendingSubmission = {queueId:sent.queueId, id:sent.id, revision:sent.revision, receiptKey:sent.receiptKey, direct:sent.direct};
+            else delete state.pendingSubmission;
+            vscode.setState(state);
+        } catch (_) { /* The live receipt can still settle the current page. */ }
+    }
+    function renderSubmission() {
+        const words = submissionLabels[currentLanguage] || submissionLabels.en;
+        const sent = pendingSidebarSend;
+        const phase = sent?.phase || receiptNotice;
+        submissionBar.replaceChildren();
+        submissionBar.hidden = !phase && !parkedDraft;
+        if (submissionBar.hidden) return;
+        submissionBar.dataset.state = phase || 'parked';
+        const button = (name,index,click,disabled=false) => {
+            const el = document.createElement('button');el.type='button';el.dataset.submissionAction=name;
+            el.textContent = words[index];el.disabled = disabled;
+            if(disabled)el.title=words[10];
+            el.addEventListener('click',click);submissionBar.appendChild(el);
+        };
+        if (phase) {
+            const label = document.createElement('span');label.setAttribute('role','status');
+            label.textContent = words[{checking:0,unknown:1,saved:4,written:5,rejected:6,processing:7}[phase]];
+            submissionBar.appendChild(label);
+        }
+        if (sent && (phase==='unknown' || phase==='processing')) {
+            button('check',2,()=>querySubmission(sent,true));
+            button('another',3,()=>startAnother(sent),!sent.canStartNew || !!parkedDraft);
+        }
+        if (parkedDraft && !sent) button('original',parkedDraft.showing?9:8,swapDraft);
+    }
+    function mainDraft(sent,type,draft) {
+        if (!mainHistory?.active || sent.view!==generationForSend()) return;
+        post({type,queueId:sent.queueId,viewGeneration:sent.view,submissionId:sent.id,receiptKey:sent.receiptKey,draft});
+    }
+    function clearSubmission() {
+        window.clearTimeout(receiptTimer);window.clearTimeout(noticeTimer);
+        if(pendingSidebarSend)mainDraft(pendingSidebarSend,'composer/pendingDraft');
+        pendingSidebarSend=undefined;receiptNotice=undefined;rememberSubmission();
+    }
+    function armCheck(sent,delay) {
+        window.clearTimeout(receiptTimer);
+        receiptTimer=window.setTimeout(()=>{
+            if (pendingSidebarSend!==sent) return;
+            if (sent.attempts<3) querySubmission(sent);
+            else {sent.phase='unknown';renderSubmission();}
+        },delay);
+    }
+    function querySubmission(sent,manual=false) {
+        if (pendingSidebarSend!==sent || queuePanel?.state?.queueId!==sent.queueId || sent.view!==generationForSend()) return;
+        sent.query=crypto.randomUUID();sent.phase='checking';sent.canStartNew=false;
+        sent.attempts=manual?3:sent.attempts+1;
+        renderSubmission();armCheck(sent,[0,10000,20000,5000][sent.attempts]);
+        post({type:'queue/submissionStatus',queueId:sent.queueId,requestId:sent.query,submissionId:sent.id,
+            draftRevision:sent.revision,receiptKey:sent.receiptKey,viewGeneration:generationForSend()});
+    }
+    function recoverSubmission(snapshot) {
+        if (!desktopQueueView) return;
+        if (!snapshot) {
+            window.clearTimeout(receiptTimer);
+            if (pendingSidebarSend) {
+                pendingSidebarSend.query=undefined;pendingSidebarSend.phase='unknown';pendingSidebarSend.canStartNew=false;
+            }
+            renderSubmission();return;
+        }
+        if (pendingSidebarSend) {
+            if (pendingSidebarSend.queueId!==snapshot.queueId) clearSubmission();
+            else if (pendingSidebarSend.view!==generationForSend()) {
+                pendingSidebarSend.view=generationForSend();pendingSidebarSend.query=undefined;
+                pendingSidebarSend.canStartNew=false;
+                pendingSidebarSend.generation=undefined;pendingSidebarSend.attempts=0;armCheck(pendingSidebarSend,0);
+            } else if (snapshot.paused || snapshot.version!==pendingSidebarSend.freeVersion) pendingSidebarSend.canStartNew=false;
+        }
+        if(parkedDraft && parkedDraft.queueId!==snapshot.queueId){
+            if(parkedDraft.showing && composerEl.readOnly){
+                // Do not expose a read-only original as an editable draft in a different conversation.
+                composerEl.value=parkedDraft.value;
+                composerState.attachments=[...composerState.attachments.filter(item=>item.source==='default'),...parkedDraft.attachments];
+                composerEl.readOnly=false;renderAttachments(false);autoResizeComposer();
+            }
+            if(contextPanelEl)contextPanelEl.inert=false;
+            if(attachFileEl)attachFileEl.disabled=composerState.compacting;
+            parkedDraft=undefined;
+        }
+        if(!pendingSidebarSend){
+            let saved;
+            try {saved=vscode.getState()?.pendingSubmission;}catch(_){/* optional */}
+            if(saved && saved.queueId===snapshot.queueId && typeof saved.id==='string' && typeof saved.receiptKey==='string'
+                && Number.isSafeInteger(saved.revision)){
+                // Only the volatile draft owner can attest to an unchanged original after remount.
+                const sent=pendingSidebarSend={...saved,attempts:0,view:generationForSend(),remounted:true};
+                if(mainHistory)mainDraft(sent,'composer/recoverDraft');
+                else if(restoredOriginal===sent.id && !composerRevision)attachOriginal(sent);
+                querySubmission(sent);
+            }else if(saved)rememberSubmission();
+        }
+        renderSubmission();
+    }
+    function startAnother(sent) {
+        if(pendingSidebarSend!==sent || !sent.canStartNew || parkedDraft || queuePanel?.state?.queueId!==sent.queueId)return;
+        const same=originalDraft(sent) || sent.remounted;
+        parkedDraft={queueId:sent.queueId,value:sent.value ?? composerEl.value,attachments:sent.attachments ?? activeFiles(),showing:false};
+        clearSubmission();
+        if(same){composerEl.value='';composerState.attachments=composerState.attachments.filter(item=>item.source==='default');}
+        composerRevision++;renderAttachments(false);autoResizeComposer();renderSubmission();syncComposerDraft();composerEl.focus();
+    }
+    function swapDraft() {
+        if(!parkedDraft || pendingSidebarSend || parkedDraft.queueId!==queuePanel?.state?.queueId)return;
+        if (!parkedDraft.showing && activeFiles().some(item=>item.path.startsWith('__pending__/'))) {
+            showToast('info',t('pasteImagePending'));return;
+        }
+        const current={value:composerEl.value,attachments:activeFiles()};
+        composerEl.value=parkedDraft.value;
+        composerState.attachments=[...composerState.attachments.filter(item=>item.source==='default'),...parkedDraft.attachments];
+        parkedDraft={...parkedDraft,...current,showing:!parkedDraft.showing};
+        composerEl.readOnly=parkedDraft.showing;
+        if(contextPanelEl)contextPanelEl.inert=parkedDraft.showing;
+        if(attachFileEl)attachFileEl.disabled=parkedDraft.showing || composerState.compacting;
+        composerRevision++;renderAttachments(false);autoResizeComposer();renderSubmission();composerEl.focus();
+    }
+    function attachOriginal(sent) {
+        sent.value=composerEl.value;sent.attachments=activeFiles();
+        composerRevision=sent.revision;
+        sent.remounted=false;
+    }
+    function syncComposerDraft() {
+        if (parkedDraft?.showing) return;
+        const sent=pendingSidebarSend;
+        const original=!!sent && composerRevision===sent.revision && originalDraft(sent);
+        if(editorConversationId)post({type:'editorSession/draft',text:composerEl.value,attachments:composerState.attachments,
+            queueId:queuePanel?.state?.queueId,viewGeneration:independentGeneration,originalSubmissionId:original?sent.id:undefined});
+        else if(sent)mainDraft(sent,'composer/pendingDraft',{text:composerEl.value,attachments:activeFiles(),original});
+    }
+    /** Consume a matching receipt or read-only lookup once. No timer can approve a send. */
     function settleSidebarSend(message) {
         const sent = pendingSidebarSend;
-        if (!sent || message.submissionId !== sent.id || (sent.queueId && (message.queueId !== sent.queueId || message.draftRevision !== sent.revision || queuePanel?.state?.queueId !== sent.queueId))) return;
-        pendingSidebarSend = undefined;
-        const active = composerState.attachments.filter(item => item.source !== 'default');
-        if (!message.accepted || composerRevision !== sent.revision || composerEl.value !== sent.value
-            || active.length !== sent.attachments.length || active.some((item,index) => item !== sent.attachments[index])) {
-            updateComposerAction();
-            return;
+        if(!sent || message.submissionId!==sent.id || message.queueId!==sent.queueId || message.draftRevision!==sent.revision
+            || queuePanel?.state?.queueId!==sent.queueId || sent.view!==generationForSend() || message.viewGeneration!==sent.view)return;
+        const lookup=message.type==='queue/submissionState';
+        if(lookup ? !sent.query || message.requestId!==sent.query : message.receiptKey!==sent.receiptKey)return;
+        const status=lookup?message.state:message.state==='unknown'?'unknown':message.accepted===true?message.kind:message.accepted===false?'rejected':undefined;
+        if(status==='unknown' || status==='processing'){
+            sent.phase=status;
+            sent.freeVersion=message.version;
+            sent.canStartNew=lookup && status==='unknown' && message.canStartNew===true
+                && !queuePanel.state.paused && message.version===queuePanel.state.version;
+            if(lookup)sent.query=undefined;
+            if(lookup && (sent.canStartNew || sent.attempts===3))window.clearTimeout(receiptTimer);
+            renderSubmission();return;
         }
-        composerEl.value = '';
-        composerState.attachments = composerState.attachments.filter(item => !sent.attachments.includes(item));
-        renderAttachments(); autoResizeComposer();
-        if (editorConversationId) post({type:'editorSession/draft',text:'',attachments:composerState.attachments,queueId:sent.queueId});
+        if(status!=='rejected' && status!==(sent.direct?'written':'saved'))return;
+        clearSubmission();
+        if(status==='saved' && sent.generation)mainHistory.accepted(sent.generation);
+        if(status!=='rejected' && composerRevision===sent.revision && originalDraft(sent)){
+            composerEl.value='';composerState.attachments=composerState.attachments.filter(item=>!sent.attachments.includes(item));
+            composerRevision++;renderAttachments(false);autoResizeComposer();syncComposerDraft();
+        }
+        if(lookup || sent.phase){
+            receiptNotice=status;
+            noticeTimer=window.setTimeout(()=>{receiptNotice=undefined;renderSubmission();},3000);
+        }
+        renderSubmission();updateComposerAction();
     }
     /** Submit the current composer once; the sidebar keeps the original input until the host replies. */
     function sendComposerText() {
-        if (!(composerEl instanceof HTMLTextAreaElement) || composerState.compacting || pendingSidebarSend || (!desktopQueueView && composerState.chatRunning)) return;
+        if (!(composerEl instanceof HTMLTextAreaElement) || composerEl.readOnly || mainHistory?.readOnly || composerState.compacting || pendingSidebarSend || (!desktopQueueView && composerState.chatRunning)) return;
         const text = composerEl.value.trim();
-        const activeItems = composerState.attachments.filter((item) => item.source !== 'default');
+        const activeItems = activeFiles();
         if (activeItems.some(item => item.path.startsWith('__pending__/'))) {
             showToast('info', t('pasteImagePending'));
             return;
@@ -5613,11 +5859,15 @@
         if (desktopQueueView) {
             const q = queuePanel?.state;
             if (!q) { post({type:'queue/read'}); showToast('info','本地队列尚未就绪，草稿已保留。'); return; }
-            const id = crypto.randomUUID();
-            pendingSidebarSend = { id, value: composerEl.value, revision: composerRevision, attachments: activeItems };
-            pendingSidebarSend.queueId = q.queueId;
-            updateComposerAction();
-            post({ type:'queue/submit',queueId:q.queueId,submissionId:id,draftRevision:composerRevision,text,attachments });
+            // Same command grammar as requiresDirectQueueSend; absolute file paths are ordinary text.
+            const sent = pendingSidebarSend = { id:crypto.randomUUID(), queueId:q.queueId, receiptKey:crypto.randomUUID(),
+                value:composerEl.value, revision:composerRevision, attachments:activeItems, attempts:0,
+                direct:/^\s*\/[a-z0-9_-]+(?::[a-z0-9_-]+)*(?=\s|$)/i.test(text),
+                view:generationForSend(), generation:mainHistory?.generation };
+            window.clearTimeout(noticeTimer);receiptNotice=undefined;
+            rememberSubmission(sent);syncComposerDraft();armCheck(sent,5000);renderSubmission();updateComposerAction();
+            post({type:'queue/submit',queueId:sent.queueId,submissionId:sent.id,draftRevision:sent.revision,
+                receiptKey:sent.receiptKey,viewGeneration:sent.view,text,attachments});
             return;
         }
         scrollAfterNextPendingAssistant = true;
@@ -5637,6 +5887,568 @@
         }
         sendComposerText();
     }
+
+    /** Main-only display adapter. It owns no CLI, task-flow, queue or conversation state. */
+    function createMainHistory() {
+        const PAGE = 100, CAP = 500;
+        const labels = {
+            'zh-cn': ['聊天记录', '加载较新消息', '回到最新', '有新消息', '加载中…', '加载失败', '重试', '无法衔接历史，请从会话列表重新加载。'],
+            'zh-tw': ['聊天記錄', '載入較新訊息', '回到最新', '有新訊息', '載入中…', '載入失敗', '重試', '無法銜接記錄，請從會話清單重新載入。'],
+            en: ['Chat history', 'Load newer messages', 'Back to latest', 'New messages', 'Loading…', 'Could not load messages', 'Retry', 'History changed. Reload it from the conversation list.'],
+            ja: ['チャット履歴', '新しいメッセージ', '最新に戻る', '新着あり', '読み込み中…', '読み込めませんでした', '再試行', '会話一覧から履歴を再読み込みしてください。'],
+            ko: ['채팅 기록', '다음 메시지', '최신으로', '새 메시지', '불러오는 중…', '불러오기 실패', '다시 시도', '대화 목록에서 기록을 다시 불러오세요.'],
+            fr: ['Historique', 'Messages suivants', 'Derniers messages', 'Nouveaux messages', 'Chargement…', 'Échec du chargement', 'Réessayer', 'Rechargez l’historique depuis la liste des conversations.'],
+            de: ['Chatverlauf', 'Neuere Nachrichten', 'Zu den neuesten', 'Neue Nachrichten', 'Laden…', 'Laden fehlgeschlagen', 'Erneut versuchen', 'Verlauf über die Unterhaltungsliste neu laden.']
+        };
+        const archiveLabels={
+            'zh-cn':['暂时无法与当前消息对齐，已保留当前对话。','查看原生历史','原生历史（只读）','返回实时会话'],
+            'zh-tw':['暫時無法與目前訊息對齊，已保留目前對話。','查看原生記錄','原生記錄（唯讀）','返回即時對話'],
+            en:['Could not match the history. Your current chat is intact.','View native history','Native history (read only)','Return to live chat'],
+            ja:['履歴と照合できません。現在の会話は保持されています。','元の履歴を表示','元の履歴（読み取り専用）','現在の会話に戻る'],
+            ko:['기록을 일치시킬 수 없습니다. 현재 대화는 유지됩니다.','원본 기록 보기','원본 기록 (읽기 전용)','현재 대화로 돌아가기'],
+            fr:['Impossible de relier cet historique. La conversation en cours est conservée.','Voir l’historique natif','Historique natif (lecture seule)','Revenir à la conversation'],
+            de:['Der Verlauf lässt sich nicht zuordnen. Der aktuelle Chat bleibt erhalten.','Originalverlauf anzeigen','Originalverlauf (schreibgeschützt)','Zurück zum aktuellen Chat']
+        };
+        const boundaryLabels = {
+            'zh-cn':'请先移到要加载的一端，或回到最新。', 'zh-tw':'請先移到要載入的一端，或回到最新。',
+            en:'Scroll to the edge you want to load, or go back to latest.',
+            ja:'読み込みたい端までスクロールするか、最新に戻ってください。', ko:'불러올 쪽 끝으로 스크롤하거나 최신으로 돌아가세요.',
+            fr:'Faites défiler jusqu’au bord à charger ou revenez aux derniers messages.',
+            de:'Zum gewünschten Rand scrollen oder zu den neuesten Nachrichten zurückkehren.'
+        };
+        let state, pending, timeout, retry, queuedLatest = false, unread = false;
+        let restoreExpected = false, blocked = false, catchingUp = false;
+        let previousTop = 0, anchored, pinned = false, layoutFrame = 0, feedbackFrame = 0;
+        let sequence = 0, reported, disposed = false;
+        // A late microbatch must not replay a segment already present in a page.
+        // Keep only per-row numbers, and let eviction release them with the cache.
+        let patchRevisions = new WeakMap();
+        let appliedContent = 0, appliedTodo = 0, readThrough = 0, unreadThrough = 0;
+        let readFrame = 0, reportedContent = 0;
+        function syncNativeTodo(snapshot) {
+            if (!snapshot || !Number.isSafeInteger(snapshot.revision) || snapshot.revision <= appliedTodo || !Array.isArray(snapshot.items)) return;
+            appliedTodo = snapshot.revision;
+            updateClaudeTodoStatus(snapshot.items);
+        }
+        function resetContent(next) {
+            // First CLI binding can reuse cached rows, but the new history starts its own revision sequence.
+            patchRevisions = new WeakMap();
+            appliedContent = appliedTodo = readThrough = unreadThrough = reportedContent = 0;
+            cancelAnimationFrame(readFrame); readFrame = 0;
+            if (next.nativeTodo) syncNativeTodo(next.nativeTodo);
+            else if (next.readRevision !== undefined) updateClaudeTodoStatus([]);
+        }
+        const sizes = new ResizeObserver(layoutChanged);
+        let resend = new Set();
+        const nav = document.createElement('nav');
+        nav.className = 'editor-history-nav main-history-nav';
+        nav.dataset.role = 'main-history';
+        nav.hidden = true;
+        const status = document.createElement('span');
+        status.setAttribute('role', 'status');
+        status.setAttribute('aria-atomic', 'true');
+        const controls = {};
+        for (const action of ['older', 'newer', 'retry', 'native', 'latest']) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.dataset.action = 'mainHistory/' + action;
+            button.addEventListener('click', () => request(action === 'retry' ? retry : action));
+            if (action === 'retry') nav.append(status);
+            nav.append(button);
+            controls[action] = button;
+        }
+
+        function render() {
+            if (!state) return;
+            const [name, newer, latest, fresh, loading, failure, again, changed] = labels[currentLanguage] || labels.en;
+            nav.setAttribute('aria-label', name);
+            nav.setAttribute('aria-busy', String(!!pending));
+            const [unaligned, native, readOnly, back]=archiveLabels[currentLanguage] || archiveLabels.en;
+            const openingArchive=pending?.direction==='native';
+            if (composerEl.hasAttribute('data-native-history')!==!!(state.readOnly || openingArchive)) {
+                composerEl.toggleAttribute('data-native-history',!!(state.readOnly || openingArchive));
+                updateComposerAction();
+            }
+            const notice = blocked ? (boundaryLabels[currentLanguage] || boundaryLabels.en) : retry ? failure : state.readOnly ? readOnly : state.native ? unaligned : state.reload ? changed : '';
+            if (status.textContent !== notice) status.textContent = notice;
+            const unseen = (state.readRevision === undefined ? !!state.unseen : unreadThrough > readThrough) || unread;
+            const names = { older: t('historyEarlier'), newer, native, latest: state.readOnly ? back : unseen ? fresh + ' · ' + latest : latest, retry: again };
+            const enabled = { older: state.older, newer: state.newer, native:state.native, latest: state.readOnly || state.newer || unseen || blocked || !atBottom(), retry };
+            const focused = document.activeElement;
+            controls.latest.dataset.unseen = String(unseen);
+            for (const [action, button] of Object.entries(controls)) {
+                const busy = pending?.direction === action;
+                const text = busy ? loading : names[action];
+                if (button.textContent !== text) button.textContent = text;
+                button.hidden = !busy && (!enabled[action] || action === retry);
+                button.setAttribute('aria-disabled', String(!!pending));
+            }
+            nav.hidden = !notice && Object.values(controls).every(b => b.hidden);
+            if (focused?.parentNode === nav && focused.hidden) {
+                (Object.values(controls).find(b => !b.hidden) || messagesEl).focus({ preventScroll: true });
+            }
+        }
+
+        const nodes = () => Array.from(messagesEl.querySelectorAll(':scope > .message_07S1Yg[data-id]'));
+        const current = m => !!state && m?.generation === state.generation;
+        const atBottom = () => messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight <= 1;
+        const selected = () => {
+            const selection = getSelection();
+            return !!selection?.rangeCount && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(messagesEl);
+        };
+        const following = () => !state?.readOnly && (!state?.newer || catchingUp) && !activeResendEditor && !selected() && atBottom();
+        // Pixel offsets never leave this renderer. A single local sequence covers both
+        // explicit acknowledgements and coalesced changes of reading intent.
+        function scheduleRead() {
+            if (readFrame || disposed || appliedContent <= reportedContent) return;
+            const generation = state?.generation, revision = state?.revision;
+            readFrame = requestAnimationFrame(() => {
+                readFrame = 0;
+                if (state?.generation !== generation || state?.revision !== revision) { scheduleRead(); return; }
+                if (!pending && !retry && !state?.newer && following()) report(true,undefined,true);
+            });
+        }
+        function report(force = false, rejectedRevision, painted = false) {
+            if (disposed || !Number.isSafeInteger(state?.revision) || state.readOnly) return;
+            const follow = !pending && following();
+            if (follow && !painted && !state.newer && rejectedRevision === undefined) scheduleRead();
+            if (!force && reported === follow) return;
+            reported = follow;
+            if (painted) reportedContent = appliedContent;
+            const anchorId = capture()?.id || renderedMessagesCache.at(-1)?.id;
+            post({type:'mainHistory/viewport',generation:state.generation,revision:state.revision,
+                sequence:++sequence, following:follow, ...(anchorId ? {anchorId} : {}),
+                ...(painted ? {contentRevision:appliedContent} : {}),
+                ...(rejectedRevision !== undefined ? {rejectedRevision} : {})});
+        }
+        function scheduleFeedback() {
+            if (feedbackFrame || disposed) return;
+            feedbackFrame = requestAnimationFrame(() => { feedbackFrame = 0; report(); });
+        }
+        function update(next) {
+            if (toastEl?.dataset.viewGeneration && toastEl.dataset.viewGeneration !== next.generation) hideChatToast();
+            if (!current(next)) resetContent(next);
+            // State-only notifications can arrive after a newer page. They never
+            // certify a payload as rendered, or roll either watermark backwards.
+            readThrough = Math.max(readThrough, next.readRevision || 0);
+            unreadThrough = Math.max(unreadThrough, next.unreadRevision || 0);
+            state = next;
+            resend = new Set(next.resendIds || []);
+            if (activeResendEditor && !resend.has(activeResendEditor.item.dataset.id)) {
+                // Losing live ownership disables submission, not editing/copying the draft.
+                activeResendEditor.sendBtn.disabled = true;
+            }
+            messagesEl.querySelectorAll('.userMessageActions_07S1Yg').forEach(actions => {
+                if (resend.has(actions.parentElement.dataset.id)) return;
+                // Preserve the height of retired controls: removing 80 bars at the tail
+                // can otherwise clamp scrollTop even with a perfectly valid anchor.
+                const spacer = document.createElement('div');
+                spacer.style.height = (actions.getBoundingClientRect().height + parseFloat(getComputedStyle(actions).marginTop || 0)) + 'px';
+                spacer.setAttribute('aria-hidden','true');
+                actions.replaceWith(spacer);
+            });
+        }
+
+        // Keep the first visible ID and its signed offset, including a partially clipped long message.
+        function capture() {
+            const top = messagesEl.getBoundingClientRect().top;
+            const rows = nodes();
+            let lo = 0, hi = rows.length;
+            while (lo < hi) {
+                const mid = (lo + hi) >>> 1;
+                if (rows[mid].getBoundingClientRect().bottom <= top) lo = mid + 1;
+                else hi = mid;
+            }
+            const row = rows[lo];
+            return row && { id: row.dataset.id, offset: row.getBoundingClientRect().top - top };
+        }
+        function restore(anchor) {
+            if (!anchor) return;
+            const row = messagesEl.querySelector('.message_07S1Yg[data-id="' + CSS.escape(anchor.id) + '"]');
+            if (!row) return;
+            const offset = row.getBoundingClientRect().top - messagesEl.getBoundingClientRect().top;
+            messagesEl.scrollTop += offset - anchor.offset;
+            previousTop = messagesEl.scrollTop;
+            pinned = false;
+            anchored = anchor;
+        }
+        function cancelFollow() {
+            pinned = catchingUp = false;
+            anchored = undefined;
+            cancelAnimationFrame(layoutFrame); layoutFrame = 0;
+        }
+        function observeRows() {
+            sizes.disconnect();
+            if (disposed) return;
+            sizes.observe(messagesEl);
+            for (const row of nodes()) sizes.observe(row, {box:'border-box'});
+        }
+        function pin() {
+            messagesEl.scrollTop = messagesEl.scrollHeight;
+            previousTop = messagesEl.scrollTop;
+            pinned = true;
+        }
+        function layoutChanged() {
+            if (disposed || !state || layoutFrame || (!pinned && !anchored)) return;
+            layoutFrame = requestAnimationFrame(() => {
+                layoutFrame = 0;
+                // User scroll can precede its DOM event. Never repair across that intent.
+                if (Math.abs(messagesEl.scrollTop - previousTop) > 0.5) return;
+                if (anchored) restore(anchored);
+                else if (pinned && !activeResendEditor && !selected() && !state.readOnly) pin();
+                report();
+            });
+        }
+        function settleBottom(more = false) {
+            cancelFollow();
+            catchingUp = more;
+            pin(); render(); pin();
+            layoutChanged();
+        }
+        function stopRequest() {
+            clearTimeout(timeout);
+            pending = undefined;
+        }
+        function request(direction) {
+            if (activeResendEditor?.requestId || !state || !direction || pending || (direction !== 'latest' && !state[direction])) return;
+            if (direction==='native' && (pendingSidebarSend || activeResendEditor)) return;
+            restoreExpected = blocked = false;
+            cancelFollow();
+            retry = undefined;
+            const requestId = crypto.randomUUID();
+            pending = { requestId, direction };
+            report(true);
+            render();
+            timeout = setTimeout(() => {
+                if (pending?.requestId !== requestId) return;
+                stopRequest();
+                // A lost reply might already have consumed the page handle. Resync instead of replaying it.
+                retry = 'latest'; render();
+                if (queuedLatest) { queuedLatest = false; request('latest'); }
+            }, 30000);
+            post({ type: 'mainHistory/' + direction, generation: state.generation, requestId,
+                ...(direction === 'latest' ? {} : { pageId: state[direction] }) });
+        }
+
+        function scroll() {
+            if (!state) return;
+            const top = messagesEl.scrollTop;
+            if (Math.abs(top - previousTop) < 0.5) return;
+            cancelFollow();
+            const up = top < previousTop;
+            previousTop = top;
+            blocked = false;
+            if (following()) unread = false;
+            render();
+            if (following()) pinned = true;
+            else anchored = capture();
+            scheduleFeedback();
+            if (pending || retry || state.readOnly || selected() || activeResendEditor) return;
+            if (up && top <= 90) request('older');
+            if (!up && isScrolledNearBottom()) request('newer');
+        }
+        messagesEl.addEventListener('scroll', scroll, { passive: true });
+        messagesEl.addEventListener('wheel', event => {
+            if (!state || event.ctrlKey || !event.deltaY) return;
+            cancelFollow();
+            if (pending || retry || state.readOnly || selected() || activeResendEditor || event.target.closest('pre,textarea,.toolContent_ZUQaOA')) return;
+            if (event.deltaY < 0 && messagesEl.scrollTop <= 1) request('older');
+            if (event.deltaY > 0 && isScrolledNearBottom()) request('newer');
+        }, { passive: true });
+        for (const type of ['pointerdown', 'keydown', 'touchstart']) messagesEl.addEventListener(type, cancelFollow, { passive: true });
+        document.addEventListener('selectionchange', scheduleFeedback);
+        messagesEl.addEventListener('load', layoutChanged, true);
+        document.fonts?.addEventListener('loadingdone', layoutChanged);
+        // Don't let focusing a paging button discard a multi-row selection before preflight.
+        nav.addEventListener('mousedown', e => { if (selected() && e.target !== controls.latest) e.preventDefault(); });
+        function dispose() {
+            disposed = true;
+            cancelFollow(); stopRequest(); sizes.disconnect();
+            cancelAnimationFrame(feedbackFrame); cancelAnimationFrame(readFrame);
+            document.removeEventListener('selectionchange', scheduleFeedback);
+            document.fonts?.removeEventListener('loadingdone', layoutChanged);
+            messagesEl.removeEventListener('load', layoutChanged, true);
+            chatClipboard.reset();
+        }
+
+        // Compaction notices are transient UI, not ChatMessages. Attach them only to the
+        // live edge and retire them with their owner instead of counting them as history.
+        function notice(card) {
+            const bottom = following();
+            if (!state.newer && !state.readOnly) {
+                card.classList.remove('message_07S1Yg');
+                card.dataset.afterMessage = renderedMessagesCache.at(-1)?.id || '';
+                messagesEl.append(card);
+            }
+            if (bottom) settleBottom();
+            else { unread = true; render(); }
+        }
+
+        /** Remove both copies before mounting anything. Detached controls retain no global listeners. */
+        function remove(ids) {
+            if (!ids.size) return;
+            if (activeResendEditor && ids.has(activeResendEditor.item.dataset.id)) closeActiveResendEditor();
+            for (const node of nodes()) if (ids.has(node.dataset.id)) {
+                sizes.unobserve(node);
+                node.remove();
+            }
+            for (const card of messagesEl.querySelectorAll(':scope > [data-after-message]')) {
+                if (!card.dataset.afterMessage || ids.has(card.dataset.afterMessage)) card.remove();
+            }
+            renderedMessagesCache = renderedMessagesCache.filter(row => !ids.has(row.id));
+            const retained = new Set();
+            for (const row of renderedMessagesCache) for (const segment of row.segments || []) {
+                if (segment.requestId) retained.add(segment.requestId);
+            }
+            for (const id of requestUsageCache.keys()) if (!retained.has(id)) requestUsageCache.delete(id);
+        }
+        function replaceRows() {
+            closeActiveResendEditor();
+            chatClipboard.reset();
+            messagesEl.replaceChildren();
+            requestUsageCache.clear();
+            renderedMessagesCache = [];
+        }
+        // Refuse the entire offer before touching either copy of the list. In
+        // particular a delayed viewport report is never authority to evict a node.
+        function safeChange(message, rows, prepend, automatic, anchor) {
+            const {baseRevision, nextRevision, dropIds = []} = message;
+            if (nextRevision !== undefined && (baseRevision !== state.revision || nextRevision !== message.mainHistory.revision
+                || !Number.isSafeInteger(nextRevision) || nextRevision <= baseRevision)) return false;
+            if (automatic && (pending || !following())) return false;
+            const cached = renderedMessagesCache, overflow = Math.max(0, cached.length + rows.length - CAP);
+            if (rows.length > PAGE || dropIds.length !== overflow ||
+                dropIds.some((id,i) => id !== cached[(prepend ? cached.length - overflow : 0) + i]?.id)) return false;
+            const ids = new Set(cached.map(m => m.id));
+            for (const row of rows) {
+                if (!row?.id || ids.has(row.id)) return false;
+                ids.add(row.id);
+            }
+            if (!overflow) return true;
+            if (!anchor || dropIds.includes(anchor.id) || dropIds.includes(activeResendEditor?.item.dataset.id)) return false;
+            const selection = getSelection(), list = nodes();
+            const victims = prepend ? list.slice(-overflow) : list.slice(0, overflow);
+            for (let i=0; i<(selection?.rangeCount || 0); i++) {
+                const range = selection.getRangeAt(i);
+                if (!range.collapsed && victims.some(row => range.intersectsNode(row))) return false;
+            }
+            // Even when the anchor survives, removing the visible bottom edge
+            // would clamp scrollTop and silently displace the reader.
+            const box = messagesEl.getBoundingClientRect();
+            return !prepend || victims[0].getBoundingClientRect().top >= box.bottom;
+        }
+        function refuse(message, manual) {
+            const anchor = capture();
+            cancelFollow();
+            if (manual) blocked = true;
+            else unread = true;
+            render(); restore(anchor);
+            report(true, message.nextRevision);
+        }
+
+        function insert(rows, prepend, dropIds) {
+            const dropped = new Set(dropIds || []);
+            const ids = renderedMessagesCache.map(row => row.id).filter(id => !dropped.has(id));
+            const known = new Set(ids);
+            const added = rows.filter(row => {
+                if (!row?.id || known.has(row.id)) return false;
+                known.add(row.id); return true;
+            });
+            const overflow = ids.length + added.length - CAP;
+            if (overflow > 0) for (const id of (prepend ? ids.slice(-overflow) : ids.slice(0, overflow))) dropped.add(id);
+            remove(dropped);
+            const fragment = document.createDocumentFragment();
+            historyReplayMode = true;
+            try {
+                added.forEach((row, i) => appendMessage(row, fragment, i));
+                const cached = cloneMessagesForCache(added);
+                if (prepend) { renderedMessagesCache.unshift(...cached); messagesEl.prepend(fragment); }
+                else { renderedMessagesCache.push(...cached); messagesEl.append(fragment); }
+            } finally { finalizeHistoryReplayAskUser(); }
+            if (!renderedMessagesCache.length) renderEmptyState();
+            nodes().forEach((node, i) => { if (node.dataset.index !== String(i)) node.dataset.index = String(i); });
+            observeRows();
+            syncSessionInitSignatureFromDom();
+        }
+
+        function initialize(message) {
+            if (!message.mainHistory?.generation) return false;
+            if (!message.replace && current(message.mainHistory)) return true;
+            cancelFollow(); stopRequest();
+            sequence = 0; reported = undefined; blocked = false;
+            const generation = message.mainHistory.generation;
+            queueMicrotask(() => {
+                if (!disposed && state?.generation === generation) { observeRows(); report(true); }
+            });
+            retry = undefined; queuedLatest = unread = false;
+            if (!nav.isConnected) messagesEl.before(nav);
+            messagesEl.dataset.paged = 'true';
+            messagesEl.tabIndex = 0;
+            update(message.mainHistory);
+            render();
+            message.messages = (message.messages || []).slice(-PAGE);
+            // Only a short first screen can receive an unsolicited cache prefix. The host
+            // withholds the older cursor during that read; navigation retires the prefix.
+            restoreExpected = message.messages.length > 0 && message.messages.length < PAGE && !state.older;
+            // Full initialization still owns CLI and current todo state, not the page response path.
+            if (message.replace || buildSessionInitSignature(message.messages) !== lastSessionInitSignature) {
+                closeActiveResendEditor(); requestUsageCache.clear();
+                message.replace = true;
+            }
+            return false;
+        }
+
+        function page(message) {
+            const { direction, mainHistory: next } = message;
+            if (!current(message) || !current(next)) return;
+            const restoring = direction === 'restore', automatic = direction === 'follow';
+            if (message.nextRevision <= state.revision || (automatic && message.error && next.revision !== state.revision)) return;
+            if (restoring) {
+                if (!restoreExpected || pending || message.requestId) {
+                    if (message.baseRevision === state.revision) report(true, message.nextRevision);
+                    return;
+                }
+                restoreExpected = false;
+            } else if (!automatic && (!pending || pending.requestId !== message.requestId || pending.direction !== direction)) return;
+            if (!automatic) stopRequest();
+            const latest = direction === 'latest';
+            const bottom = restoring && following();
+            const anchor = capture();
+            const separate = !!next.readOnly, prepend = restoring || direction === 'older';
+            if (!message.error && !latest && !separate && !safeChange(message, message.messages || [], prepend, automatic, anchor)) {
+                if (message.nextRevision > state.revision) refuse(message, !automatic);
+                if (queuedLatest) { queuedLatest = false; request('latest'); }
+                return;
+            }
+            cancelFollow();
+            update(next);
+            if (message.error) {
+                retry = message.error === 'retry' ? (automatic ? 'newer' : restoring ? 'older' : direction) : undefined;
+                render(); restore(anchor);
+            } else {
+                retry = undefined;
+                if (latest || separate) { unread = false; replaceRows(); }
+                const rows = message.messages || [];
+                insert(prepend || latest || separate ? rows.slice(-PAGE) : rows.slice(0, PAGE), prepend, message.dropIds);
+                if (!separate && !prepend && !next.newer) {
+                    appliedContent = Math.max(appliedContent, next.contentRevision || 0);
+                    // Delayed patches already represented in a full row must not append
+                    // a second anonymous segment or roll back a newer tool result.
+                    if (next.contentRevision) {
+                        const addedIds = new Set(rows.map(row => row.id));
+                        for (const row of renderedMessagesCache) if (addedIds.has(row.id)) patchRevisions.set(row, next.contentRevision);
+                    }
+                    if (next.nativeTodo) syncNativeTodo(next.nativeTodo);
+                    else if (next.readRevision === undefined) syncClaudeTodoFromMessages(rows, true);
+                }
+                if (separate) {
+                    render();
+                    messagesEl.scrollTop=direction==='newer'?0:messagesEl.scrollHeight;
+                    previousTop=messagesEl.scrollTop;
+                } else if (bottom || latest || automatic) settleBottom(automatic && !!next.newer);
+                else { render(); restore(anchor); }
+            }
+            report(true);
+            if (queuedLatest) { queuedLatest = false; request('latest'); }
+        }
+
+        function append(message) {
+            if (!current(message.mainHistory) || !message.message?.id) return;
+            if (message.nextRevision <= state.revision) return;
+            if (!safeChange(message, [message.message], false, true, capture())) {
+                refuse(message, false); return;
+            }
+            update(message.mainHistory);
+            remove(new Set(message.dropIds || []));
+            cacheAppendedMessage(message.message);
+            appendMessage(message.message);
+            appliedContent = Math.max(appliedContent, message.mainHistory.contentRevision || 0);
+            syncNativeTodo(message.mainHistory.nativeTodo);
+            const added = messagesEl.lastElementChild;
+            if (added?.dataset.id === message.message.id) sizes.observe(added, {box:'border-box'});
+            syncSessionInitSignatureFromDom();
+            settleBottom(); report(true);
+        }
+
+        function truncate(message) {
+            if (!current(message) || !message.mainHistory?.generation) return;
+            if (message.resendRequestId && activeResendEditor?.requestId &&
+                (message.resendRequestId !== activeResendEditor.requestId || message.fromId !== activeResendEditor.item.dataset.id)) return;
+            stopRequest(); cancelFollow();
+            restoreExpected = false;
+            retry = undefined; queuedLatest = unread = false;
+            update(message.mainHistory);
+            if (Array.isArray(message.replacement)) {
+                replaceRows(); insert(message.replacement.slice(-PAGE), false);
+            } else {
+                const cut = renderedMessagesCache.findIndex(row => row.id === message.fromId);
+                if (cut < 0) { request('latest'); return; }
+                insert([], false, renderedMessagesCache.slice(cut).map(row => row.id));
+            }
+            blocked = false; sequence = 0; reported = undefined;
+            settleBottom(); report(true);
+        }
+        return {
+            dispose, observeRows, scheduleFeedback,
+            get active() { return !!state; }, get generation() { return state?.generation; },
+            get tracksContent() { return state?.readRevision !== undefined; },
+            get readOnly() { return !!state?.readOnly || pending?.direction==='native'; },
+            canResend: id => resend.has(id), following, settleBottom, render, capture, restore, notice,
+            accepted(generation) {
+                if (!state || generation !== state.generation) return;
+                if (pending) queuedLatest = pending.direction !== 'latest';
+                else request('latest');
+            },
+            handle(message) {
+                if (message.type==='message/patch' && state?.readOnly) return true;
+                if (message.type==='message/append' && state?.readOnly) return true;
+                if (message.type === 'session/init') return initialize(message);
+                if (!state) return false;
+                if (message.type === 'mainHistory/page') {
+                    page(message);
+                } else if (message.type === 'mainHistory/state' || message.type === 'messages/dropHead') {
+                    if (!current(message.mainHistory) || message.mainHistory.revision !== state.revision) return true;
+                    const bottom = following() && !message.mainHistory.newer;
+                    const anchor = !bottom && capture();
+                    update(message.mainHistory);
+                    render();
+                    if (bottom) pin(); else restore(anchor);
+                    scheduleFeedback();
+                } else if (message.type === 'messages/truncate') {
+                    truncate(message);
+                } else if (message.type === 'message/append') {
+                    append(message);
+                } else if (message.type === 'message/patch') {
+                    if (!current(message)) return true;
+                    const row = renderedMessagesCache.find(row => row.id === message.id);
+                    const revision = message.contentRevision;
+                    if (!row || (revision && revision <= (patchRevisions.get(row) || 0))) return true;
+                    const anchor = !following() && capture();
+                    cachePatchedMessage(message.id, message.segments || [], message.pending);
+                    patchMessage(message.id, message.segments || [], message.pending, message.historyOnly);
+                    if (revision) {
+                        patchRevisions.set(row, revision);
+                        if (!state.newer) {
+                            appliedContent = Math.max(appliedContent, revision);
+                            syncNativeTodo(message.nativeTodo);
+                        }
+                    }
+                    if (anchor) {
+                        // A scroll can beat the host's viewport feedback. A local hint
+                        // is not a host watermark: it must also clear on returning to the edge.
+                        if (revision && revision > readThrough || (state.readRevision === undefined && message.pending)) unread = true;
+                        render();
+                        restore(anchor);
+                    } else if (revision) {
+                        pin();
+                        scheduleRead();
+                    }
+                } else return false;
+                return true;
+            }
+        };
+    }
+    const mainHistory = document.body.classList.contains('sidebar-chat') && messagesEl ? createMainHistory() : null;
 
     /** Render bounded-history navigation for independent chats without changing execution or draft state. */
     function updateEditorHistory(state) {
@@ -5764,6 +6576,12 @@
             message = message.message;
         }
         if (typeof message.type !== 'string') return;
+        if (message.type.startsWith('queue/') && message.viewGeneration) {
+            if (mainHistory && message.viewGeneration !== mainHistory.generation) return;
+            if (!mainHistory && independentGeneration && message.viewGeneration !== independentGeneration) return;
+        }
+        if (message.type === 'queue/modelResponse') { queuePanel?.modelResponse(message); return; }
+        if (mainHistory?.handle(message)) return;
         if (message.type === 'topAd/data') { renderTopAd(message.ad); return; }
         if (message.type === 'remoteOffice/guideLinks') {
             remoteOfficeGuideLinks = message.links;
@@ -5781,19 +6599,64 @@
             console.log('[chat] handleExtensionMessage', message.type);
         } catch (_logErr) { /* noop */ }
         switch (message.type) {
+            case 'queue/historyPage':
+            case 'queue/resultDetail':
+                taskHistoryUi?.receive(message);
+                break;
             case 'queue/snapshot':
-                if (pendingSidebarSend?.queueId && pendingSidebarSend.queueId !== message.snapshot?.queueId) pendingSidebarSend = undefined;
+                if (queuePanel?.state && queuePanel.state.queueId !== message.snapshot?.queueId) taskHistoryUi?.reset();
+                // The same Webview can follow a different host conversation. Its disclosure choice stays local.
+                if (queuePanel?.state && queuePanel.state.queueId !== message.snapshot?.queueId && !taskFlowTodoState.collapsed) {
+                    taskFlowTodoState.collapsed = true;
+                    renderTaskFlowTodoPanel();
+                }
+                if (!mainHistory && message.viewGeneration) independentGeneration = message.viewGeneration;
                 queuePanel?.update(message.snapshot);
+                taskHistoryUi?.queueChanged(queuePanel?.state);
+                recoverSubmission(queuePanel?.state);
                 updateComposerAction();
                 break;
+            case 'user/resendResult': {
+                const edit = activeResendEditor;
+                if (!edit || !edit.requestId || message.requestId !== edit.requestId || edit.generation !== message.generation
+                    || message.id !== edit.item.dataset.id) break;
+                if (message.status === 'confirmed') {
+                    if (mainHistory?.active ? message.nextGeneration === mainHistory.generation : generationForSend() === edit.generation) closeActiveResendEditor();
+                    break;
+                }
+                if (generationForSend() !== edit.generation || !['unknown','rejected'].includes(message.status)) break;
+                edit.requestId = undefined;
+                edit.review = message.status === 'unknown';
+                edit.editor.removeAttribute('aria-busy');
+                edit.sendBtn.disabled = edit.review || (mainHistory?.active && !mainHistory.canResend(edit.item.dataset.id));
+                if (message.attachmentUnavailable) {
+                    edit.warning = attachmentWarning();
+                    showToast('warn', edit.warning);
+                }
+                edit.cancelBtn.disabled = false;
+                edit.textarea.readOnly = false;
+                edit.textarea.focus({preventScroll:true});
+                edit.textarea.setSelectionRange(...edit.selection);
+                break;
+            }
             case 'queue/picked':
             case 'queue/previewResult':
                 queuePanel?.attachmentResult(message);
                 break;
+            case 'queue/submissionState':
             case 'queue/receipt':
-            case 'composer/sendReceipt':
                 settleSidebarSend(message);
                 break;
+            case 'composer/recoveredDraft': {
+                const sent=pendingSidebarSend;
+                if (!sent?.remounted || sent.id!==message.submissionId || sent.queueId!==message.queueId
+                    || sent.view!==message.viewGeneration || generationForSend()!==sent.view || composerRevision || composerEl.value || activeFiles().length) break;
+                composerEl.value=message.draft.text;
+                composerState.attachments.push(...message.draft.attachments);
+                if(message.draft.original)attachOriginal(sent);
+                renderAttachments(false);autoResizeComposer();
+                break;
+            }
             case 'editorHistory/state':
                 updateEditorHistory(message);
                 break;
@@ -5802,10 +6665,13 @@
                 thinkingConversationId = message.conversationId;
                 editorConversationId = message.conversationId;
                 document.body.classList.add('editor-chat');
-                vscode.setState({ editorConversationId: message.conversationId, cwd: message.cwd });
+                if (message.viewGeneration) independentGeneration=message.viewGeneration;
+                vscode.setState({ ...vscode.getState(), editorConversationId: message.conversationId, cwd: message.cwd });
                 if (message.draft && composerEl instanceof HTMLTextAreaElement) {
+                    restoredOriginal=message.draft.originalSubmissionId;
                     composerEl.value = message.draft.text || '';
-                    if (Array.isArray(message.draft.attachments)) { composerState.attachments = message.draft.attachments; renderAttachments(); }
+                    composerEl.readOnly = false;
+                    if (Array.isArray(message.draft.attachments)) { composerState.attachments = message.draft.attachments; renderAttachments(false); }
                     autoResizeComposer();
                 }
                 break;
@@ -5815,6 +6681,7 @@
             case 'i18n/update':
                 if (thinkingUi) thinkingUi.language(message.language || DEFAULT_CHAT_LANGUAGE);
                 setChatLanguage(message.language || DEFAULT_CHAT_LANGUAGE);
+                mainHistory?.render();
                 renderRequestRecoveryStatus();
                 break;
             case 'browser/autoApproveState':
@@ -5845,7 +6712,7 @@
                 if (incrementalStart >= 0) {
                     // DOM 已是 incoming 的前缀：只追加缺失的尾部消息，避免清空重绘
                     // 导致滚动条先跳顶再回底。
-                    if (!message.historyOnly) syncClaudeTodoFromMessages(initMessages);
+                    if (!message.historyOnly && message.mainHistory?.readRevision === undefined) syncClaudeTodoFromMessages(initMessages);
                     historyReplayMode = true;
                     try {
                         for (var _incIdx = incrementalStart; _incIdx < initMessages.length; _incIdx++) {
@@ -5859,7 +6726,7 @@
                 }
                 chatClipboard.reset();
                 renderEmptyState();
-                if (!message.historyOnly) syncClaudeTodoFromMessages(initMessages);
+                if (!message.historyOnly && message.mainHistory?.readRevision === undefined) syncClaudeTodoFromMessages(initMessages);
                 // 批量渲染历史消息——进入历史回放模式；授权通道模式下
                 // 历史问询不再补弹，回放结束仅复位标志。
                 historyReplayMode = true;
@@ -5916,7 +6783,9 @@
                 updateCliStatusText();
                 break;
             case 'toast':
-                showToast(message.level || 'info', message.text || '');
+                if (!message.viewGeneration || message.viewGeneration === mainHistory?.generation) {
+                    showToast(message.level || 'info', message.text || '', message.viewGeneration);
+                }
                 break;
             case 'composer/fill':
                 if (composerEl instanceof HTMLTextAreaElement) {
@@ -6232,7 +7101,7 @@
             }
         }
         updateComposerAction();
-        if (attachFileEl instanceof HTMLButtonElement) attachFileEl.disabled = disabled;
+        if (attachFileEl instanceof HTMLButtonElement) attachFileEl.disabled = disabled || !!composerEl?.readOnly;
         if (composerShellEl instanceof HTMLElement) {
             composerShellEl.classList.toggle('chat-input--compacting', disabled);
         }
@@ -6439,6 +7308,7 @@
             toggle.textContent = open ? '▴ 收起摘要' : '▾ 展开摘要';
         });
         card.append(header, body, toggle, summaryEl);
+        if (mainHistory?.active) return mainHistory.notice(card);
         messagesEl.appendChild(card);
         if (typeof messagesEl.scrollTo === 'function') {
             messagesEl.scrollTo({ top: messagesEl.scrollHeight, behavior: 'smooth' });
@@ -6448,6 +7318,7 @@
     }
 
     ensureComposerShortcutBar();
+    if (desktopQueueView) taskHistoryUi = window.createTaskHistory?.(post, text => chatClipboard.write(text), currentLanguage);
     applyI18n();
     setChatRunning(false);
 
@@ -6559,7 +7430,8 @@
     });
     /** Independent-history navigation shares the existing seven-language UI catalogue. */
     const historyLabels = { en: ['Load earlier messages', 'Back to latest'], 'zh-cn': ['加载更早消息', '返回最新消息'], 'zh-tw': ['載入更早訊息', '返回最新訊息'], ja: ['以前のメッセージ', '最新に戻る'], ko: ['이전 메시지', '최신으로 돌아가기'], fr: ['Messages précédents', 'Revenir aux derniers'], de: ['Ältere Nachrichten', 'Zu den neuesten'] };
-    Object.entries(historyLabels).forEach(([language, labels]) => { Object.assign(chatTranslations[language], { historyEarlier: labels[0], historyLatest: labels[1] }); });
+    const interruptedLabels = { en: 'Interrupted', 'zh-cn': '已中断', 'zh-tw': '已中斷', ja: '中断', ko: '중단됨', fr: 'Interrompu', de: 'Unterbrochen' };
+    Object.entries(historyLabels).forEach(([language, labels]) => { Object.assign(chatTranslations[language], { historyEarlier: labels[0], historyLatest: labels[1], toolInterrupted: interruptedLabels[language] }); });
     const settingsLabels = { en: 'Settings', 'zh-cn': '扩展设置', 'zh-tw': '擴充設定', ja: '拡張設定', ko: '확장 설정', fr: 'Paramètres', de: 'Einstellungen' };
     Object.entries(settingsLabels).forEach(([language, label]) => { chatTranslations[language].extensionSettings = label; });
     document.querySelector('[data-role="extension-settings"]')?.addEventListener('click', () => post({ type: 'config/open' }));
@@ -6591,7 +7463,7 @@
     composerEl?.addEventListener('input', autoResizeComposer);
     composerEl?.addEventListener('input', function () {
         composerRevision++;
-        if (editorConversationId) post({ type: 'editorSession/draft', text: composerEl.value, attachments: composerState.attachments });
+        syncComposerDraft();
     });
     document.addEventListener('paste', (event) => {
         void handlePaste(event);
@@ -6653,7 +7525,12 @@
     document.body.addEventListener('dragleave', onBodyDragLeave);
     document.body.addEventListener('drop', onBodyDrop);
 
-    window.addEventListener('pagehide', () => remoteOfficeUi?.close());
+    window.addEventListener('pagehide', () => {
+        mainHistory?.dispose();
+        window.clearTimeout(receiptTimer);window.clearTimeout(noticeTimer);
+        if(pendingSidebarSend)pendingSidebarSend.query=undefined;
+        remoteOfficeUi?.close();
+    });
     window.addEventListener('message', handleExtensionMessage);
     renderAttachments();
     renderModelOptions();

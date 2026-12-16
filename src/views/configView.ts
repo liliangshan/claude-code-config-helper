@@ -11,6 +11,7 @@ import * as fs from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, posix } from 'node:path';
 
+import { CloudSettings, type SettingsRequest } from '../cloudStorage/settings';
 import { createWebviewNonce } from './webviewNonce';
 import { configNotice, type ConfigNotice } from './configNotices';
 import { ConfigManager, getClaudeSettingsPath } from '../configManager';
@@ -193,10 +194,16 @@ export class ConfigWebviewController implements vscode.Disposable {
     }
 
     /** Focus the existing supplier editor or restore the full settings page without creating duplicate panels. */
-    public setPageOptions(options: ConfigPageOptions): void { this.pageOptions = options; this.postState(); }
+    private cloud?: CloudSettings;
+    public setPageOptions(options: ConfigPageOptions): void {
+        if (options.embedded || options.providersOnly) { this.cloud?.dispose(); this.cloud=undefined; }
+        this.pageOptions = options;
+        this.postState();
+    }
 
     /** 释放 Webview 相关资源。 */
     public dispose(): void {
+        this.cloud?.dispose();
         this.discoveries.clear();
         while (this.disposables.length > 0) {
             this.disposables.pop()?.dispose();
@@ -224,11 +231,19 @@ export class ConfigWebviewController implements vscode.Disposable {
             if (allowed.includes(message.message.type)) void this.handleMessage(message.message);
             return;
         }
+        if (message?.type==='setup/providers') return; // Wizard envelopes are never full-page commands.
         void this.handleMessage(message as WebviewMessage);
     }
 
     /** 处理 Webview 前端发来的消息。 */
     private async handleMessage(message: WebviewMessage): Promise<void> {
+        if (typeof message?.type!=='string') return;
+        if (message.type.startsWith('cloudStorage/')) {
+            if (this.pageOptions?.embedded || this.pageOptions?.providersOnly) return;
+            this.cloud ??= new CloudSettings(this.manager,reply=>this.postMessage(reply));
+            await this.cloud.handle(message as SettingsRequest);
+            return;
+        }
         try {
             switch (message.type) {
                 case 'ready': {
@@ -281,7 +296,13 @@ export class ConfigWebviewController implements vscode.Disposable {
                 }
                 case 'saveProvider': {
                     const { provider, apiKey, original } = message.payload;
-                    await this.manager.saveProvider(provider, apiKey, original);
+                    // The wizard and provider-only panels cannot change the cloud veto,
+                    // including via a forged provider draft or a partial legacy save.
+                    if (this.pageOptions?.providersOnly || this.pageOptions?.embedded) {
+                        const current=this.manager.getProvider(provider.id);
+                        await this.manager.saveProvider({...provider,imageTransport:current?.imageTransport},apiKey,
+                            original && {...original,imageTransport:current?.imageTransport});
+                    } else await this.manager.saveProvider(provider, apiKey, original);
                     if (message.submissionId) this.postMessage({ type: 'config/saveReceipt', submissionId: message.submissionId, ok: true });
                     if (provider.enabled !== false && provider.autoFetchModels !== false) {
                         await this.fetchProviderModels(provider.id, true);
@@ -547,6 +568,7 @@ export class ConfigWebviewController implements vscode.Disposable {
     /** 渲染 Webview HTML 壳。 */
     private renderHtml(): string {
         const webview = this.webview;
+        const cloudUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'cloudStorageSettings.js'));
         const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'configView.js'));
         const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'configView.css'));
         const nonce = createWebviewNonce();
@@ -561,6 +583,7 @@ export class ConfigWebviewController implements vscode.Disposable {
 </head>
 <body>
     <div id="app"></div>
+    <script nonce="${nonce}" src="${cloudUri}"></script>
     <script nonce="${nonce}" src="${scriptUri}"></script>
 </body>
 </html>`;

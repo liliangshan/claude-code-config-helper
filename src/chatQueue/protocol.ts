@@ -1,23 +1,54 @@
 /** @file Desktop-only Webview intents. The opaque queue ID is a fence, never a path or a routing instruction. */
-import type { QueueItem, QueueSnapshot, PauseReason } from './model';
+import type { Dispatch, QueueItem, QueueSnapshot, PauseReason } from './model';
+import { projectBatch, type BatchView } from './batch';
 import type { ChatComposerAttachment, ChatSegment } from '../chat/protocol';
 import type { QueueAttachmentInput } from './attachments';
 export type QueueAttachmentTarget = {queueId:string; itemId:string; revision:number};
-export type QueueRequest = {type:'queue/read'}
-    | {type:'queue/submit'; queueId:string; submissionId:string; draftRevision:number; text:string; attachments?:ChatComposerAttachment[]}
+/** A desktop result is addressed by opaque identifiers, never a viewer-supplied history path or execution. */
+export type QueueResultTarget = {requestId:string; queueId:string; batchId:string; itemId:string};
+export type SubmissionState = 'saved' | 'written' | 'processing' | 'rejected' | 'unknown';
+/** Correlate only the original desktop draft. receiptKey is opaque and never broadcast. */
+export interface SubmissionTarget {queueId:string; submissionId:string; draftRevision:number; receiptKey?:string}
+export type QueueRequest = {viewGeneration?:string} & ({type:'queue/read'}
+    | (SubmissionTarget & {type:'queue/submissionStatus';requestId:string})
+    | (QueueResultTarget & {type:'queue/result'})
+    | {type:'queue/history'; requestId:string; before?:string}
+    | (SubmissionTarget & {type:'queue/submit'; text:string; attachments?:ChatComposerAttachment[]})
     | (QueueAttachmentTarget & {type:'queue/edit'; action:'begin'|'cancel'|'save'|'remove'; text?:string; attachments?:QueueAttachmentInput[]})
     | (QueueAttachmentTarget & {type:'queue/pick'; requestId:string})
     | (QueueAttachmentTarget & {type:'queue/preview'; resourceId:string; requestId:string})
     | (QueueAttachmentTarget & {type:'queue/stopItem'|'queue/reviewStop';version:number;executionId:string})
-    | {type:'queue/pause'|'queue/resume'; queueId:string; version:number; acknowledgeUnknown?:string};
-export interface QueueView { queueId:string; version:number; paused:PauseReason|null; items:QueueViewItem[]; unknownId?:string; idleId?:string }
+    | {type:'queue/pause'|'queue/resume'; queueId:string; version:number; acknowledgeUnknown?:string});
+export interface QueueView {
+    queueId:string; version:number; paused:PauseReason|null; items:QueueViewItem[]; unknownId?:string; idleId?:string;
+    /** Live desktop observation, never committed as queue data. */
+    response?: {itemId:string; receivedAt:number};
+    /** Current desktop display only; items keeps the actionable FIFO and its live numbering. */
+    batch?: BatchView;
+}
 type QueueViewItem = Pick<QueueItem,'itemId'|'revision'|'text'|'state'|'sequence'|'failureReason'> & {
     editableHere?:boolean; attachments?:{resourceId:string; name:string; image:boolean}[];
 };
-export type QueueMessage = {type:'queue/snapshot'; snapshot:QueueView|null}
-    | {type:'queue/receipt'; queueId:string; submissionId:string; draftRevision:number; accepted:boolean; kind:'saved'|'written'}
+export type QueueMessage = {type:'queue/snapshot'; snapshot:QueueView|null; viewGeneration?:string}
+    | {type:'queue/modelResponse';queueId:string;itemId:string;receivedAt:number;viewGeneration?:string}
+    | {type:'queue/submissionState'; requestId:string; queueId:string; submissionId:string; draftRevision:number;
+        viewGeneration?:string; state:SubmissionState; version?:number; canStartNew?:boolean}
+    | {type:'queue/historyPage'; requestId:string; page:import('./history').HistoryPage|null}
+    | (QueueResultTarget & {type:'queue/resultDetail'; detail:import('./history').ResultDetail|null})
+    | (SubmissionTarget & {type:'queue/receipt'; accepted:boolean; kind:'saved'|'written'; state?:'unknown'; viewGeneration?:string})
     | (QueueAttachmentTarget & {type:'queue/picked'; requestId:string; attachments:ChatComposerAttachment[]})
     | (QueueAttachmentTarget & {type:'queue/previewResult'; requestId:string; resourceId:string; image:Pick<ChatSegment,'imageUrl'|'alt'|'mediaType'> | null});
+
+// The same grant spans continuations and survives a Webview reopening. A new grant starts empty.
+const lastResponse = new WeakMap<Dispatch,number>();
+export function modelResponseUpdate(grant:Dispatch,receivedAt:number) {
+    const previous = lastResponse.get(grant);
+    if (previous !== undefined && receivedAt <= previous) return;
+    lastResponse.set(grant,receivedAt);
+    // Send only the visible change, not a full snapshot for every streamed fragment.
+    if (previous !== undefined && Math.floor(receivedAt/1000) === Math.floor(previous/1000)) return;
+    return {type:'queue/modelResponse' as const,queueId:grant.queueId,itemId:grant.itemId,receivedAt};
+}
 
 /** Select live work in FIFO order. An unknown receipt is live only while it still owns the active slot. */
 export function pendingQueueItems(snapshot: QueueSnapshot): QueueItem[] {
@@ -26,7 +57,7 @@ export function pendingQueueItems(snapshot: QueueSnapshot): QueueItem[] {
 
 /** Build a desktop snapshot for all presentations. Retained failures follow live work, as on mobile,
  * so an old receipt cannot take the current task's #1. Only the view is numbered, never the checkpoint. */
-export function desktopQueueView(snapshot: QueueSnapshot, idle?:(id:string)=>unknown): QueueView {
+export function desktopQueueView(snapshot: QueueSnapshot, idle?:(id:string)=>unknown, grant?:Dispatch): QueueView {
     const {queueId,queueVersion,pausedReason,activeItemId,items} = snapshot;
     const pending = pendingQueueItems(snapshot);
     const marker = (pausedReason === 'cancelled' || pausedReason === 'failed')
@@ -34,10 +65,13 @@ export function desktopQueueView(snapshot: QueueSnapshot, idle?:(id:string)=>unk
     const retained = items.filter(i => (i.state === 'failed' && (i.text || i.attachments)) || i === marker);
     const active=pending.find(i=>i.itemId===activeItemId);
     const execution=active?.execution;
+    const receivedAt = grant && grant.queueId===queueId && grant.itemId===activeItemId && active?.state==='running'
+        && execution?.id===grant.executionId ? lastResponse.get(grant) : undefined;
     return {queueId,version:queueVersion,paused:pausedReason,
+        ...(active && receivedAt ? {response:{itemId:active.itemId,receivedAt}} : {}),
         idleId:active?.state==='running' && execution?.stage==='written' && idle?.(execution.id) ? execution.id : undefined,
         unknownId:pending.find(i => i.itemId === activeItemId && i.state === 'unknown')?.execution?.id,
-        items:pending.concat(retained).map(queueViewItem)};
+        items:pending.concat(retained).map(queueViewItem),batch:projectBatch(snapshot)};
 }
 
 /** Project only safe display fields. The row index changes independently of item identity and revision. */

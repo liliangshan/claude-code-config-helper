@@ -1,9 +1,10 @@
 /** @file Project visible chat prose before applying any per-record or batch limits. */
 import { clipToolText } from './toolResult';
+import { redactCloudText } from '../cloudStorage/redaction';
 
 /** Remove known credentials before cutting; match longer overlapping values first. */
 export function redactKnown(value: string, secrets: readonly string[]): string {
-    let text = value;
+    let text = redactCloudText(value);
     const variants = new Set<string>();
     for (const secret of secrets) {
         if (secret.length < 8) continue;

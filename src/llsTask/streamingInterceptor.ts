@@ -13,7 +13,7 @@ import { isFileOpenToolName } from '../editorAutoOpen';
 import {
     classifyLocalToolKind,
     executeLocalToolByKind,
-    type LlsTaskInterceptorDeps
+    scheduleWorkflowResponse
 } from './interceptor';
 import type { LlsTaskService } from './service';
 
@@ -81,6 +81,11 @@ export class LlsTaskStreamingInterceptor {
     /** 是否本地处理了 workflow tool。 */
     private handledWorkflowTool = false;
 
+    /** A response can contain several updates. Only an actual mutation can reset the breaker. */
+    private workflowChanged = false;
+    /** Finalize once even if the transport signals both completion and close. */
+    private finalized = false;
+
     /** 是否出现"非本地"工具调用。 */
     private sawNonLocalTool = false;
 
@@ -116,10 +121,12 @@ export class LlsTaskStreamingInterceptor {
      * @returns 剩余可输出 SSE 文本。
      */
     public end(): string {
+        if (this.finalized) return '';
+        this.finalized = true;
         const tail = this.buffer.trim();
         this.buffer = '';
         const out = tail ? this.handleEvent(tail) : '';
-        this.finalizeScheduling();
+        scheduleWorkflowResponse({ ...this.getResult(), workflowChanged: this.workflowChanged }, this.deps);
         return out;
     }
 
@@ -231,7 +238,9 @@ export class LlsTaskStreamingInterceptor {
             }
             return formatSseEvent(record);
         }
-        const message = executeLocalToolByKind(block.kind, block.name, parseToolInput(block.inputJson), this.toInterceptorDeps());
+        const result = executeLocalToolByKind(block.kind, block.name, parseToolInput(block.inputJson), this.deps);
+        this.workflowChanged ||= result.updated > 0;
+        const message = result.message;
         this.localBlocks.delete(index);
         return formatSseEvent({
             event: 'content_block_delta',
@@ -257,52 +266,6 @@ export class LlsTaskStreamingInterceptor {
             return formatSseEvent({ event: record.event, data: JSON.stringify(payload) });
         }
         return formatSseEvent(record);
-    }
-
-    /**
-     * 根据拦截结果调度自动续推。
-     *
-     * 调度规则与非流式拦截器 {@link interceptAnthropicResponse} 保持一致：
-     * - 命中 workflow 工具 → 按工作流状态触发或取消续推；
-     * - 命中真正的"非本地"工具 → 取消续推，由 Claude Code 自己处理 tool_result；
-     * - 全部都不是 → 任务流活跃则按"缺失"重新登记续推。
-     */
-    private finalizeScheduling(): void {
-        if (this.handledWorkflowTool) {
-            this.deps.service.clearWorkflowUpdateMissing();
-            if (this.deps.service.hasActiveWorkflow() && !this.deps.service.isWorkflowCompleted()) {
-                this.deps.autoContinueScheduler.scheduleAfterWorkflowTool();
-            } else {
-                this.deps.autoContinueScheduler.cancel('任务流工具处理后 workflow 已完成或不存在');
-            }
-        } else if (this.sawNonLocalTool) {
-            // 命中真正的非本地工具（Write/Edit 等）说明模型本轮在实际干活，是健康路径：
-            // 重置"连续缺失工具"计数，避免跨工具轮累计的纯文本轮把熔断器过早触发，
-            // 导致任务流后续卡住不再续推。
-            this.deps.autoContinueScheduler.resetMissingToolCounter('命中非任务流工具，本轮在实际执行');
-            // 不立即续推：本应由 Claude Code 自己发 tool_result 往返继续干活。但部分
-            // 情况下 CLI 这轮结束后不自动续做剩余工作，任务流卡在半截。改用空闲看门狗：
-            // 先取消旧续推定时器，再武装 4 秒看门狗——期间有新请求则撤销（CLI 仍在活动），
-            // 4 秒内无新请求则判定 CLI 已停，兜底续推一次。
-            this.deps.autoContinueScheduler.cancel('响应包含非任务流工具调用，等待 Claude Code 工具结果');
-            this.deps.autoContinueScheduler.armIdleWatchdog();
-        } else if (this.deps.service.hasActiveWorkflow()) {
-            this.deps.service.markWorkflowUpdateMissing();
-            this.deps.autoContinueScheduler.schedule();
-        }
-    }
-
-    /**
-     * 转换为现有整段拦截器依赖类型。
-     *
-     * @returns 拦截器依赖。
-     */
-    private toInterceptorDeps(): LlsTaskInterceptorDeps {
-        return {
-            service: this.deps.service,
-            autoContinueScheduler: this.deps.autoContinueScheduler,
-            onFileTool: this.deps.onFileTool
-        };
     }
 }
 

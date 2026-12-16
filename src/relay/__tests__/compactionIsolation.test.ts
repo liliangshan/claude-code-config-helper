@@ -6,6 +6,8 @@ import { installVscodeStub } from '../../chat/__tests__/testUtils/vscodeStub';
 import type { AddressInfo } from 'node:net';
 import type { ApiType } from '../../types';
 import { tmpdir } from 'node:os';
+import { mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 
 const stub = installVscodeStub({ workspaceFolderFsPath: tmpdir(), values: {}, inspect: {} });
 const { createRelayRouter } = require('../router') as typeof import('../router');
@@ -62,10 +64,27 @@ for (const protocol of protocols) for (const host of ['main','editor'] as const)
         const scheduler = {notifyRequestStarted:()=>effects.push('start'),cancel:()=>effects.push('cancel'),schedule:()=>effects.push('schedule')} as any;
         const deps = {configManager:manager,llsTaskService:service,autoContinueScheduler:scheduler};
         const adapter = new ({anthropic:AnthropicProxyAdapter,'openai-compatible':OpenAIChatProxyAdapter,'v1-response':OpenAIResponsesProxyAdapter}[protocol])(undefined,deps);
-        const router = createRelayRouter({...deps,adapters:[adapter]});
+        const root = await realpath(await mkdtemp(join(tmpdir(), 'relay-capture-')));
+        stub.workspaceFolderFsPath = root;
+        const workspace = require('vscode').workspace;
+        workspace.isTrusted = true;
+        t.after(async () => { delete workspace.isTrusted; stub.workspaceFolderFsPath = undefined; await rm(root, {recursive:true,force:true}); });
+        const { captureRequestArchive } = require('../requestArchive') as typeof import('../requestArchive');
+        const area = host === 'main' ? 'main' : 'parallel';
+        let provisional = host === 'editor';
+        const capture = () => {
+            const target = captureRequestArchive(root, area, 'fixture');
+            return target && { ...target, pendingCliSession: provisional };
+        };
+        const router = createRelayRouter({...deps,adapters:[adapter],captureArchiveTarget:capture});
         const main = http.createServer((req,res)=>{void Promise.resolve(router(req,res)).catch(()=>{res.statusCode=500;res.end();});});
-        const editor = new EditorRelay(manager,service,scheduler,()=>{});
-        const url = host === 'main' ? await listen(main) : (await editor.start(), editor.active=true, editor.sessionId='fixture', editor.url);
+        const editor = new EditorRelay(manager,service,scheduler,()=>{},capture);
+        const archived = new Set<string>();
+        let previous: Record<string, unknown> | undefined;
+        const sessionId = 'e41ecebc-7a5d-45c1-bf28-2eb9c7bfea75';
+        const image = Buffer.from('synthetic-test-image').toString('base64');
+        const provisionalId = '5cef2a95-fd4a-4878-af96-7d733445cd63';
+        const url = host === 'main' ? await listen(main) : (await editor.start(), editor.active=true, editor.sessionId=provisionalId, editor.url);
         t.after(()=>{main.closeAllConnections();main.close();editor.dispose();stub.inspect={};});
         for (const stream of [false,true]) for (const mode of ['ordinary','native','dedicated','compact-with-trigger','ordinary-again'] as const) {
             const compact=!mode.startsWith('ordinary'), dedicated=mode==='dedicated'; active=mode!=='compact-with-trigger';
@@ -73,13 +92,35 @@ for (const protocol of protocols) for (const host of ['main','editor'] as const)
             editor.configure({normalModel:'p/main',compactionModel:dedicated?'p/summary':'',taskFlowModel:'',reasoningEffort:'high',cacheTtl:'1h',permissionMode:'default',subagentsEnabled:false,autoCompactEnabled:false,codePreviewEnabled:false});
             const prompt = mode==='compact-with-trigger' ? '@llsccai-task <command-name>/compact</command-name>' : compact ? '/compact' : 'ordinary';
             const body={model:'p/main',max_tokens:256,stream,system:[{type:'text',text:'BASE_FIXTURE',cache_control:{type:'ephemeral'}}],
+                metadata: { user_id: JSON.stringify({session_id:host === 'editor' && !provisional ? provisionalId : sessionId}) },
                 ...(mode==='compact-with-trigger' ? {tools:['create_llsccai_task_workflow','update_llsccai_task_workflow'].map(name=>({name,input_schema:{type:'object',properties:{}}}))} : {}),
-                messages:[{role:'user',content:[{type:'text',text:prompt,cache_control:{type:'ephemeral'}}]}]};
+                messages:[{role:'user',content:[{type:'image',source:{type:'base64',media_type:'image/png',data:image}},
+                    {type:'text',text:prompt,cache_control:{type:'ephemeral'}}]}]};
             effects.length=0;
             const response=await fetch((host==='editor'?editor.url:url)+'/v1/messages',{method:'POST',body:JSON.stringify(body)});
             await response.arrayBuffer(); assert.equal(response.status,200,mode);
             const sent=bodies.pop(); assert.ok(sent); assert.equal(sent.model,dedicated?'summary':'main');
+            // Compare disk to what our loopback provider actually received, not an intermediate CLI body.
+            const chat = join(root, '.LLSOAI', 'chat');
+            const days = await readdir(chat);
+            assert.equal(days.length, 1);
+            assert.match(days[0], /^\d{4}-\d{2}-\d{2}$/);
+            const base = join(chat, days[0]);
+            assert.deepEqual(await readdir(base), [sessionId]);
+            const dir = join(base, sessionId);
+            if (compact) {
+                const fresh = (await readdir(dir)).filter(name => name.startsWith('compact-') && !archived.has(name));
+                assert.equal(fresh.length, 1);
+                archived.add(fresh[0]);
+                assert.deepEqual(JSON.parse(await readFile(join(dir, fresh[0], 'request.json'), 'utf8')), sent);
+                assert.deepEqual(JSON.parse(await readFile(join(dir, fresh[0], 'before.json'), 'utf8')), previous);
+            } else previous = sent;
+            assert.deepEqual(JSON.parse(await readFile(join(dir, 'latest.json'), 'utf8')), previous);
+            // The first parallel request arrives before session/init. After confirmation, the
+            // runtime owns the ID even if stale metadata names a different conversation.
+            if (provisional) { editor.sessionId = sessionId; provisional = false; }
             const wire=JSON.stringify(sent);
+            assert.ok(wire.includes(image), 'the real converted request must contain the image bytes');
             assert.equal(wire.includes('"ttl":"1h"'),true,'preserve applicable cache policy');
             assert.equal(wire.includes('SHARED_FIXTURE'),!compact,mode+' system');
             assert.equal(wire.includes('update_llsccai_task_workflow'),!compact,mode+' update tool');

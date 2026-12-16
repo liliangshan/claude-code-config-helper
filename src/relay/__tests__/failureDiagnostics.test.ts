@@ -43,17 +43,20 @@ test('public HTTP failures preserve safe validation details without returning ra
     assert.equal(publicUpstreamHttpFailure(400, secret, [secret]).error.message, '上游请求失败：HTTP 400');
 });
 
-/** Missing usage alone is not a failure; known request model and local request ID survive an empty response. */
-test('usage log falls back to requested model without inventing tokens', t => {
-    const events: string[] = [];
-    t.mock.method(Logger, 'info', (message: string) => { events.push(message); });
+/** A successful response without usage still reports once, without writing a request log. */
+test('successful requests without usage are silent and keep their request identity', t => {
+    const info = t.mock.method(Logger, 'info', () => {});
+    const warn = t.mock.method(Logger, 'warn', () => {});
     const context = createRequestUsageContext({}, 'normal', 'p', 'requested-model');
-    const reporter = new UsageReporter(undefined, context);
+    const reports: import('../usageReporter').UsageReport[] = [];
+    const reporter = new UsageReporter(report => reports.push(report), context);
     reporter.feedJson('{}'); reporter.end('error');
-    assert.equal(events.length, 1);
-    assert.match(events[0], /model=requested-model status=completed/);
-    assert.match(events[0], /输入合计=N\/A/);
-    assert.ok(events[0].includes(context.requestId));
+    assert.equal(reports.length, 1);
+    assert.equal(reports[0].summary?.context, context);
+    assert.equal(reports[0].summary?.status, 'completed');
+    assert.equal(reports[0].summary?.completeness, 'missing');
+    assert.equal(info.mock.callCount(), 0);
+    assert.equal(warn.mock.callCount(), 0);
 });
 
 /** First-byte timeout, stream idle and client cancellation remain distinct from one another. */
@@ -120,6 +123,7 @@ test('real adapters log HTTP, inline and connection failures with requested mode
             const usage = logs.find(log => log.message.startsWith('[usage]'));
             assert.ok(usage?.message.includes('model=requested-model'));
             assert.ok(usage?.message.includes('status=error'));
+            assert.ok(!logs.some(log => /请求结束：|输入合计=|缓存命中率=| headers=| auth=/.test(log.message)));
             assert.doesNotMatch(JSON.stringify(logs), /PRIVATE_KEY|PRIVATE_CUSTOM|REQUEST_BODY_MUST_NOT_LOG|PRIVATE_RESPONSE_BODY/);
         } finally { await close(relay); await close(upstream); }
     }

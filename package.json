@@ -2,7 +2,7 @@
     "name": "claude-code-config-helper",
     "displayName": "%extension.displayName%",
     "description": "%extension.description%",
-    "version": "3.2.123",
+    "version": "3.2.139",
     "publisher": "liliangshan",
     "license": "MIT",
     "repository": {
@@ -722,6 +722,10 @@
     "scripts": {
         "vscode:prepublish": "npm run verify:release",
         "verify:release": "npm run compile && node scripts/verify-release.cjs",
+        "check:cloud-sdk": "node scripts/check-cloud-storage-sdk.cjs",
+        "check:cloud-package": "node scripts/check-cloud-storage-package.cjs",
+        "check:cloud-settings": "npm run compile && node scripts/check-cloud-storage-settings.cjs",
+        "bench:cloud-images": "npm run compile && node scripts/bench-cloud-images.cjs",
         "compile": "tsc -p ./",
         "watch": "tsc -watch -p ./",
         "typecheck": "tsc --noEmit -p ./",
@@ -733,7 +737,11 @@
         "typescript": "^5.4.0"
     },
     "dependencies": {
+        "@aws-sdk/client-s3": "3.1189.0",
+        "@aws-sdk/s3-request-presigner": "3.1189.0",
         "@cwasm/webp": "0.1.5",
+        "ali-oss": "6.23.0",
+        "cos-nodejs-sdk-v5": "3.0.0",
         "htmlparser2": "10.0.0",
         "image-size": "2.1.0",
         "jpeg-js": "0.4.4",

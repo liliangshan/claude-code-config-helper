@@ -9,6 +9,7 @@
  */
 import { shutdownRemoteWorkspace } from '../remoteWorkspace/entry';
 import { shutdownImages } from '../imageTools/entry';
+import { shutdownCloudStorage } from '../cloudStorage/entry';
 import { shutdownEditorChat } from '../editorChat/entry';
 import { flushPersistedChatSession, getTokenBudgetServiceRef, setTokenBudgetServiceRef } from '../chatRuntime/chatSession';
 import { Logger } from '../logger';
@@ -60,6 +61,7 @@ export async function closeRouteProcesses(): Promise<void> {
 export async function shutdownExtension(): Promise<void> {
     await (await import('../chatQueue/mainHost')).closeMainQueue().catch(() => Logger.warn('本地任务队列关闭未完成。'));
     await shutdownRemoteWorkspace().catch(() => Logger.warn('Remote workspace shutdown could not finish.'));
+    await shutdownCloudStorage().catch(() => Logger.warn('Cloud image shutdown could not finish.'));
     await shutdownImages().catch(() => Logger.warn('Image task shutdown could not finish.'));
     await shutdownEditorChat().catch(error => Logger.warn(`Editor chat shutdown: ${String(error)}`));
     cancelPendingResend('deactivate');

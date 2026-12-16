@@ -61,16 +61,8 @@ const TOOL_CONTINUE_DELAY_MS = 4_000;
  */
 const IDLE_WATCHDOG_DELAY_MS = 30_000;
 
-/**
- * 连续多少次"模型只回文字、未调用任何工具"后熔断自动续推。
- *
- * 上游模型偶尔会陷入"反复用文字声称已完成、却始终不发 tool_use"的死循环；
- * 此时无论再发多少轮续推都拿不到状态推进，反而让用户看到大量重复的
- * "请继续执行"提示。达到该阈值后调度器会停止自动续推，并通过 VS Code
- * 通知告知用户介入。计数会在任何"实际调用了任务流本地工具"的健康路径
- * 被重置为 0。
- */
-const MAX_CONSECUTIVE_MISSING_TOOL_COUNT = 3;
+/** Shared retry allowance for text-only replies and workflow calls with no actual changes. */
+export const MAX_CONSECUTIVE_MISSING_TOOL_COUNT = 3;
 
 /**
  * 自动续推调度器。
@@ -80,8 +72,8 @@ const MAX_CONSECUTIVE_MISSING_TOOL_COUNT = 3;
  *
  * 支持两种续推场景：
  *
- * - {@link schedule}：上一轮缺失任务流工具调用，重新粘贴 workflow 续推提示词；
- * - {@link scheduleAfterWorkflowTool}：本地执行了 workflow 工具，让模型继续推进任务。
+ * - {@link schedule}：纯文本或无变化回写，限次重试；
+ * - {@link scheduleAfterWorkflowTool}：任务流已创建或状态确实改变，重置重试额度。
  */
 export class AutoContinueScheduler {
     /** 当前等待中的全局定时器句柄。 */
@@ -90,15 +82,18 @@ export class AutoContinueScheduler {
     /** 递增全局版本号，用于识别被取消的旧定时器。 */
     private static version = 0;
 
-    /**
-     * 连续"模型未调用任何工具"的次数。
-     *
-     * 仅由缺失工具路径 {@link schedule} 累加；任何健康路径
-     * （{@link scheduleAfterWorkflowTool} / {@link resetMissingToolCounter}）
-     * 都会清零。达到 {@link MAX_CONSECUTIVE_MISSING_TOOL_COUNT} 时熔断后续
-     * 自动续推。
-     */
+    /** Consecutive no-progress responses in the main chat only. */
     private static consecutiveMissingCount = 0;
+
+    /** A paused workflow has no pending timer, but is not a successful logical run. */
+    public static isPausedForNoProgress(): boolean {
+        return AutoContinueScheduler.consecutiveMissingCount > MAX_CONSECUTIVE_MISSING_TOOL_COUNT;
+    }
+
+    /** Start a fresh retry budget only for a new accepted user turn, never an automatic continuation. */
+    public static beginUserTurn(): void {
+        AutoContinueScheduler.consecutiveMissingCount = 0;
+    }
 
     /** Only a bound submitter may deliver unattended continuations. */
     private static submitter: AutoContinueSubmitter | undefined;
@@ -209,16 +204,13 @@ export class AutoContinueScheduler {
      *
      * 调用前会先取消旧定时器，保证全局同时只有一个定时器。
      *
-     * 此方法是"缺失工具路径"的入口：仅当模型本轮未调用任何工具但 workflow
-     * 仍活跃时由拦截器调用。每次进入都会把 {@link consecutiveMissingCount}
-     * 累加 1；若达到 {@link MAX_CONSECUTIVE_MISSING_TOOL_COUNT} 则触发熔断，
-     * 停止本次以及后续的自动续推，并通过 VS Code 通知告知用户介入。
+     * 纯文本、重复状态和无效回写共用重试额度。超过上限后取消旧定时器，
+     * 同一轮暂停只通知一次，不重新登记看门狗或延迟续推。
      */
     public schedule(): void {
-        if (this.deferForRecovery()) return;
-        AutoContinueScheduler.consecutiveMissingCount += 1;
-        const count = AutoContinueScheduler.consecutiveMissingCount;
-        Logger.info(`[LlsTask][AutoContinue] 缺失工具续推累计第 ${count}/${MAX_CONSECUTIVE_MISSING_TOOL_COUNT} 次`);
+        if (AutoContinueScheduler.isPausedForNoProgress() || this.deferForRecovery()) return;
+        const count = ++AutoContinueScheduler.consecutiveMissingCount;
+        Logger.info(`[LlsTask][AutoContinue] 连续无进展 ${count} 轮`);
         if (count > MAX_CONSECUTIVE_MISSING_TOOL_COUNT) {
             this.tripCircuitBreaker(count);
             return;
@@ -230,8 +222,8 @@ export class AutoContinueScheduler {
      * 调度一次本地任务流工具返回后的自动续推。
      */
     public scheduleAfterWorkflowTool(): void {
+        this.resetMissingToolCounter('任务流已创建或状态已改变');
         if (this.deferForRecovery()) return;
-        this.resetMissingToolCounter('workflow 工具命中');
         this.scheduleAfter(TOOL_CONTINUE_DELAY_MS, '4 秒', 'workflow');
     }
 
@@ -260,7 +252,7 @@ export class AutoContinueScheduler {
      *     (计入熔断,连续无进展最终会熔断,避免任务流卡死又不至于无限自激)。
      */
     public armIdleWatchdog(): void {
-        if (this.deferForRecovery()) return;
+        if (AutoContinueScheduler.isPausedForNoProgress() || this.deferForRecovery()) return;
         if (AutoContinueScheduler.idleWatchdogTimer) {
             clearTimeout(AutoContinueScheduler.idleWatchdogTimer);
         }
@@ -303,7 +295,7 @@ export class AutoContinueScheduler {
      * @param count 触发熔断时的累计缺失次数，用于日志记录。
      */
     private tripCircuitBreaker(count: number): void {
-        this.cancel(`连续 ${count} 次缺失工具调用，熔断自动续推`);
+        this.cancel(`连续 ${count} 轮无进展，熔断自动续推`);
         const texts = this.service.getTexts();
         const message = texts.missingToolCircuitBreaker;
         Logger.warn(`[LlsTask][AutoContinue] 熔断生效：${message}`);

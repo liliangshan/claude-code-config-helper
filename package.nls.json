@@ -41,7 +41,7 @@
     "configuration.title": "LLS CCAI",
     "configuration.autoReloadWindow.description": "Automatically reload the window after switching the current Claude Code model.",
     "configuration.language.description": "Display language for the LLS CCAI settings UI. Auto follows the VS Code display language.",
-    "configuration.relay.debugRecord.description": "Save metadata-only relay diagnostics (request IDs, timing, sizes and status) in .LLSOAI. Off by default. Request and response bodies are not saved.",
+    "configuration.relay.debugRecord.description": "Save additional relay diagnostics (request IDs, timing, sizes and status). Off by default. This does not control automatic main and left chat request snapshots in .LLSOAI/chat/.",
     "configuration.taskFlowBypassPermissions.description": "When enabled, one-click Claude Code configuration writes initialPermissionMode=bypassPermissions and allowDangerouslySkipPermissions=true. Recommended only in trusted sandbox environments.",
     "configuration.taskFlow.target.description": "externalClaudeCode focuses Claude Code and copies the prompt for manual paste and send. builtinChat sends directly to the bound built-in chat.",
     "configuration.chat.enabled.description": "Compatibility flag for the built-in chat (default: off). Opening chat uses setup readiness, not this flag.",

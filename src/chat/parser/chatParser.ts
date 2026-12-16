@@ -10,6 +10,15 @@ import {
     type MarkdownChunkerState
 } from './markdownChunker';
 
+/** User echoes and unrecognized CLI output can be rendered as Markdown too. Keep provenance
+ * process-local: it is not a Webview field or a property supplied by a saved conversation. */
+const displayOnly = new WeakSet<ChatSegment>();
+export function markDisplayOnly(segments: ChatSegment[]): ChatSegment[] {
+    for (const segment of segments) displayOnly.add(segment);
+    return segments;
+}
+export function isDisplayOnly(segment: ChatSegment): boolean { return displayOnly.has(segment); }
+
 /** Chat 解析器状态。 */
 export interface ChatParserState {
     /** Markdown 切块状态。 */

@@ -14,6 +14,32 @@ import { parseRemoteQueueInput, remoteQueueOperation, type RemoteQueueContext, t
 const identity = {workspaceId:'fixture',conversationId:'main',generation:'one'};
 const submissionId = 'remote-submission-fixture';
 
+/** Progress is a private projection; it never writes to the FIFO or revives a cleared workflow. */
+test('workflow reads are bounded, sanitized, independent and require a live projection', async t => {
+    const root = await mkdtemp(join(tmpdir(),'flow-queue-'));
+    const queue = await ChatQueue.open(root,identity,{isCurrent:()=>true,canWrite:()=>true,canDispatchRemote:()=>true});
+    t.after(async()=>{await queue.close(); await rm(root,{recursive:true,force:true});});
+    const version = queue.version;
+    const flow = {version:10, tasks:Array.from({length:160},(_,n)=>({id:'local-only-id',
+        title:'fixture-private-label',description:'描述'.repeat(350),
+        status:n===140?'in_progress' as const:n<140?'completed' as const:'pending' as const}))};
+    const context: RemoteQueueContext = {account:'a'.repeat(64),binding:'b'.repeat(64),editor:'phone',current:()=>true,
+        liveGrant:()=>true,runAfterReply:()=>{},trackEdit:()=>{},endEdit:()=>{},taskFlow:()=>flow};
+    const read=async()=> (await remoteQueueOperation(queue,{op:'read'},context,async()=>assert.fail(),()=>undefined,()=>{})).snapshot!;
+    assert.equal((await read()).taskFlow,undefined);
+    context.desktopSecrets=async()=>{throw Error('fixture failure');};
+    assert.equal((await read()).taskFlow,undefined);
+    context.desktopSecrets=async()=>['fixture-private-label'];
+    const snapshot=await read(), view=snapshot.taskFlow!;
+    assert.equal(snapshot.items.length,0); assert.equal(view.completed,140); assert.equal(view.total,160);
+    assert.ok(view.partial && view.tasks.some(s=>s.position===141 && s.status==='in_progress'));
+    assert.doesNotMatch(JSON.stringify(view),/local-only-id|fixture-private-label/);
+    assert.ok(Buffer.byteLength(JSON.stringify(view))<=48*1024);
+    context.desktopSecrets=async()=>{context.taskFlow=()=>undefined;return [];};
+    assert.equal((await read()).taskFlow,undefined);
+    assert.equal(queue.version,version);
+});
+
 /** Clear test data only after the last isolated owner has released its lock. */
 test('remote edits and submissions share one durable FIFO with desktop and survive reconnect', async t => {
     const root = await mkdtemp(join(tmpdir(),'remote-queue-'));
@@ -81,6 +107,55 @@ test('remote edits and submissions share one durable FIFO with desktop and survi
     assert.deepEqual(batch.items.map(i=>[i.itemId,i.sequence]),[[next.itemId,1]]);
     assert.deepEqual(queue.snapshot().items.map(i=>i.sequence),[1,2,3,4]);
     assert.equal((await apply({op:'lookup',submissionId},second)).receipt?.state,'succeeded');
+});
+
+/** Desktop snapshots can keep a completed row without making it a remote command or result. */
+test('T07: phone and Web read the live FIFO only; desktop batch fields and result lookup remain private',async t=>{
+    const root=await mkdtemp(join(tmpdir(),'desktop-results-'));
+    const binding='b'.repeat(64);
+    const q=await ChatQueue.open(root,identity,{isCurrent:()=>true,canWrite:()=>true,desktopBinding:()=>binding,
+        captureHistory:()=>({write:async()=>{},area:'main',rootKey:'c'.repeat(64)})});
+    t.after(async()=>{await q.close();await rm(root,{recursive:true,force:true});});
+    const a=(await q.submit('a','finished desktop task')).dispatch!;
+    await q.write(a,()=>({runId:a.executionId}));
+    q.trackAssistant(a.executionId,{id:'final',role:'assistant',createdAt:1,segments:[{kind:'text',text:'desktop-only answer'}]});
+    const b=(await q.submit('b','waiting task')).receipt;
+    await q.finish(a,'succeeded',a.executionId);
+    const desktop=desktopQueueView(q.snapshot());
+    assert.equal(desktop.batch?.rows[0].resultPreview,'desktop-only answer');
+    assert.equal(desktop.batch?.rows[0].canReadDetail,true);
+    assert.deepEqual(desktop.batch?.rows.map(r=>r.number),[1,2]);
+    assert.deepEqual(desktop.items.map(i=>[i.itemId,i.sequence]),[[b.itemId,1]]);
+    const proof=q.snapshot().displayBatch!.rows[0].detailRef!.integrity!;
+    assert.ok(proof.version===1 && proof.sha256.length===64);
+    assert.doesNotMatch(JSON.stringify(desktop),/detailRef|executionId|rootKey|completedAt|integrity|detailIndex|sha256/);
+    assert.ok(!JSON.stringify(desktop).includes(proof.sha256));
+    for (const editor of ['phone','web']) {
+        const c:RemoteQueueContext={account:'a'.repeat(64),binding,editor,current:()=>true,liveGrant:()=>true,
+            unified:true,desktopSecrets:async()=>[],runAfterReply(){},trackEdit(){},endEdit(){}};
+        const {snapshot}=await remoteQueueOperation(q,{op:'read',queueId:q.id},c,async()=>assert.fail(),()=>undefined,()=>{});
+        assert.deepEqual(snapshot?.items.map(i=>[i.itemId,i.sequence]),[[b.itemId,1]]);
+        assert.ok(!JSON.stringify(snapshot).includes(proof.sha256));
+        assert.doesNotMatch(JSON.stringify(snapshot),/"batch"|displayBatch|detailRef|detailIndex|integrity|sha256|rootKey|resultPreview|canReadDetail|desktop-only answer|finished desktop task/);
+    }
+    assert.throws(()=>parseRemoteQueueInput({op:'result',queueId:q.id,batchId:a.itemId,itemId:a.itemId}));
+    assert.equal(q.version,desktop.version);
+    const second=await q.claim();assert.ok(second);
+    await q.write(second,()=>({runId:second.executionId}));
+    q.trackAssistant(second.executionId,{id:'second',role:'assistant',createdAt:2,segments:[{kind:'text',text:'other desktop answer'}]});
+    await q.finish(second,'succeeded',second.executionId);
+    const idle=desktopQueueView(q.snapshot());
+    assert.equal(idle.batch?.completed,2);
+    assert.deepEqual(idle.batch?.rows.map(r=>r.resultPreview),['desktop-only answer','other desktop answer']);
+    for(const editor of ['phone','web']) {
+        const context:RemoteQueueContext={account:'a'.repeat(64),binding,editor,current:()=>true,liveGrant:()=>true,
+            unified:true,desktopSecrets:async()=>[],runAfterReply(){},trackEdit(){},endEdit(){}};
+        const read=await remoteQueueOperation(q,{op:'read',queueId:q.id},context,async()=>assert.fail(),()=>undefined,()=>{});
+        assert.deepEqual(read.snapshot?.items,[]);
+        assert.ok(!JSON.stringify(read).includes(proof.sha256));
+        assert.doesNotMatch(JSON.stringify(read),/displayBatch|"batch"|detailRef|detailIndex|integrity|sha256|rootKey|previewTruncated|resultPreview|canReadDetail|desktop.*answer|finished desktop task|waiting task/);
+    }
+    assert.equal(q.version,idle.version);assert.equal(await q.claim(),undefined);
 });
 
 /** A retained failure stays actionable but never consumes position one ahead of new work. */

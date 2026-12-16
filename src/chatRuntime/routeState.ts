@@ -145,7 +145,6 @@ export function setRelayRouteBusy(route: ChatRoute, busy: boolean, requestId: st
     if (busy) state.relayRequests.add(requestId); else state.relayRequests.delete(requestId);
     state.relayActiveCount = state.relayRequests.size;
     state.busy = state.relayActiveCount > 0;
-    Logger.info(`Chat CLI 执行状态(${route})：${state.busy ? '执行中' : '空闲'}，active=${state.relayActiveCount}`);
     publishComposerRunning(route);
     return true;
 }

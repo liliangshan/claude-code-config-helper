@@ -2,13 +2,18 @@
 import { createHash } from 'node:crypto';
 import type { ChatQueue } from './queue';
 import type { Dispatch, Outcome, PauseReason, QueueItem, RemoteQueueOwner, SubmissionReceipt } from './model';
+import { resultRows } from './remoteResults';
 import { pendingQueueItems, requiresDirectQueueSend } from './protocol';
 import type { QueueJPEG } from './attachments';
 import { safeToolResult, clipToolText } from '../remoteWorkspace/toolResult';
+import { projectTaskFlow, type LiveTaskFlow, type TaskFlowView } from '../remoteWorkspace/taskFlow';
 
 export type RemoteQueueImage = {ref:string} | {resourceId:string};
 
-export type RemoteQueueOperation = 'read'|'models'|'setModel'|'submit'|'lookup'|'begin'|'save'|'cancel'|'remove'|'pause'|'resume'|'stop'|'stopItem'|'reviewStop'|'reviewResume'|'preview';
+export type RemoteQueueOperation = 'read'|'results'|'resultDetail'|'recentResults'|'recentDetail'|'models'|'setModel'|'submit'|'lookup'|'begin'|'save'|'cancel'|'remove'|'pause'|'resume'|'stop'|'stopItem'|'reviewStop'|'reviewResume'|'preview';
+export function isResultRead(op:RemoteQueueOperation):op is 'results'|'resultDetail'|'recentResults'|'recentDetail' {
+    return op==='results' || op==='resultDetail' || op==='recentResults' || op==='recentDetail';
+}
 /** Review is an explicit decision on an unknown receipt, never a generic stop or resume. */
 function reviewing(op:RemoteQueueOperation): boolean { return op === 'reviewStop' || op === 'reviewResume'; }
 export interface RemoteQueueInput {
@@ -19,6 +24,8 @@ export interface RemoteQueueInput {
 export interface RemoteQueueContext {
     /** Present only for a negotiated, trusted directory. Model lists are fetched explicitly, not broadcast. */
     models?: import('../remoteWorkspace/modelPicker').RemoteModelPicker;
+    /** Only provided by the current trusted directory owner; never read from the viewer's input. */
+    taskFlow?(): LiveTaskFlow | undefined;
     /** Negotiated status acknowledgement; the phone's socket never owns the durable grant. */
     unified?:boolean;
     account: string; binding: string; editor: string; current(): boolean; liveGrant(): boolean;
@@ -27,6 +34,9 @@ export interface RemoteQueueContext {
     /** Acquire a short local editing lease; disconnection releases it earlier. */
     trackEdit(detach: () => Promise<void>): void;
     endEdit(): void;
+    /** Negotiated by the controller, restricted to the current directory grant. */
+    resultsAllowed?():boolean;
+    recentResults?:boolean;
     /** Host-owned input for desktop redaction, never accepted from a client or persisted in the queue. */
     desktopSecrets?(): Promise<string[]>;
     sendPreview?(bytes:Buffer):Promise<void>;
@@ -43,6 +53,12 @@ export function parseRemoteQueueInput(v: unknown): RemoteQueueInput {
     const r = v as RemoteQueueInput;
     const id = (x: unknown) => typeof x === 'string' && opaque.test(x);
     const version = (x: unknown) => Number.isSafeInteger(x) && Number(x) >= 0;
+    if (isResultRead(r.op)) {
+        const needsItem=r.op==='resultDetail' || r.op==='recentDetail';
+        if (typeof r.queueId !== 'string' || !/^[0-9a-f]{64}$/.test(r.queueId) || Object.keys(v).some(k=>!['op','queueId','itemId'].includes(k))
+            || (r.op==='recentResults' && 'itemId' in r) || ((needsItem || 'itemId' in r) && !id(r.itemId))) throw Error('INVALID_REQUEST');
+        return r;
+    }
     const review = reviewing(r.op);
     if (r.op === 'models' || r.op === 'setModel') {
         const validKey = (s:unknown) => typeof s==='string' && /^[a-f0-9]{64}$/.test(s);
@@ -100,10 +116,12 @@ type RemoteQueueRow = Pick<QueueItem,'itemId'|'revision'|'sequence'|'state'|'tex
 };
 
 /** Dispatch is consumed by the runtime before the reply is forwarded. Desktop text is only returned on begin. */
-type RemoteQueueResult = {
+export type RemoteQueueResult = {
+    results?:{items:Array<ReturnType<typeof resultRows>[number] & {summary?:string}>;more:boolean};
+    resultDetail?:{itemId:string;text:string;truncated:boolean;task?:string};
     dispatch?:Dispatch;
     receipt?:(Omit<SubmissionReceipt,'duplicate'> & {duplicate?:boolean; draftRevision?:number; state?:QueueItem['state']}) | null;
-    snapshot?:{queueId:string; version:number; paused:PauseReason|null; items:RemoteQueueRow[]; waitingCount:number; truncated:boolean; runId?:string; canControl:boolean; canStop:boolean; modelsAvailable?:boolean; currentModelLabel?:string};
+    snapshot?:{queueId:string; version:number; paused:PauseReason|null; items:RemoteQueueRow[]; waitingCount:number; resultCount?:number; resultSet?:string; recentResultsAvailable?:boolean; truncated:boolean; runId?:string; canControl:boolean; canStop:boolean; modelsAvailable?:boolean; currentModelLabel?:string; taskFlow?:TaskFlowView};
     models?:import('../remoteWorkspace/modelPicker').ModelList;
     appliedModelKey?:string;
     itemRevision?:number;
@@ -115,6 +133,8 @@ export async function remoteQueueOperation(q: ChatQueue, r: RemoteQueueInput, c:
     stop: (current: () => boolean) => Promise<void>, runId: () => string | undefined, publish: () => void,
     idle?: { outcome:(executionId:string)=>Outcome|undefined; release:()=>void }):Promise<RemoteQueueResult> {
     if (!c.current() || (r.op !== 'read' && q.snapshot().queueId !== r.queueId)) throw Error('STALE_TARGET');
+    // Read-only results use the already-bound host path, never the edit or dispatch path below.
+    if (isResultRead(r.op)) throw Error('INVALID_REQUEST');
     if (r.op === 'models' || r.op === 'setModel') {
         const picker=c.models;
         if (!picker) throw Error('STALE_TARGET');
@@ -168,12 +188,17 @@ export async function remoteQueueOperation(q: ChatQueue, r: RemoteQueueInput, c:
             const waitingCount = pending.filter(i => i.state === 'waiting' || i.state === 'editing').length;
             const ordered = pending.concat(failed.slice(-4));
             const visible = ordered.slice(0,12);
-            // Acquire redaction inputs once, only for a visible desktop row. Never send unfiltered text on failure.
-            const secrets = c.desktopSecrets && visible.some(i => q.sharedDesktop(i,c.binding))
+            // Fetch redaction inputs once for this viewer, including an otherwise empty queue with a workflow.
+            const secrets = c.desktopSecrets && (c.taskFlow?.() || visible.some(i => q.sharedDesktop(i,c.binding)))
                 ? await c.desktopSecrets().catch(() => undefined) : undefined;
-            // The current model is display-only. Never make an unavailable label block a queue read.
+            // Re-read the workflow after async work so a clear or a lost directory grant cannot leak stale steps.
             const currentModelLabel = await c.models?.currentLabel(secrets).catch(()=>'');
             if (!c.current()) throw Error('STALE_TARGET');
+            let taskFlow: TaskFlowView | undefined;
+            if (secrets && c.taskFlow) {
+                try { taskFlow = projectTaskFlow(c.taskFlow(), secrets); }
+                catch { /* Never forward raw step content if redaction fails. Keep queue operations available. */ }
+            }
             const items: RemoteQueueRow[] = [];
             let bytes = 0;
             for (const i of visible) {
@@ -202,7 +227,11 @@ export async function remoteQueueOperation(q: ChatQueue, r: RemoteQueueInput, c:
                 items.push(item);
             }
             const active=s.items.find(i=>i.itemId===s.activeItemId);
+            const results = resultRows(q,s,c);
             return {snapshot:{canControl:q.controls(s,c.binding),canStop:!active || q.manageable(active,c.binding),queueId:s.queueId,version:s.queueVersion,paused:s.pausedReason,items,waitingCount,truncated:pending.length + failed.length > items.length,runId:runId() || undefined,
+                ...(c.recentResults && c.resultsAllowed?.() && c.desktopSecrets ? {recentResultsAvailable:true} : {}),
+                ...(results.length ? {resultCount:results.length, resultSet:results[results.length-1].itemId} : {}),
+                ...(taskFlow ? {taskFlow} : {}),
                 ...(c.models ? {modelsAvailable:true,currentModelLabel} : {})}};
         }
         if (r.op === 'reviewStop' || r.op === 'reviewResume') {

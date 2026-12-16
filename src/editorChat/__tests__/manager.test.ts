@@ -25,6 +25,9 @@ test('plus reopens UUIDs in order without a picker, creates only after all are o
         const id = randomUUID(); return { id, occupied: false, conversation: { version: 1, conversationId: id, cwd, title: `Task ${createdAt}`, createdAt, updatedAt: createdAt, revision: 0, settings, messages: [], lastRunState: 'closed' } };
     }) as import('../store').EditorHistoryEntry[];
     t.mock.method(EditorConversationStore, 'list', async () => entries);
+    t.mock.method(EditorConversationStore.prototype, 'load', async function (this: InstanceType<typeof EditorConversationStore>) {
+        return entries.find(entry => entry.id === this.id)!.conversation!;
+    });
     t.mock.method(ChatCliConfigService.prototype, 'getConfig', () => ({ cliPath: '/synthetic/cli' } as any));
     const manager = new EditorChatManager({} as never, { getResolvedUiLanguage: () => 'zh-cn' } as never);
     const internal = manager as any; const opened: string[] = []; let focused = 0;

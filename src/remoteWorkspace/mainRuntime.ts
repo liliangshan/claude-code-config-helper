@@ -91,6 +91,8 @@ export const mainRemoteRuntime: RemoteRuntime = {
   /** Resolve the queue at call time; main queue and runtime depend on each other. */
   remoteQueuePending() { return mainQueueHasPending(); },
   remoteQueueVersion() { return mainQueueVersion(); },
+  /** Never surface a first-folder workflow in a different main-chat root. */
+  remoteTaskFlow() { return getLlsTaskService()?.taskProgress(mainRemoteWorkspaceRoot()); },
   boundQueue() { return boundMainQueue(); },
   receiveRemoteQueue(intent, context) { return receiveMainRemoteQueue(intent, context); },
   /** Surface the interval before the local composer receives a generation token. */
@@ -207,7 +209,8 @@ export function observeMainRemoteEvent(event: ParsedCliEvent, exactTurn = false)
   if (event.type === 'error') localRunFailed = true;
   if ((event.type === 'segments' || event.type === 'done') && event.turnFinished) {
     localRunFinished = true;
-    localRunFailed ||= event.turnResult?.isError === true;
+    // A completed CLI response can still leave a logical workflow paused, not successful.
+    localRunFailed ||= event.turnResult?.isError === true || AutoContinueScheduler.isPausedForNoProgress();
     localRunCancelled ||= chatCliCancelState.requested;
     bindMainOutputCommand();
     notifyRemoteChange();
@@ -226,7 +229,9 @@ export function observeMainRemoteEvent(event: ParsedCliEvent, exactTurn = false)
   if (event.type === "error") state.failed = true;
   if ((event.type === "done" || event.type === "segments") && event.turnFinished) {
     mainRemoteToken.verified = exactTurn && outputOwner === state.commandId && event.turnResult?.isError === false && !event.turnResult.subtype?.startsWith('error');
-    state.finished = true; state.failed ||= event.turnResult?.isError === true; state.cancelled ||= chatCliCancelState.requested;
+    state.finished = true;
+    state.failed ||= event.turnResult?.isError === true || AutoContinueScheduler.isPausedForNoProgress();
+    state.cancelled ||= chatCliCancelState.requested;
     notifyRemoteChange();
   }
 }

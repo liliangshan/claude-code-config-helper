@@ -4,6 +4,7 @@ import { constants } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type { ChatComposerAttachment } from '../chat/protocol';
+import { witnessAttachment } from '../cloudStorage/sourcePaths';
 
 /** Resource identifiers are issued by the host; the only paths on disk are derived from these IDs. */
 const resourceId = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}(?:\.[a-z\d_-]{1,32})?$/;
@@ -64,6 +65,8 @@ export async function syncQueueDirectory(dir: string): Promise<void> {
 
 /** A per-generation resource store. Its caller serializes all operations under the queue writer lease. */
 export class QueueAttachmentStore {
+    /** Only the host that actually observed the source may associate a frozen image with it. */
+    private readonly origins=new Map<string,{physical:string;sha256:string}>();
     /** Keep each queue generation isolated, even when working on the same project. */
     public constructor(private readonly dir: string) {}
 
@@ -90,6 +93,7 @@ export class QueueAttachmentStore {
         const dest = path.join(this.dir, id);
         const out = await fs.open(dest, 'wx', 0o600);
         const hash = createHash('sha256');
+        let physicalImage: string | undefined;
         let size = 0;
         try {
             if (selection) {
@@ -98,6 +102,7 @@ export class QueueAttachmentStore {
                 hash.update(bytes); size = bytes.length;
             } else {
                 const source = await fs.realpath(a.path);
+                if (/^\.(png|jpe?g|webp|gif)$/i.test(extension) && path.normalize(a.path) === source) physicalImage = source;
                 const input = await fs.open(source, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
                 try {
                     const before = await input.stat({bigint:true});
@@ -118,6 +123,7 @@ export class QueueAttachmentStore {
         } finally { await out.close(); }
         const result: QueueAttachment = {id,name,size,sha256:hash.digest('hex')};
         if (selection) result.sourcePath = a.path;
+        if (physicalImage) this.origins.set(id,{physical:physicalImage,sha256:result.sha256});
         for (const k of selectionKeys) if (a[k] !== undefined) result[k] = a[k];
         return result;
     }
@@ -165,7 +171,7 @@ export class QueueAttachmentStore {
         if (!isQueueAttachment(a)) throw new QueueAttachmentError();
         const file = path.join(this.dir, a.id);
         const entry = await fs.lstat(file, {bigint:true});
-        if (!entry.isFile() || entry.size !== BigInt(a.size)) throw new QueueAttachmentError();
+        if (!entry.isFile() || entry.nlink !== 1n || entry.size !== BigInt(a.size)) throw new QueueAttachmentError();
         const handle = await fs.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
         try {
             const start = await handle.stat({bigint:true});
@@ -180,7 +186,9 @@ export class QueueAttachmentStore {
                 hash.update(buffer.subarray(0, bytesRead)); offset += bytesRead;
             }
             const end = await handle.stat({bigint:true});
-            if (end.size !== start.size || end.mtimeNs !== start.mtimeNs || end.ctimeNs !== start.ctimeNs
+            const published=await fs.lstat(file,{bigint:true});
+            if (published.dev!==end.dev || published.ino!==end.ino || published.nlink!==1n || !published.isFile() ||
+                end.size !== start.size || end.mtimeNs !== start.mtimeNs || end.ctimeNs !== start.ctimeNs
                 || hash.digest('hex') !== a.sha256) throw new QueueAttachmentError();
         } finally { await handle.close(); }
         return file;
@@ -194,6 +202,8 @@ export class QueueAttachmentStore {
             const result: ChatComposerAttachment[] = [];
             for (const a of attachments) {
                 const local: ChatComposerAttachment = {path:await this.verify(a),name:a.name};
+                const origin = this.origins.get(a.id);
+                if (origin && origin.sha256 === a.sha256) witnessAttachment(local, origin.physical, origin.sha256);
                 if (a.sourcePath === undefined) for (const k of selectionKeys) if (a[k] !== undefined) local[k] = a[k];
                 result.push(local);
             }
@@ -203,6 +213,7 @@ export class QueueAttachmentStore {
 
     /** Sweep only writer-owned resources, after the checkpoint no longer references them. */
     public async collect(retained: ReadonlySet<string>): Promise<void> {
+        for (const id of this.origins.keys()) if (!retained.has(id)) this.origins.delete(id);
         try { await this.ensureDirectory(); }
         catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
         for (const entry of await fs.readdir(this.dir, {withFileTypes:true})) {

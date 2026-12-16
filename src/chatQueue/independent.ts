@@ -1,18 +1,25 @@
 /** @file One local task dispatcher per independent runtime, shared by all its presentations. */
-import type { ChatComposerAttachment } from '../chat/protocol';
+import { cliOutcome, type ReplyProof } from '../chat/cli/replyEvidence';
+import type { CliTurnResult } from '../chat/cli/cliAdapter';
+import type { ChatComposerAttachment, ChatMessage } from '../chat/protocol';
 import { ChatQueue, type Completion } from './queue';
 import type { Dispatch, Outcome, QueueIdentity } from './model';
 import { queueKey } from './model';
-import { QueuePreparationError, queueMessage, desktopQueueView, requiresDirectQueueSend, type QueueMessage, type QueueRequest, type QueueView } from './protocol';
+import { QueuePreparationError, queueMessage, desktopQueueView, modelResponseUpdate, requiresDirectQueueSend, type QueueMessage, type QueueRequest, type QueueView } from './protocol';
 import { handleQueueAttachment } from './desktopAttachments';
 import { QueueAttachmentError } from './attachments';
-import { remoteQueueOperation, type RemoteQueueInput, type RemoteQueueContext } from './remote';
+import { isResultRead, remoteQueueOperation, type RemoteQueueInput, type RemoteQueueContext } from './remote';
 import { notifyRemoteChange, type RemoteRuntime } from '../remoteWorkspace/registry';
+import { DesktopSubmissions, observeSubmission, submissionReceipt } from './submissions';
+import type { CliWriteObserver } from '../chat/cli/types';
 import { QueueLink } from './link';
+import { captureHistory, historyPage, readQueueResult, replyQueueResult } from './historyHost';
+import { readRemoteResults } from './remoteResults';
 
 interface Hooks {
     runtime:RemoteRuntime;
     finalReply():string;
+    historyArea(): 'parallel' | 'editor';
     /** Current workspace-private directory and host-owned conversation generation. */
     location(): {root:string; id:QueueIdentity} | undefined;
     /** Capture only the explicitly registered directory for this independent conversation. */
@@ -25,7 +32,7 @@ interface Hooks {
     ready(ownWrite:boolean):boolean;
     /** An explicit stop in progress is a temporary write gate, not an untracked predecessor. */
     stopping():boolean;
-    send(grant:Dispatch,text:string,attachments?:ChatComposerAttachment[]):Promise<void>;
+    send(grant:Dispatch,text:string,attachments?:ChatComposerAttachment[],observe?:CliWriteObserver):Promise<void>;
     publish(snapshot:QueueView, editorFor:(item:string)=>string|undefined):void;
     reply(view:string,message:QueueMessage|{type:'toast';level:'warn';text:string}):void;
 }
@@ -33,6 +40,7 @@ interface Slot { key:string; q:ChatQueue; link:QueueLink }
 
 /** Never schedules from a Webview. One writer lease and one physical invocation for a claimed revision. */
 export class IndependentQueue {
+    private readonly submissions=new DesktopSubmissions();
     private slot?:Slot;
     private opening?:Promise<Slot>;
     private generation=0;
@@ -47,7 +55,7 @@ export class IndependentQueue {
     /** Opaque process-local reservation used to arbitrate parallel remote/desktop inputs. */
     get execution():Dispatch|undefined {return this.active?.grant;}
     /** Compare against the current runtime generation, never an incoming Webview path. */
-    private current(s:Slot):boolean { const l=this.hooks.location(); return !this.closed&&!this.fenced&&this.slot===s&&!!l&&queueKey(l.id)===s.key; }
+    private current(s:Slot):boolean { const l=this.hooks.location(); return !this.closed&&this.slot===s&&!!l&&queueKey(l.id)===s.key; }
     /** Open only after checking identity and acquiring disk ownership. A second window cannot take it over. */
     private async open():Promise<Slot> {
         if(this.closed||this.fenced) throw Error('会话正在切换，草稿已保留。');
@@ -62,10 +70,12 @@ export class IndependentQueue {
             const link=new QueueLink(this.hooks.runtime);
             const q=await ChatQueue.open(l.root,l.id,{isCurrent:()=>this.current(s),canWrite:()=>this.hooks.ready(this.atWrite),
                 // Reviewing a recovered checkpoint must not displace an in-memory dispatch or a pending write.
+                admissionBlocked:()=>this.fenced>0,
                 stopping:this.hooks.stopping,
                 canReview:()=>!this.active && !this.atWrite,
                 predecessor:this.hooks.predecessor, changed:()=>{if(this.current(s)){this.publish(s);this.wake();}},
                 desktopBinding:this.hooks.desktopBinding,
+                captureHistory:()=>captureHistory(this.hooks.runtime.data.cwd, this.hooks.historyArea()),
                 canDispatchRemote:link.allowed,confirmRemote:link.confirm,committed:link.committed,finalReply:this.hooks.finalReply});
             s={key,q,link}; this.slot=s;
             if(epoch!==this.generation||!this.current(s)){await this.release();throw Error('会话已改变');} return s;
@@ -84,13 +94,21 @@ export class IndependentQueue {
     private publish(s:Slot):void {
         if(!this.current(s))return;
         const v=s.q.snapshot();
-        this.hooks.publish(desktopQueueView(v,this.idle(s).outcome),item=>v.items.find(i=>i.itemId===item)?.editor);
+        const editors=new Map(v.items.filter(i=>i.state==='editing').map(i=>[i.itemId,i.editor]));
+        this.hooks.publish(desktopQueueView(v,this.idle(s).outcome,this.active?.grant),item=>editors.get(item));
         notifyRemoteChange();
     }
     /** Route an authenticated remote operation through the existing independent dispatcher. */
     async receiveRemote(r:RemoteQueueInput,c:RemoteQueueContext,stop:(current:()=>boolean)=>Promise<void>,runId:()=>string) {
+        if (isResultRead(r.op)) {
+            const slot=this.slot, generation=this.generation;
+            const current=()=>!!slot && !this.fenced && this.generation===generation && this.current(slot) && c.current();
+            if (!slot || !current()) throw Error('STALE_TARGET');
+            return readRemoteResults(slot.q,r,{...c,current},(target,valid)=>
+                readQueueResult(slot.q,target,()=>this.hooks.runtime.data.cwd,valid));
+        }
         const s=await this.open();
-        if(!this.current(s)||!c.current())throw Error('STALE_TARGET');
+        if(this.fenced||!this.current(s)||!c.current())throw Error('STALE_TARGET');
         s.link.observe(c);
         const {dispatch,...response}=await remoteQueueOperation(s.q,r,c,stop,runId,()=>this.publish(s),this.idle(s));
         c.runAfterReply(()=>{if(dispatch)void this.deliver(s,dispatch).catch(()=>{});else this.wake();});
@@ -99,21 +117,59 @@ export class IndependentQueue {
     /** Restore pending receipts for this exact independent generation without showing its editor. */
     async boundQueue():Promise<ChatQueue>{return (await this.open()).q;}
     /** A paused or editing queue still owns its position ahead of legacy direct sends. */
-    hasPending():boolean {return !!this.slot && this.current(this.slot) && this.slot.q.hasWork();}
+    hasPending():boolean {return this.fenced>0 || (!!this.slot && this.current(this.slot) && this.slot.q.hasWork());}
+    /** Reject delayed draft updates from an earlier queue without opening storage. */
+    matches(id:string):boolean {return !this.fenced && !!this.slot && this.slot.key===id && this.current(this.slot);}
     /** Return the version of this conversation's live private queue without loading a history. */
     get version():number|undefined {return this.slot && this.current(this.slot) ? this.slot.q.version : undefined;}
     /** Handle only this runtime's view intent. Receipts go back to their own view, snapshots to all attached views. */
     async receive(m:QueueRequest,view:string,live:()=>boolean):Promise<void> {
-        const receipt=(accepted:boolean,kind:'saved'|'written')=>{if(live()&&m.type==='queue/submit')this.hooks.reply(view,{type:'queue/receipt',queueId:m.queueId,submissionId:m.submissionId,draftRevision:m.draftRevision,accepted,kind});};
+        if (this.fenced && m.type === 'queue/read') return; // outermost release refreshes all presentations
+        if (m.type === 'queue/result') {
+            const slot = this.slot, generation = this.generation;
+            const current = () => view !== '*' && live() && !this.closed && !this.fenced && generation === this.generation
+                && slot === this.slot && (!slot || this.current(slot));
+            return replyQueueResult(m, slot?.q, () => this.hooks.runtime.data.cwd, current,
+                message => this.hooks.reply(view,message));
+        }
+        if (m.type === 'queue/history') {
+            if (!live() || this.closed) return;
+            return historyPage(m, () => this.hooks.runtime.data.cwd, message => {
+                if (live() && !this.closed) this.hooks.reply(view, message);
+            });
+        }
+        const area=view.startsWith('left:')?'left':'editor';
+        const owner=this.slot, epoch=this.generation;
+        const current=()=>view!=='*' && live() && !this.closed && !this.fenced && epoch===this.generation
+            && owner===this.slot && !!owner && this.current(owner);
+        if(m.type==='queue/submissionStatus'){
+            return this.submissions.lookup(m,area,view,owner?.q,current,
+                ()=>!this.active && !this.atWrite && !this.pumping && this.hooks.ready(false),
+                state=>this.hooks.reply(view,state));
+        }
+        const record=m.type==='queue/submit' && view!=='*' && live() ? this.submissions.begin(m,area,view) : undefined;
+        let admitted=false;
+        const receipt=()=>{
+            if(!record || m.type!=='queue/submit' || !live() || this.closed || epoch!==this.generation || (owner && owner!==this.slot))return;
+            const reply=submissionReceipt(m,record.entry);
+            if(reply)this.hooks.reply(view,reply);
+        };
+        if(m.type==='queue/submit'){
+            if(!record)return;
+            if(record.duplicate){receipt();return;}
+        }
         try{
-            const s=await this.open();if(!live()||!this.current(s)||(m.type!=='queue/read'&&m.queueId!==s.key))throw Error('原会话已改变，草稿已保留。');
+            const s=await this.open();if(this.fenced||!live()||!this.current(s)||(m.type!=='queue/read'&&m.queueId!==s.key))throw Error('原会话已改变，草稿已保留。');
             if(m.type==='queue/submit'){
-                if(typeof m.text!=='string'||!Number.isSafeInteger(m.draftRevision)||(m.attachments!==undefined&&!Array.isArray(m.attachments)))throw Error('提交内容无效');
-                const directOnly=requiresDirectQueueSend(m);
-                const {dispatch}=await s.q.submit(m.submissionId,m.text,directOnly,directOnly?[]:m.attachments);
-                if(!directOnly)receipt(true,'saved');this.publish(s);
-                if(dispatch){const written=await this.deliver(s,dispatch,directOnly?m.attachments:undefined);if(directOnly)receipt(written,'written');}
-                else if(directOnly)receipt(false,'written');
+                const entry=record!.entry,directOnly=entry.direct;
+                admitted=true;
+                const {dispatch}=await s.q.submit(m.submissionId,m.text,directOnly,directOnly?[]:m.attachments,undefined,current,entry.owner);
+                if(!directOnly){this.submissions.settle(entry,'saved');receipt();}
+                this.publish(s);
+                if(dispatch){
+                    const ok=await this.deliver(s,dispatch,directOnly?m.attachments:undefined,directOnly?observeSubmission(entry):undefined);
+                    if(directOnly){this.submissions.finishDirect(entry,ok);receipt();}
+                }else if(directOnly){this.submissions.settle(entry,'unknown');receipt();}
             }else if(m.type==='queue/edit'){
                 if(m.action==='save'&&typeof m.text==='string'&&requiresDirectQueueSend({text:m.text}))throw Error('斜杠命令只能在会话空闲时直接发送。');
                 await s.q.edit(m.action,m.itemId,m.revision,view,m.text,m.attachments);
@@ -131,19 +187,25 @@ export class IndependentQueue {
                 if(m.type==='queue/pause')await s.q.pause('manual',{version:m.version,current:live});else await s.q.resume(m.version,m.acknowledgeUnknown);
             }
             this.publish(s);this.wake();
-        }catch(error){receipt(false,'saved');if(!live())return;
+        }catch(error){
+            if(m.type==='queue/submit' && record && record.entry.state==='processing'){
+                if(!admitted && (this.fenced || (owner && owner.key!==m.queueId)))this.submissions.settle(record.entry,'rejected');
+                else await this.submissions.failed(record.entry,owner?.q,m.submissionId,current);
+                receipt();
+            }
+            if(!live() || this.closed || epoch!==this.generation)return;
             if(m.type==='queue/read')this.hooks.reply(view,{type:'queue/snapshot',snapshot:null});
             this.hooks.reply(view,{type:'toast',level:'warn',text:error instanceof Error && !('code' in error)?queueMessage(error.message):'队列不可写，请核对其他窗口；草稿已保留。'});
         }
     }
     /** Reserve the original runtime before any async preparation; pre-write failure and ambiguity are distinct. */
-    private async deliver(s:Slot,grant:Dispatch,attachments?:ChatComposerAttachment[]):Promise<boolean>{
-        if(!this.current(s))return false;
+    private async deliver(s:Slot,grant:Dispatch,attachments?:ChatComposerAttachment[],observe?:CliWriteObserver):Promise<boolean>{
+        if(!this.current(s) || !s.q.ownsClaim(grant))return false;
         const a={slot:s,grant,invoked:false};this.active=a;
         try {
             const saved = grant.attachments?.length ? await s.q.resolveDispatch(grant,true) : attachments;
             if (!this.current(s) || this.active !== a) return false;
-            await this.hooks.send(grant,grant.text,saved);
+            await this.hooks.send(grant,grant.text,saved,observe);
             if (!a.invoked) throw Error('任务未写入 CLI');
             return true;
         } catch (error) {
@@ -169,6 +231,28 @@ export class IndependentQueue {
             if(!ok)throw Error('队列已暂停');}finally{this.atWrite=false;}
         await pipe;this.publish(a.slot);
     }
+    /** Bind only this runtime's actual write, not a message selected by a presentation. */
+    /** Only the live grant may update its desktop clock; never publish or wake the queue here. */
+    modelResponse(grant:Dispatch, at:number):void {
+        const active=this.active;
+        if (active?.grant !== grant || !active.invoked || this.fenced || this.closed || active.slot !== this.slot) return;
+        const update=modelResponseUpdate(grant,at);
+        if (update && this.current(active.slot)) this.hooks.reply('*',update);
+    }
+    trackAssistant(grant: Dispatch, message: ChatMessage, turn:symbol): void {
+        const active = this.active;
+        if (active?.grant === grant && active.invoked) active.slot.q.trackAssistant(grant.executionId, message, turn);
+    }
+    observeReply(grant:Dispatch,message:ChatMessage,turn:symbol,outcome:Outcome,proof?:ReplyProof):void {
+        const a = this.active;
+        if (a?.grant === grant && a.invoked && this.current(a.slot)) a.slot.q.observeReply(grant.executionId,message,turn,outcome,proof);
+    }
+    /** A late receipt can resolve an unknown in the original slot, never open a slot or dispatch. */
+    async lateResult(result:CliTurnResult, segments:ChatMessage['segments'], current:(owner:ChatMessage)=>boolean):Promise<void> {
+        const s=this.slot, status=cliOutcome(result);
+        if (!s || !result.reply || status==='unknown' || this.fenced || this.active || !this.current(s)) return;
+        if (await s.q.lateResult(result.reply,status,segments,owner=>!this.active && !this.fenced && this.current(s) && current(owner))) this.publish(s);
+    }
     /** A captured logical execution, not the mutable current task, is required to advance the queue. */
     async finish(grant:Dispatch|undefined,outcome:Completion,hold=false):Promise<void>{
         const a=this.active;if(!a||a.grant!==grant||!a.invoked)return;
@@ -176,7 +260,7 @@ export class IndependentQueue {
     }
     /** Coalesce readiness signals. The disk claim, not the signal, grants permission to write. */
     wake():void {
-        const s=this.slot;if(!s||!this.current(s)||this.active||!this.hooks.ready(false))return;
+        const s=this.slot;if(!s||this.fenced||!this.current(s)||this.active||!this.hooks.ready(false))return;
         if(this.pumping){this.again=true;return;}
         const v=s.q.snapshot();if(v.pausedReason||v.activeItemId||v.items.find(i=>i.state==='waiting'||i.state==='editing')?.state!=='waiting')return;
         this.pumping=true;
@@ -186,9 +270,24 @@ export class IndependentQueue {
     stop():Promise<void>{const s=this.slot;return s?s.q.pause('stopped').then(()=>this.publish(s)):Promise.resolve();}
     /** A destroyed edit owner cannot silently unlock its old saved text for execution. */
     async detach(view:string):Promise<void>{const s=this.slot;if(!s)return;await s.q.detachEditor(view);this.publish(s);}
-    /** Prevent delivery across the whole history-switch operation, including disk reads and modal awaits. */
-    fence():()=>Promise<void>{this.fenced++;this.generation++;const s=this.slot;const stop=s?.q.pause();void stop?.catch(()=>{});
-        return async()=>{try{await stop;if(s&&this.slot===s&&queueKey(this.hooks.location()!.id)!==s.key)await this.release();}finally{this.fenced--;}};}
+    /** No durable change until the runtime has validated a history or confirmed a reset. */
+    fence():()=>Promise<boolean> {
+        this.fenced++;
+        this.generation++;
+        let done:Promise<boolean>|undefined;
+        const release=async()=>{
+            try {
+                const s=this.slot;
+                if(s && !this.current(s))await this.release();
+            } finally {this.fenced--;}
+            return !this.fenced && !this.closed;
+        };
+        return ()=>done ??= release();
+    }
+    /** Switch cancellation is distinct from an explicit user stop, even for a shared editor. */
+    async holdForSwitch(leaving:boolean):Promise<void> {
+        await this.slot?.q.holdForSwitch(leaving);
+    }
     /** Retain checkpoints and release only this runtime's writer. Interrupted writes restore as unknown. */
     private async release():Promise<void>{const s=this.slot;this.slot=undefined;this.active=undefined;if(s)await s.q.close();}
     /** Invalidate pending opens and reservations before closing the owning runtime. */

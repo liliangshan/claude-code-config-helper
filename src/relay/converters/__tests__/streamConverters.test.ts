@@ -250,10 +250,10 @@ function createServiceStub(): ServiceStub {
         missing: 0,
         updateTaskStatuses() {
             this.updates += 1;
-            return { message: 'updated' };
+            return { ok: true, updated: 1, message: 'updated' };
         },
         createWorkflow() {
-            return { message: 'created' };
+            return { ok: true, updated: 1, message: 'created' };
         },
         clearWorkflowUpdateMissing() {
             this.cleared += 1;

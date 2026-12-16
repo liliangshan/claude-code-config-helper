@@ -60,6 +60,11 @@ export class TaskFlowStore {
         return this.boundFile ??= path.resolve(this.explicitFile ?? path.join(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? os.homedir(), '.LLSOAI', 'task-flow.json'));
     }
 
+    /** Match the already bound main-chat checkpoint, without rebinding it on a folder change. */
+    public ownsMainRoot(cwd: string): boolean {
+        return !this.explicitFile && !!cwd && this.boundFile === path.resolve(cwd, '.LLSOAI', 'task-flow.json');
+    }
+
     /** Preserve admission order even when one operation fails; propagate its error to its own caller. */
     private enqueue<T>(action: () => Promise<T>):Promise<T> {
         const result=this.pendingWrite.then(action);

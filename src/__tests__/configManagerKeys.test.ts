@@ -23,6 +23,22 @@ function fixture() {
     return { values, secrets, manager, provider, reads: () => reads };
 }
 
+test('D08: inline veto survives old editors and catalog switches, only an explicit edit restores workspace policy', async () => {
+    const f=fixture();
+    try {
+        await f.manager.saveProvider(f.provider);
+        const original=f.manager.getProvider('p')!;
+        await f.manager.saveProvider({...original,imageTransport:'inline'},undefined,original);
+        await f.manager.saveProvider({...original,name:'renamed'},undefined,original);
+        assert.equal((await f.manager.getProviderWithSecret('p'))?.imageTransport,'inline');
+        const forced=f.manager.getProvider('p')!;
+        await f.manager.saveProvider({...forced,imageTransport:'workspace'},undefined,forced);
+        assert.equal(f.manager.getProvider('p')?.imageTransport,'workspace');
+        f.values.set(PROVIDERS_STATE_KEY,[{...original,imageTransport:'unknown'}]);
+        assert.equal(f.manager.getProvider('p')?.imageTransport,'inline');
+    } finally {f.manager.dispose();}
+});
+
 test('saving and rotating a key persists only the masked suffix outside SecretStorage', async () => {
     const f = fixture();
     try {

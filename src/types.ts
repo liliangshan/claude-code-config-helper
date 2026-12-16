@@ -135,6 +135,8 @@ export interface ProviderConfigWithoutSecrets {
     baseUrl: string;
     /** 上游协议类型。 */
     apiType: ApiType;
+    /** 图片传输策略。workspace 表示跟随全局 URL 取图开关；inline 始终保留原始 Base64。 */
+    imageTransport?: 'workspace' | 'inline';
     /** 提供商下的模型列表。 */
     models: ModelConfig[];
     /** 是否启用该提供商。 */
@@ -217,6 +219,7 @@ export interface ConfigViewState {
 
 /** Webview 发给扩展宿主的消息。 */
 export type WebviewMessage =
+    | import('./cloudStorage/settings').SettingsRequest
     | { type: 'ready' }
     | { type: 'openSettingsJson' }
     | { type: 'openGlobalSharedSettings' }
@@ -254,6 +257,7 @@ export interface AdItem {
 
 /** 扩展宿主发给 Webview 的消息。 */
 export type ExtensionMessage =
+    | import('./cloudStorage/settings').SettingsReply
     | { type: 'config/saveReceipt'; submissionId: string; ok: boolean }
     | { type: 'state'; payload: ConfigViewState }
     | { type: 'providerFetch'; payload: { id:string; revision:number; phase:'loading'|'failed'|'updated'; saved:boolean; detail?:string; count?:number; at?:number } }

@@ -27,6 +27,7 @@ import { Logger } from '../../logger';
 import {
     createChatParserState,
     flushParser,
+    markDisplayOnly,
     parseChunk,
     type ChatParserState
 } from '../parser/chatParser';
@@ -34,6 +35,8 @@ import type { ChatSegment } from '../protocol';
 import { CliProcess } from './cliProcess';
 import type { CliChunk, CliWriteObserver } from './types';
 import { JsonObjectScanner } from './jsonObjectScanner';
+import { markModelResponse, ReplyTrace, type ReplyProof } from './replyEvidence';
+import {nativeReceipt,type NativeReceipt} from '../../chatRuntime/nativeHistoryBinding';
 
 // =============================================================================
 // 对外类型契约（与重写前完全兼容）
@@ -108,6 +111,8 @@ export interface CliBackgroundTaskPatch extends Record<string, unknown> {
 
 /** CLI 整轮终止信息；缺少错误标记保持未知。 */
 export interface CliTurnResult {
+    /** Exact parser-owned segments, independent of result text/usage deduplication. */
+    reply?: ReplyProof;
     isError?: boolean;
     subtype?: string;
     errors?: string[];
@@ -130,7 +135,7 @@ export interface CliApiRetryEvent {
 /** 适配器解析出的 CLI 事件类型。 */
 export type ParsedCliEvent =
     | CliApiRetryEvent
-    | { type: 'segments'; segments: ChatSegment[]; done?: boolean; turnFinished?: boolean; turnResult?: CliTurnResult; detachedShellIds?: string[]; sessionId?: string }
+    | { type: 'segments'; segments: ChatSegment[]; nativeReceipt?:NativeReceipt; done?: boolean; turnFinished?: boolean; turnResult?: CliTurnResult; detachedShellIds?: string[]; sessionId?: string }
     | { type: 'error'; message: string; detail?: string }
     /** cwd is the CLI's current location; launchCwd belongs to the emitting process and never follows shell cd. */
     | { type: 'session/init'; sessionId: string; cwd: string; launchCwd: string }
@@ -278,6 +283,9 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
     /** Markdown / code / fileRef 流式解析器状态（用于裸文本降级渲染）。 */
     private parserState: ChatParserState = createChatParserState();
 
+    private replyTrace = new ReplyTrace();
+    private stdoutReceivedAt = 0;
+    private nestedStream = false;
     /** 当前正在累积的 assistant message 状态机；null 表示当前没有进行中的消息。 */
     private currentMessage: MessageParseState | null = null;
 
@@ -377,7 +385,10 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
      *
      * @param text 用户输入文本。
      */
-    public async sendUserMessage(text: string, observe?: CliWriteObserver): Promise<void> {
+    public async sendUserMessage(text: string, observe?: CliWriteObserver, turn?: symbol): Promise<void> {
+        this.currentMessage = null;
+        this.nestedStream = false;
+        this.replyTrace = new ReplyTrace(turn);
         this.parserState = createChatParserState(); // An unclosed fence belongs only to the preceding turn.
         this.hasEmittedAssistantContent = false;
         this.recentAssistantText = '';
@@ -464,6 +475,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
             this.stderrBuffer += chunk.text;
             return this.drainLines('stderr').filter(event => event.type !== 'segments' || event.segments.length > 0);
         }
+        this.stdoutReceivedAt = chunk.receivedAt;
         return this.parseStdoutText(chunk.text);
     }
 
@@ -646,7 +658,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
         }
         const parserSegments = flushParser(this.parserState);
         if (parserSegments.length > 0) {
-            this.emitParsed({ type: 'segments', segments: parserSegments });
+            this.emitParsed({ type: 'segments', segments: markDisplayOnly(parserSegments) });
         }
         this.currentMessage = null;
     }
@@ -668,11 +680,11 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
             if (StreamJsonCliAdapter.isDebugStderrLine(line.trim())) {
                 return { type: 'segments', segments: [] };
             }
-            return { type: 'segments', segments: parseChunk(this.parserState, { source: 'stderr', text: line }).segments };
+            return this.replyTrace.bind({ type: 'segments' as const, segments: markDisplayOnly(parseChunk(this.parserState, { source: 'stderr', text: line }).segments) });
         }
         try {
             const json = JSON.parse(line) as unknown;
-            return this.parseJsonEvent(json, line);
+            return this.replyTrace.bind(this.parseJsonEvent(json, line));
         } catch {
             return this.parseDisplayText(line + '\n');
         }
@@ -696,7 +708,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
      */
     private parseJsonEvent(event: unknown, rawLine: string): ParsedCliEvent {
         if (!event || typeof event !== 'object') {
-            return { type: 'segments', segments: [{ kind: 'markdown', text: rawLine + '\n' }] };
+            return { type: 'segments', segments: markDisplayOnly([{ kind: 'markdown', text: rawLine + '\n' }]) };
         }
         const record = event as Record<string, unknown>;
 
@@ -733,13 +745,53 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
             ? (typeof streamMessage?.id === 'string' ? streamMessage.id : undefined)
             : this.currentMessage?.messageId;
         const streamEvent = this.parseAnthropicStreamEvent(record);
-        if (streamEvent) return this.attachResponseIdentity(streamEvent, responseId);
+        if (streamEvent && streamIdentity) {
+            if (streamIdentity.type === 'message_start') {
+                this.nestedStream = !!record.parent_tool_use_id || !!record.isApiErrorMessage;
+                if (!this.nestedStream) this.replyTrace.start(responseId);
+            }
+            this.attachResponseIdentity(streamEvent, responseId);
+            if (this.nestedStream || record.parent_tool_use_id) {
+                if (streamEvent.type === 'segments') markDisplayOnly(streamEvent.segments);
+            } else {
+                // Text deltas can be buffered without a visible segment. Pings, usage, tool
+                // completions and replayed block endings are not fresh model output.
+                const block = this.asRecord(streamIdentity.content_block);
+                const delta = this.asRecord(streamIdentity.delta);
+                if (!record.isApiErrorMessage && (
+                    (streamIdentity.type === 'content_block_start' && this.hasModelContent(block)) ||
+                    (streamIdentity.type === 'content_block_delta' && this.hasModelContent(delta)))) {
+                    markModelResponse(streamEvent,this.stdoutReceivedAt);
+                }
+                if (streamIdentity.type === 'content_block_start' && block?.type === 'tool_use') this.replyTrace.boundary();
+                if (streamIdentity.type === 'message_delta') this.replyTrace.stopped(this.asRecord(streamIdentity.delta)?.stop_reason);
+                if (streamEvent.type === 'segments') this.replyTrace.add(streamEvent.segments);
+            }
+            if (streamIdentity.type === 'message_stop') this.nestedStream = false;
+            return streamEvent;
+        }
 
         // 3. SDK 包装（{ type: "assistant", message: {...} } / { type: "user", message: {...} }）
         const sdkEvent = this.parseSdkWrapperEvent(record);
         if (sdkEvent) {
             const message = record.message as Record<string, unknown> | undefined;
-            return this.attachResponseIdentity(sdkEvent, record.type === 'assistant' && typeof message?.id === 'string' ? message.id : undefined);
+            const receipt=nativeReceipt(record);
+            // Even a wrapper already displayed as deltas carries the complete native record identity.
+            if(receipt && sdkEvent.type==='segments')sdkEvent.nativeReceipt=receipt;
+            this.attachResponseIdentity(sdkEvent, record.type === 'assistant' && typeof message?.id === 'string' ? message.id : undefined);
+            if (!record.parent_tool_use_id && !record.isApiErrorMessage && sdkEvent.type==='segments') {
+                if (record.type === 'assistant' && message && (!message.role || message.role === 'assistant')) {
+                    const streamed = this.isAlreadyStreamedMessage(message);
+                    if (!streamed && Array.isArray(message.content) && message.content.some(part => this.hasModelContent(this.asRecord(part)))) {
+                        markModelResponse(sdkEvent,this.stdoutReceivedAt);
+                    }
+                    this.replyTrace.wrapper(message,sdkEvent.segments,streamed);
+                } else if (record.type === 'tool_use') {
+                    if (this.hasModelContent(record)) markModelResponse(sdkEvent,this.stdoutReceivedAt);
+                    this.replyTrace.boundary();
+                }
+            }
+            return sdkEvent;
         }
 
         // 4. 流结束；result 事件可能同时携带聚合后的正文，需要先兜底输出再结束。
@@ -749,10 +801,9 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
                 this.consumedResults.add(record.uuid);
             }
             const result = this.parseResultEvent(record);
-            // 只有 CLI result 代表整轮结束；message_stop 和工具响应结束不能启动压缩。
-            return result.type === 'segments' || result.type === 'done'
-                ? { ...result, turnFinished: true }
-                : result;
+            // Only CLI result ends a turn. Preserve the parsed object's local receipt metadata.
+            if (result.type === 'segments' || result.type === 'done') result.turnFinished = true;
+            return result;
         }
         if (record.type === 'done' || record.type === 'message_stop') return { type: 'done' };
 
@@ -1099,6 +1150,18 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
             }
         }
         return event;
+    }
+
+    /** A model-authored content block or delta, not SDK bookkeeping or local tool output. */
+    private hasModelContent(part?:Record<string,unknown>):boolean {
+        const nonempty = (value:unknown) => typeof value === 'string' && value.length > 0;
+        switch (part?.type) {
+            case 'text': case 'text_delta': return nonempty(part.text);
+            case 'thinking': case 'thinking_delta': return nonempty(part.thinking);
+            case 'tool_use': return nonempty(part.name);
+            case 'input_json_delta': return nonempty(part.partial_json);
+            default: return false;
+        }
     }
 
     private parseAnthropicStreamEvent(record: Record<string, unknown>): ParsedCliEvent | undefined {
@@ -1831,7 +1894,8 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
                 // 避免裸 HTML 标签让 webview 渲染器把 </think> 之后的正文一并吞掉。
                 const normalized = this.normalizeInlineThinkBlocks(block.text);
                 const parsed = this.parseCompleteDisplayText(normalized);
-                if (parsed.type === 'segments') segments.push(...parsed.segments);
+                if (parsed.type === 'segments') segments.push(...(type === 'assistant' && !record.parent_tool_use_id && !record.isApiErrorMessage
+                    ? parsed.segments : markDisplayOnly(parsed.segments)));
                 if (parsed.type === 'segments' && parsed.segments.length > 0) this.hasEmittedAssistantContent = true;
                 continue;
             }
@@ -1932,6 +1996,11 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
         // 这样 hasEmittedAssistantContent 与 recentAssistantText 都是最新的，
         // 下面的重复判定才不会把正文重复渲染一遍。
         const tailSegments: ChatSegment[] = [...this.flushPendingTextBlocks()];
+        if (this.nestedStream) markDisplayOnly(tailSegments);
+        else this.replyTrace.add(tailSegments);
+        const failed = record.is_error === true || (typeof record.subtype === 'string' && record.subtype.startsWith('error'));
+        const success = !failed && record.is_error === false;
+        let newAnswer = false;
         if (text) {
             // result.result 兜底渲染时也要先把 <think>...</think> 转成引用块，
             // 与 parseSdkWrapperEvent 中的 text 分支保持一致的渲染行为。
@@ -1941,6 +2010,13 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
                 : this.parseCompleteDisplayText(normalized);
             if (parsed.type === 'segments' && parsed.segments.length > 0) {
                 this.hasEmittedAssistantContent = true;
+                if (!success) markDisplayOnly(parsed.segments);
+                else {
+                    // This is a distinct result fallback, not part of a preceding progress block.
+                    newAnswer = true;
+                    this.replyTrace.start();
+                    this.replyTrace.add(parsed.segments);
+                }
                 tailSegments.push(...parsed.segments);
             }
         }
@@ -1951,8 +2027,13 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
             errors: Array.isArray(record.errors) ? record.errors.filter((value): value is string => typeof value === 'string') : undefined,
             sessionId: typeof record.session_id === 'string' ? record.session_id : undefined
         };
+        // Keep the receipt host-only, including when display text was deduplicated
+        // or when the terminal event carries no segments at all.
+        Object.defineProperty(turnResult, 'reply', {value:this.replyTrace.finish(success)});
         if (tailSegments.length === 0) return { type: 'done', turnResult };
-        return { type: 'segments', segments: tailSegments, done: true, turnResult };
+        const event:ParsedCliEvent = { type: 'segments', segments: tailSegments, done: true, turnResult };
+        if (newAnswer && !record.parent_tool_use_id && !this.nestedStream) markModelResponse(event,this.stdoutReceivedAt);
+        return event;
     }
 
     /**
@@ -2457,7 +2538,9 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
      * @returns segments 事件。
      */
     private parseDisplayText(text: string): ParsedCliEvent {
-        return this.parseDisplayTextInternal(text, false);
+        const event = this.parseDisplayTextInternal(text, false);
+        if (event.type === 'segments') markDisplayOnly(event.segments);
+        return event;
     }
 
     /**
@@ -2472,7 +2555,14 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
      * @returns segments 事件。
      */
     private parseCompleteDisplayText(text: string): ParsedCliEvent {
-        return this.parseDisplayTextInternal(text, true);
+        // Only fallback events can leave a partial line/code block in the parser. Do not let
+        // that untrusted prefix inherit the next assistant block's provenance in local history.
+        const state = this.parserState.markdown;
+        if (!state.pendingLine && !state.codeBuffer) return this.parseDisplayTextInternal(text, true);
+        const prefix = markDisplayOnly(flushParser(this.parserState));
+        const event = this.parseDisplayTextInternal(text, true);
+        if (event.type === 'segments') event.segments.unshift(...prefix);
+        return event;
     }
 
     /**
@@ -2488,7 +2578,9 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
         if (!text) {
             return { type: 'segments', segments: stripped.systemSegments, done: false };
         }
-        this.rememberAssistantText(text);
+        // Fallback diagnostics are display-only. Including them in the assistant
+        // tail would cause the success receipt to repeat the real answer.
+        if (forceFlushTail) this.rememberAssistantText(text);
         const parsed = parseChunk(this.parserState, { source: 'stdout', text });
         this.parserState = parsed.state;
         const segments = [...stripped.systemSegments, ...parsed.segments];

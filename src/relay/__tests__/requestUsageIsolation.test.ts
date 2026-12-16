@@ -57,7 +57,9 @@ function respond(res: http.ServerResponse, protocol: string, stream: boolean, n:
 }
 
 for (const protocol of ['anthropic', 'chat', 'responses']) for (const stream of [false, true]) {
-    test(`${protocol} stream=${stream}: reused IDs remain request-scoped and tool IDs stay unchanged`, async () => {
+    test(`${protocol} stream=${stream}: reused IDs remain request-scoped and tool IDs stay unchanged`, async t => {
+        const { Logger } = await import('../../logger');
+        const info = t.mock.method(Logger, 'info', () => {});
         let hits = 0;
         const upstream = http.createServer((req, res) => { req.resume(); req.on('end', () => respond(res, protocol, stream, ++hits * 10)); });
         const port = await listen(upstream);
@@ -96,6 +98,7 @@ for (const protocol of ['anthropic', 'chat', 'responses']) for (const stream of 
             assert.notEqual(all[0][0].responseMessageId, all[1][0].responseMessageId);
             for (const segment of all[0]) { registry.bindSegment('session', segment); assert.equal(segment.requestUsage?.inputTokens, 10); }
             assert.equal(reports.length, 2);
+            assert.equal(info.mock.callCount(), 0, 'Forwarding and metering must not emit per-request info logs');
             assert.equal(registry.resolveRequestForSegment('other-session', all[1][0].responseMessageId), undefined);
             assert.equal(registry.resolveRequestForSegment('session', undefined, 'reused-call'), undefined);
         } finally { cli.dispose(); await close(relay); await close(upstream); }

@@ -1,5 +1,6 @@
 /** @file Independent editor CLI runtime, reusing the original chat protocol and rendering. */
 import { LegacyTurn } from '../chatQueue/queue';
+import { attachmentRowId, bindAttachments, cacheAttachmentRow, canBindAttachments, projectAttachmentFrame, unavailable } from '../chatQueue/attachmentProjection';
 import { IndependentQueue } from '../chatQueue/independent';
 import type { RemoteQueueContext, RemoteQueueInput } from '../chatQueue/remote';
 import type { Dispatch, Outcome } from '../chatQueue/model';
@@ -15,6 +16,7 @@ import { isSelectableModel } from '../chatRuntime/modelSelection';
 import type { ConfigManager } from '../configManager';
 import { COMMANDS } from '../constants';
 import { CliProcess } from '../chat/cli/cliProcess';
+import { cliOutcome, modelResponseAt, parsedTurn } from '../chat/cli/replyEvidence';
 import { StreamJsonCliAdapter, type ParsedCliEvent } from '../chat/cli/cliAdapter';
 import { ChatCliConfigService } from '../chat/cli/cliConfig';
 import type { ChatMessage, ChatSegment, ExtensionToWebview, WebviewToExtension } from '../chat/protocol';
@@ -26,9 +28,13 @@ import { openTaskFlowMenu } from '../llsTask/menu';
 import { RequestRecoveryController, type RecoveryIdentity } from '../chatRuntime/requestRecovery';
 import { EditorContinuation } from './continuation';
 import { EditorRelay } from './relay';
+import { captureRequestArchive } from '../relay/requestArchive';
+import { captureCloudAdmission } from '../cloudStorage/entry';
+import { bindImageSources } from '../cloudStorage/sourcePaths';
 import { parseSessionJsonl, extractSessionTitle } from '../chatRuntime/chatSession';
 import { editorProjectHistory, listEditorNativeHistory } from './nativeHistory';
 import { ConversationWindow } from './conversationWindow';
+import { hasStoredRows, interruptHistory } from './pagedHistory';
 import { EditorConversationStore, assertConversationId, type EditorConversation, type EditorSettings } from './store';
 import { EditorAutoOpener, extractFilePathFromToolInput } from '../editorAutoOpen';
 import { BrowserToolHost } from '../browserTools/browserToolHost';
@@ -55,6 +61,12 @@ import { finalAssistantText } from '../remoteWorkspace/finalReply';
 import { registerQuestion, removeQuestion, clearQuestions, remoteQuestions, questionsComplete, answerQuestion, questionUpdatedInput } from '../remoteWorkspace/questions';
 import { recentToolNames } from '../remoteWorkspace/toolProgress';
 import { desktopQueueBinding, registerRemoteRuntime, notifyRemoteChange } from '../remoteWorkspace/registry';
+
+interface ManagedResend {
+    id:string;
+    binding:NonNullable<ChatMessage['attachmentBinding']>;
+    verify:()=>Promise<void>;
+}
 
 /** Minimal presentation host shared by preserved editor tabs and the independent left-side conversation. */
 export interface IndependentChatHost {
@@ -87,7 +99,9 @@ export class EditorChatRuntime {
     private initialization?: Promise<void>;
     private initialized = false;
     private initializationRequested = false;
-    private readonly historyWindow = new ConversationWindow();
+    private historyWindow = new ConversationWindow();
+    /** Invalidate outstanding filesystem reads on navigation, reset and a new live send. */
+    private pageEpoch = 0;
     private viewReady = false;
     private releaseOfficeGuide?: () => void;
     private overrideCliPath?: string;
@@ -143,25 +157,39 @@ export class EditorChatRuntime {
     private cancelling?: Promise<void>;
     private checkpointPending = false;
     private readonly presentations=new Map<string,IndependentChatHost>();
-    private readonly drafts=new Map<string,EditorConversation['draft']>();
+    private readonly drafts=new Map<string,NonNullable<EditorConversation['draft']> & {originalSubmissionId?:string}>();
     private readonly taskQueue:IndependentQueue;
     private queueTurn?:Dispatch;
+    /** New symbol on every physical send, including retries of the same grant. */
+    private replyTurn?:symbol;
     private queueEvidence?:Outcome;
     private compacting=false;
-    private viewEpochs=new Map<string,number>();
+    private readonly viewEpochs = new Map<string, string>();
     private settlingQueue=false;
     /** Add a locally authorized presentation without acquiring a second process or writer. */
     public attachPresentation(view:string,host:IndependentChatHost):void {
         if(this.closed)throw Error('Conversation closed');
-        if(view!==this.panelInstanceId && this.presentations.get(this.panelInstanceId)===host)this.presentations.delete(this.panelInstanceId);
+        if (view!==this.panelInstanceId && this.presentations.get(this.panelInstanceId)===host) {
+            this.presentations.delete(this.panelInstanceId);
+            this.viewEpochs.delete(this.panelInstanceId);
+        }
         this.presentations.set(view,host);
+        this.viewEpochs.set(view,randomUUID());
     }
     /** Detach only the selected presentation. Its unsaved edit pauses the shared queue. */
-    public async detachPresentation(view:string):Promise<void>{ this.presentations.delete(view); this.drafts.delete(view); await this.taskQueue.detach(view); }
+    public async detachPresentation(view:string):Promise<void>{
+        this.presentations.delete(view);
+        this.viewEpochs.delete(view);
+        this.drafts.delete(view);
+        await this.taskQueue.detach(view);
+    }
     /** Coordinate shared CLI updates through the left owner once when both areas present this runtime. */
     public hasLeftOwner():boolean { return [...this.presentations.keys()].some(view=>view.startsWith('left:')); }
     /** A hidden left page does not retire its runtime; a destroyed page does release its editor lock. */
-    public detachQueueEditor(view:string):Promise<void>{this.viewEpochs.set(view,(this.viewEpochs.get(view)??0)+1);return this.taskQueue.detach(view);}
+    public detachQueueEditor(view:string):Promise<void>{
+        if (this.presentations.has(view)) this.viewEpochs.set(view,randomUUID());
+        return this.taskQueue.detach(view);
+    }
     /** Post exclusively to the captured editor/left view (especially draft receipts). */
     private toView(view:string,message:ExtensionToWebview|Record<string,unknown>):void {
         const host=this.presentations.get(view);if(!this.closed&&host)void Promise.resolve(host.webview.postMessage({type:'from-extension',message})).catch(()=>{});
@@ -177,8 +205,13 @@ export class EditorChatRuntime {
     public constructor(public readonly data: EditorConversation, private readonly store: EditorConversationStore,
         private readonly panel: IndependentChatHost, private readonly manager: ConfigManager,
         private readonly openNew: () => Promise<void>, private readonly history: () => Promise<void>) {
+        // This constructor creates a new owner, never a second presentation of a live process.
+        // Even an idle/closed legacy checkpoint can still contain a pending background tool.
+        interruptHistory(data.messages);
         this.presentations.set(this.panelInstanceId,panel);
-        this.taskQueue=new IndependentQueue({runtime:this,finalReply:()=>finalAssistantText(this.assistant),desktopBinding:()=>desktopQueueBinding(this),location:()=>{
+        this.viewEpochs.set(this.panelInstanceId,randomUUID());
+        this.taskQueue=new IndependentQueue({runtime:this,finalReply:()=>finalAssistantText(this.assistant),
+            historyArea:()=>this.hasLeftOwner() ? 'parallel' : 'editor',desktopBinding:()=>desktopQueueBinding(this),location:()=>{
             const storage=getExtensionContext()?.storageUri;
             return storage?{root:storage.fsPath,id:{workspaceId:JSON.stringify([storage.toString(),this.data.cwd]),conversationId:this.data.conversationId,generation:this.data.queueGeneration??this.data.remoteTargetEpoch??'initial'}}:undefined;
         },idleOutcome:grant => {
@@ -189,9 +222,19 @@ export class EditorChatRuntime {
         },settled:grant => {
             if (this.queueTurn === grant) this.queueTurn = undefined;
         },predecessor:()=>this.remoteCommand ? this.legacyTurn : undefined,ready:own=>this.queueReady(own),stopping:()=>!!this.cancelling,
-        send:(g,text,attachments)=>this.submitOwned(text,attachments,false,undefined,undefined,undefined,undefined,g),
-        publish:(snapshot,editorFor)=>{for(const view of this.presentations.keys())this.toView(view,{type:'queue/snapshot',snapshot:{...snapshot,items:snapshot.items.map(i=>({...i,editableHere:i.state!=='editing'||editorFor(i.itemId)===view}))}});},
-        reply:(view,m)=>{if(view==='*')this.post(m);else this.toView(view,m);}});
+        send:(g,text,attachments,observe)=>this.submitOwned(text,attachments,false,undefined,undefined,undefined,observe,g),
+        publish:(snapshot,editorFor)=>{
+            // The batch is shared; edit rights are always computed per presentation from live items.
+            for (const view of this.presentations.keys()) {
+                const items = snapshot.items.map(i=>({...i,editableHere:i.state!=='editing'||editorFor(i.itemId)===view}));
+                this.toView(view,{type:'queue/snapshot',viewGeneration:this.viewEpochs.get(view),snapshot:{...snapshot,items}});
+            }
+        },
+        reply:(view,m)=>{
+            if (m.type==='queue/modelResponse') {
+                for (const id of this.presentations.keys()) this.toView(id,{...m,viewGeneration:this.viewEpochs.get(id)});
+            } else if(view==='*')this.post(m);else this.toView(view,m);
+        }});
         const context = getExtensionContext(); if (context) this.imageReceipts = new ImageResultReceipts(context.workspaceState);
         this.imageSubscription = attachImageView(this.data.conversationId, {
             scope: () => this.imageTaskScope(), post: message => this.post(message), delivered: (scope, task) => this.imageReceipts?.has(scope, task) ?? false,
@@ -214,6 +257,16 @@ export class EditorChatRuntime {
         this.continuation = new EditorContinuation(this.service);
         this.relay = new EditorRelay(manager, this.service, this.continuation, report => {
             this.queueEvent(async () => { await this.recordUsage(report); });
+        }, () => {
+            if (!this.hasLeftOwner()) return undefined;
+            const owner = `${this.data.conversationId}:${this.data.queueGeneration ?? this.data.remoteTargetEpoch ?? 'initial'}`;
+            const target = captureRequestArchive(this.data.cwd, 'parallel', owner);
+            return target && { ...target, pendingCliSession: !this.data.cliSessionId };
+        }, current => {
+            const cli=this.cli, generation=this.generation, cwd=this.data.cwd, conversation=this.data.conversationId;
+            if (!cli?.isRunning()) return;
+            return captureCloudAdmission(cwd,()=>current() && !this.closed && this.cli===cli && cli.isRunning()
+                && this.generation===generation && this.data.conversationId===conversation && this.data.cwd===cwd,cli);
         });
         if (data.cliSessionId) this.relay.usageRegistry.bindInitialSession(data.conversationId, data.cliSessionId);
         this.recovery = new RequestRecoveryController({ now: Date.now, setTimer: (fn, delay) => setTimeout(fn, delay), clearTimer: timer => clearTimeout(timer as NodeJS.Timeout),
@@ -237,7 +290,9 @@ export class EditorChatRuntime {
                     this.data.lastRunState = 'running'; await this.persist();
                     if (this.closed || signal.aborted) return;
                     this.queueEvidence=undefined;
-                    await this.adapter!.sendUserMessage(context.deliveryState === 'not_sent' ? context.originalPrompt : 'Continue the interrupted request using existing tool results. Do not repeat completed operations.');
+                    const turn = this.replyTurn = Symbol('editor recovery');
+                    if (this.queueTurn) this.taskQueue.trackAssistant(this.queueTurn, pendingReply,turn);
+                    await this.adapter!.sendUserMessage(context.deliveryState === 'not_sent' ? context.originalPrompt : 'Continue the interrupted request using existing tool results. Do not repeat completed operations.',undefined,turn);
                 } catch (error) {
                     if (!this.closed && this.assistant === pendingReply) {
                         this.turnFailed = true; this.busy = false; this.data.lastRunState = 'interrupted'; pendingReply.pending = false;
@@ -277,7 +332,10 @@ export class EditorChatRuntime {
             throw new Error('Unknown editor bridge');
         };
         this.relay.onIdle = () => { this.queueEvent(async () => { await this.finishTurn(); }); };
-        this.service.onDidChange(() => this.post({ type: 'taskFlow/status', snapshot: this.service.getSnapshot() }));
+        this.service.onDidChange(snapshot => {
+            this.post({ type: 'taskFlow/status', snapshot });
+            notifyRemoteChange();
+        });
         this.providerSubscription = manager.onDidChangeProviders?.(() => {
             if (this.viewReady && !this.closed) this.pushModelChoices();
         });
@@ -299,10 +357,7 @@ export class EditorChatRuntime {
         const epoch = this.sendEpoch;
         const previousConfigDir = this.data.cliConfigDir;
         const interrupted = this.data.lastRunState === 'running';
-        if (interrupted) {
-            this.data.lastRunState = 'interrupted';
-            for (const message of this.data.messages) if (message.pending) message.pending = false;
-        }
+        if (interrupted) this.data.lastRunState = 'interrupted';
         await this.service.restore();
         if (this.closed) return;
         await this.relay.start();
@@ -334,15 +389,23 @@ export class EditorChatRuntime {
             if (!this.historyWindow.includes(String(message.id))) return;
             if (this.historyWindow.state(this.data.messages).latest) message = { ...message, historyOnly: true };
         }
+        if (message.type==='session/init' || message.type==='message/append' || message.type==='messages/truncate' || message.type==='session/title') {
+            message=projectAttachmentFrame(message as ExtensionToWebview);
+        }
         for(const [view,host] of this.presentations){if(message.type==='session/title')host.title=String(message.title);this.toView(view,message);}
     }
     /** Publish navigation flags without loading, copying or exposing any other page. */
     private postHistoryState(): void {
         this.post({ type: 'editorHistory/state', ...this.historyWindow.state(this.data.messages) });
     }
-    /** Display an explicit older/latest page without touching execution state, input or persisted history. */
-    private showHistoryPage(latest: boolean): void {
-        const messages = latest ? this.historyWindow.latest(this.data.messages) : this.historyWindow.older(this.data.messages);
+    /** Fence disk reads against a later page, a new chat in the same tab, and disposal. */
+    private async showHistoryPage(latest: boolean): Promise<void> {
+        const history=this.data.messages, epoch=++this.pageEpoch;
+        const page = this.historyWindow.fork();
+        const rows = latest ? page.latest(history) : page.older(history);
+        const messages = hasStoredRows(rows) ? await this.store.page(rows) : rows;
+        if (this.closed || history!==this.data.messages || epoch!==this.pageEpoch) return;
+        this.historyWindow = page;
         this.post({ type: 'session/init', messages, cliPath: '', replace: true, historyOnly: true, historyPosition: latest ? 'latest' : 'older' });
         this.postHistoryState();
     }
@@ -411,6 +474,7 @@ export class EditorChatRuntime {
             if (this.busy) this.queueEvent(async () => {
                 if (this.closed || generation !== this.generation) return;
                 this.busy = false; this.flowPaused = true; this.data.lastRunState = 'interrupted';
+                this.interruptTools();
                 this.legacyTurn?.finish('unknown');this.notificationRuns.unknown();await this.taskQueue.finish(exited,'unknown');
                 if (this.remoteCommand && !this.remoteOutcome) this.remoteOutcome = { commandId: this.remoteCommand, status: 'unknown', text: '' };
                 this.post({ type: 'chat/running', running: false }); this.post({ type: 'toast', level: 'error', text: 'CLI 已退出；检查副作用后手动重试。' }); await this.persist();
@@ -530,7 +594,10 @@ export class EditorChatRuntime {
 
     /** Rehydrate a bounded history window and refresh the public guide subscription for the current page. */
     public async ready(replace = false, view:string = this.presentations.keys().next().value??this.panelInstanceId): Promise<void> {
-        const messages = replace || !this.viewReady ? this.historyWindow.latest(this.data.messages) : this.historyWindow.current(this.data.messages);
+        const epoch=++this.pageEpoch, history=this.data.messages;
+        const rows = replace || !this.viewReady ? this.historyWindow.latest(history) : this.historyWindow.current(history);
+        const messages = hasStoredRows(rows) ? await this.store.page(rows) : rows;
+        if(this.closed || this.pageEpoch!==epoch || history!==this.data.messages)return;
         this.viewReady = true;
         this.releaseOfficeGuide?.();
         this.releaseOfficeGuide = watchOfficeGuide(message => this.post(message));
@@ -539,7 +606,10 @@ export class EditorChatRuntime {
         this.postHistoryState();
         this.post({ type: 'session/title', title: this.data.title, sessionId: this.data.conversationId });
         const recipients=replace?[...this.presentations.keys()]:[view];
-        for(const id of recipients){ this.toView(id,{type:'editorSession/mode',conversationId:this.data.conversationId,cwd:this.data.cwd,draft:this.drafts.get(id)??(id===this.panelInstanceId?this.data.draft:undefined)??{text:'',attachments:[]}}); }
+        for(const id of recipients){
+            this.toView(id,{type:'editorSession/mode',conversationId:this.data.conversationId,cwd:this.data.cwd,
+                viewGeneration:this.viewEpochs.get(id),draft:this.drafts.get(id)??(id===this.panelInstanceId?this.data.draft:undefined)??{text:'',attachments:[]}});
+        }
         if(!replace && getExtensionContext()?.storageUri) await this.taskQueue.receive({type:'queue/read'},view,()=>this.presentations.has(view));
         const recovery = this.recovery.getSnapshot();
         if (recovery) { const { originalPrompt: _prompt, lastFailure: _failure, ...state } = recovery; this.post({ type: 'request/recovery', state }); }
@@ -584,20 +654,23 @@ export class EditorChatRuntime {
         await this.submitOwned(text, attachments, continuation, imageResult, undefined, undefined, observe);
     }
     /** Admit one send, fence all asynchronous stages by cancellation and restore unsent UI state on failure. */
-    private async submitOwned(text: string, attachments?: import('../chat/protocol').ChatComposerAttachment[], continuation = false, imageResult?: { scope: ImageScope; task: ImageTask }, remoteCommandId?: string, stillAuthorized?: () => boolean, observe?: CliWriteObserver, grant?:Dispatch): Promise<void> {
+    private async submitOwned(text: string, attachments?: import('../chat/protocol').ChatComposerAttachment[], continuation = false, imageResult?: { scope: ImageScope; task: ImageTask }, remoteCommandId?: string, stillAuthorized?: () => boolean, observe?: CliWriteObserver, grant?:Dispatch, resend?:ManagedResend): Promise<void> {
         if(this.taskQueue?.execution && this.taskQueue.execution!==grant && (!continuation||imageResult))throw Error('Conversation queue owns this send');
         if (this.sendInProgress || this.cancelling || this.busy || this.closed || this.restarting) throw new Error('Conversation send already in progress');
         const epoch = this.sendEpoch, draftRevision = this.draftRevision;
         const previousAssistant = this.assistant;
         this.sendAttempted = false;
-        if (!grant && !continuation && !imageResult && !remoteCommandId) this.data.draft = { text: '', attachments: [] };
+        if (!grant && !resend && !continuation && !imageResult && !remoteCommandId) this.data.draft = { text: '', attachments: [] };
         this.sendInProgress = true; notifyRemoteChange();
         try {
             if (this.initialization) await this.initialization;
             else if (this.initializationRequested && !this.initialized) await this.start();
             if (this.closed || epoch !== this.sendEpoch) return;
-            if (!grant && this.viewReady && this.historyWindow.state(this.data.messages).latest) this.showHistoryPage(true);
-            await this.sendOwned(text, attachments, continuation, imageResult, remoteCommandId, epoch, stillAuthorized, observe,grant);
+            if (!grant && !resend && this.viewReady && this.historyWindow.state(this.data.messages).latest) {
+                await this.showHistoryPage(true);
+                if (this.closed || epoch !== this.sendEpoch) return;
+            }
+            await this.sendOwned(text, attachments, continuation, imageResult, remoteCommandId, epoch, stillAuthorized, observe,grant,resend);
         }
         catch (error) {
             if (epoch !== this.sendEpoch || this.closed) return;
@@ -607,7 +680,7 @@ export class EditorChatRuntime {
             if (this.assistant && this.assistant !== previousAssistant) { this.assistant.pending = false; this.post({ type: 'message/patch', id: this.assistant.id, segments: [], pending: false }); }
             this.post({ type: 'chat/running', running: false });
             if (this.sendAttempted) await this.persist().catch(() => {});
-            if (!grant && !continuation && !imageResult && !remoteCommandId && !this.sendAttempted && this.draftRevision === draftRevision) {
+            if (!grant && !resend && !continuation && !imageResult && !remoteCommandId && !this.sendAttempted && this.draftRevision === draftRevision) {
                 this.updateDraft(text, attachments);
                 this.post({ type: 'editorSession/mode', conversationId: this.data.conversationId, cwd: this.data.cwd, draft: this.data.draft });
             }
@@ -637,6 +710,8 @@ export class EditorChatRuntime {
     public remoteQueuePending(): boolean { return this.taskQueue?.hasPending() ?? false; }
     /** Report only the committed revision, not any text or attachment metadata. */
     public remoteQueueVersion(): number | undefined { return this.taskQueue?.version; }
+    /** The private service follows this conversation even when another panel takes focus. */
+    public remoteTaskFlow() { return this.closed ? undefined : this.service.taskProgress(); }
     /** Expose only this runtime’s durable queue to the current connected owner. */
     public boundQueue(){return this.taskQueue.boundQueue();}
     /** Read only the normal chat lane; model IDs may themselves contain slashes. */
@@ -735,7 +810,7 @@ export class EditorChatRuntime {
         if (this.remoteCommand === commandId && (superseded || this.remoteOutcome?.commandId === commandId)) { this.legacyTurn?.finish('unknown'); this.legacyTurn=undefined; this.remoteOutcome = undefined; this.remoteCommand = undefined; this.taskQueue?.wake(); }
     }
     /** Send only the admitted epoch; storage/CLI waits never let a cancelled operation reach stdin. */
-    private async sendOwned(text: string, attachments?: import('../chat/protocol').ChatComposerAttachment[], continuation = false, imageResult?: { scope: ImageScope; task: ImageTask }, remoteCommandId?: string, epoch = this.sendEpoch, stillAuthorized?: () => boolean, observe?: CliWriteObserver, grant?:Dispatch): Promise<void> {
+    private async sendOwned(text: string, attachments?: import('../chat/protocol').ChatComposerAttachment[], continuation = false, imageResult?: { scope: ImageScope; task: ImageTask }, remoteCommandId?: string, epoch = this.sendEpoch, stillAuthorized?: () => boolean, observe?: CliWriteObserver, grant?:Dispatch, resend?:ManagedResend): Promise<void> {
         /** Check both cancellation and the exact remote grant after preparation and before writing to stdin. */
         const current = () => { if (stillAuthorized && !stillAuthorized()) throw new Error('STALE_TARGET'); return !this.closed && epoch === this.sendEpoch; };
         if ((await import('../setup/gate')).isCliUpdateInProgress()) throw new Error('CLI update in progress; send again after restart');
@@ -743,14 +818,22 @@ export class EditorChatRuntime {
         if (this.restarting) throw new Error('CLI restart in progress');
         if (this.closed || this.busy) throw new Error('会话忙碌或已关闭');
         if (!text.trim() && !attachments?.length) return;
-        const prompt = buildPromptWithAttachments(text, attachments, !!grant?.attachments); if (!continuation) this.flowPaused = false;
-        const displaySegments = imageResult ? undefined : await buildUserDisplaySegments(grant?.attachments ? text : prompt, attachments, !!grant?.attachments);
+        const managed=!!grant?.attachments?.length || !!resend;
+        const prompt = buildPromptWithAttachments(text, attachments, managed); if (!continuation) this.flowPaused = false;
+        const displaySegments = imageResult ? undefined : await buildUserDisplaySegments(managed ? text : prompt, attachments, managed);
+        if (resend) {
+            await this.ensureCli();
+            await resend.verify();
+        }
         if (!current()) return;
         // The queue already displays the accepted text; don't change the history view or add a turn until preparation succeeds.
         if (grant) {
             await this.ensureCli();
             if (!current()) return;
-            if (this.viewReady && this.historyWindow.state(this.data.messages).latest) this.showHistoryPage(true);
+            if (this.viewReady && this.historyWindow.state(this.data.messages).latest) {
+                await this.showHistoryPage(true);
+                if (!current()) return;
+            }
         }
         if (imageResult) {
             await this.ensureCli(); if (!current()) return;
@@ -761,16 +844,19 @@ export class EditorChatRuntime {
             const latest = await this.imageTaskScope();
             if (!current() || latest.id !== imageResult.scope.id || latest.cwd !== imageResult.scope.cwd || this.imageDeliveryBusy(true)) throw new Error('IMAGE_RESULT_DELIVERY_CHANGED');
         }
+        const userId = resend?.id ?? (grant?.attachments?.length ? attachmentRowId(grant) : randomUUID());
+        const binding = resend?.binding ?? (grant?.attachments && canBindAttachments(grant.attachments)
+            ? bindAttachments(grant,userId) : undefined);
         const user: ChatMessage = imageResult ? imageResultMessage(imageResult.task, this.manager.getResolvedUiLanguage(), this.data.cwd)
-            : { id: randomUUID(), role: 'user', text: prompt, segments: displaySegments!, createdAt: Date.now(),
-                ...(grant?.attachments ? {privateAttachmentPrompt:true as const} : {}), ...(remoteCommandId ? { remoteCommandId } : {}) };
+            : { id:userId, role: 'user', text: managed ? text : prompt, segments: displaySegments!, createdAt: Date.now(),
+                ...(managed ? {privateAttachmentPrompt:true as const,attachmentBinding:binding} : {}), ...(remoteCommandId ? { remoteCommandId } : {}) };
         const existing = imageResult ? this.data.messages.findIndex(message => message.id === user.id) : -1;
         if (existing >= 0) this.data.messages.splice(existing, 1);
         this.data.messages.push(user); this.post({ type: 'message/append', message: user });
         const activeRemoteCommand = remoteCommandId ?? ((continuation || imageResult) && !this.remoteOutcome ? this.remoteCommand : undefined);
         this.assistant = { id: randomUUID(), role: 'assistant', segments: [], createdAt: Date.now(), pending: true, ...(activeRemoteCommand ? { remoteCommandId: activeRemoteCommand } : {}) };
         this.data.messages.push(this.assistant); this.post({ type: 'message/append', message: this.assistant });
-        if (!imageResult && !grant) {
+        if (!imageResult && !grant && !resend) {
             await this.ensureCli();
             if (!current()) return;
         }
@@ -786,10 +872,15 @@ export class EditorChatRuntime {
         // Do not expose a stoppable generation before its queue writer owns the actual stdin attempt.
         const write=()=>{
             if(!current()||requestGeneration!==this.generation||!this.adapter)throw Error('CLI target changed');
+            if (!continuation && !imageResult) this.continuation.resetMissingToolCounter('新任务输入');
             this.sendAttempted=true;this.queueTurn=grant??(continuation?this.taskQueue?.execution:undefined);this.queueEvidence=undefined;
+            const turn = this.replyTurn = Symbol('editor CLI turn');
+            if (this.queueTurn && this.assistant) this.taskQueue.trackAssistant(this.queueTurn, this.assistant,turn);
             this.post({ type: 'chat/running', running: true });
-            return this.adapter.sendUserMessage(prompt,observe);
+            if (this.cli) bindImageSources(this.cli, attachments);
+            return this.adapter.sendUserMessage(prompt,observe,turn);
         };
+        if (resend) await resend.verify();
         if(grant)await this.taskQueue.write(grant,write);else await write();
     }
     /**
@@ -800,6 +891,26 @@ export class EditorChatRuntime {
      * @param event Parsed event emitted by this conversation's current CLI process.
      */
     private async onEvent(event: ParsedCliEvent): Promise<void> {
+        const turn = parsedTurn(event);
+        if (event.type === 'segments' || event.type === 'done') {
+            if (turn && turn !== this.replyTurn) return;
+            const sid = event.turnResult?.sessionId;
+            if ((this.queueTurn || this.remoteCommand || turn) && sid && this.data.cliSessionId && sid !== this.data.cliSessionId) return;
+            if (event.turnFinished && turn && !this.busy && this.turnFinished) {
+                if (this.queueEvidence === 'unknown' && event.turnResult?.reply?.turn === turn) {
+                    const generation=this.generation;
+                    await this.taskQueue.lateResult(event.turnResult,event.type==='segments'?event.segments:[],
+                        owner=>!this.closed && !this.cancelling && generation===this.generation && this.replyTurn===turn
+                            && this.assistant===owner && this.data.messages.includes(owner));
+                }
+                return;
+            }
+            if (event.turnFinished && (this.queueTurn || this.remoteCommand) && this.turnFinished && this.queueEvidence !== 'unknown') return;
+            if (turn && this.queueTurn && this.busy && !this.turnFinished && !this.cancelling) {
+                const at = modelResponseAt(event);
+                if (at) this.taskQueue.modelResponse(this.queueTurn,at);
+            }
+        }
         if (event.type === 'session/init') {
             const previousSessionId = this.data.cliSessionId;
             if (getImageService()) await imageScope(this.data.cwd, this.data.conversationId, event.sessionId, this.data.title).catch(() => {});
@@ -899,9 +1010,12 @@ export class EditorChatRuntime {
             }
         }
         if ((event.type === 'done' || event.type === 'segments') && event.turnFinished) {
-            if((this.queueTurn || this.remoteCommand) && event.turnResult?.sessionId && this.data.cliSessionId && event.turnResult.sessionId!==this.data.cliSessionId)return;
-            this.turnFinished=true;this.turnFailed ||= event.turnResult?.isError===true;
-            this.queueEvidence=this.turnFailed || event.turnResult?.subtype?.startsWith('error')?'failed':event.turnResult?.isError===false?'succeeded':'unknown';
+            const status=cliOutcome(event.turnResult);
+            this.turnFinished=true;this.turnFailed ||= status==='failed';
+            this.queueEvidence=this.turnFailed?'failed':status;
+            if (this.queueTurn && this.replyTurn && this.assistant && this.data.messages.includes(this.assistant)) {
+                this.taskQueue.observeReply(this.queueTurn,this.assistant,this.replyTurn,this.queueEvidence,event.turnResult?.reply);
+            }
         }
         await this.finishTurn();
     }
@@ -939,6 +1053,15 @@ export class EditorChatRuntime {
         // Keep the process tracked for shutdown/restart guards, but do not wait for its lifetime to accept another prompt.
         if (this.background.size && ((this.remoteCommand && !this.remoteOutcome) || this.service.hasActiveWorkflow())) return;
         for (const id of this.background) if (!this.detachedShells.has(id)) return;
+        // Only settle a paused workflow after the owning CLI result. The physical turn can
+        // succeed while the logical task failed to advance; never release its successors.
+        const cliFailed = this.turnFailed;
+        if (!this.flowPaused && !cliFailed && this.continuation.pausedForNoProgress && this.service.hasActiveWorkflow()) {
+            this.flowPaused = true;
+            this.turnFailed = true;
+            if (this.queueEvidence === 'succeeded') this.queueEvidence = 'failed';
+            this.post({ type: 'toast', level: 'warn', text: this.service.getTexts().missingToolCircuitBreaker });
+        }
         const completed=this.queueTurn, evidence=this.queueEvidence;
         this.settlingQueue=true;
         try {
@@ -960,7 +1083,8 @@ export class EditorChatRuntime {
             }
             throw error;
         }
-        if (this.recoveryIdentity) this.recovery.onCliTurnFinished(this.recoveryIdentity, this.turnFailed);
+        // A logical pause is not a transport error: automatic network recovery must not replay it.
+        if (this.recoveryIdentity) this.recovery.onCliTurnFinished(this.recoveryIdentity, cliFailed);
         const wakeup = this.wakeupQueue.shift();
         if (!wakeup && !this.flowPaused && !this.turnFailed && !this.recovery.hasPendingRecovery() && this.continuation.consume() && this.service.hasActiveWorkflow() && !this.service.isWorkflowCompleted()) {
             if (this.continuationTimer) clearTimeout(this.continuationTimer);
@@ -987,17 +1111,20 @@ export class EditorChatRuntime {
         for (const pending of this.wakeupQueue.splice(0)) pending.discard();
     }
     /** Invalidate admitted sends immediately. Only a confirmed live stop with saved history releases successors. */
-    public cancel(reportCancellation = false): Promise<void> {
+    public cancel(reportCancellation = false, history?: {leaving:boolean}): Promise<void> {
         if (this.cancelling) return this.cancelling;
         const live = reportCancellation && !!this.remoteRunID();
         const stopped = this.queueTurn, predecessor = this.legacyTurn;
         // Restarts, history changes and pre-write aborts do not imply a confirmed live cancellation.
-        const queueStop = live ? undefined : this.taskQueue?.stop();
+        const queueStop = live ? undefined : history ? this.taskQueue?.holdForSwitch(history.leaving) : this.taskQueue?.stop();
         void queueStop?.catch(()=>{});
         this.discardQueuedWakeups();
         this.sendEpoch++;
         const target = this.remoteTarget();
-        const operation = this.cancelOwned(reportCancellation).then(async saved => {
+        // A validated history switch must durably protect unfinished work before discarding its CLI.
+        const cancel = history ? Promise.resolve(queueStop).then(() => this.cancelOwned(reportCancellation))
+            : this.cancelOwned(reportCancellation);
+        const operation = cancel.then(async saved => {
             await queueStop;
             const same = !this.closed && this.remoteTarget() === target;
             const completion = live && same && saved ? 'stopped' : reportCancellation ? 'cancelled' : 'unknown';
@@ -1015,6 +1142,17 @@ export class EditorChatRuntime {
         this.cancelling = operation;
         return operation;
     }
+    /** Close only unfinished cards when the owning process really exits. No synthetic task completion. */
+    private interruptTools(): void {
+        // Tool results may target an earlier bubble. Only pending/running owners are kept mutable by the store.
+        for (const message of this.data.messages) {
+            if (!message.pending && !message.segments.length) continue;
+            const interrupted = message.segments.filter(segment => segment.tool?.status === 'running' || segment.tool?.status === 'pending');
+            if (!message.pending && !interrupted.length) continue;
+            interruptHistory([message]);
+            this.post({type:'message/patch',id:message.id,segments:interrupted,pending:false,append:true});
+        }
+    }
     /** Return whether the history checkpoint succeeded, separately from confirmed process termination. */
     private async cancelOwned(reportCancellation: boolean): Promise<boolean> {
         this.recovery.cancelRecovery('editor cancel');
@@ -1022,7 +1160,8 @@ export class EditorChatRuntime {
         this.continuation.cancel('editor cancel'); await this.stopProcess(); this.busy = false; this.background.clear();
         if (reportCancellation) this.notificationRuns.end('cancelled');
         else this.notificationRuns.unknown();
-        this.data.lastRunState = 'interrupted'; if (this.assistant) this.assistant.pending = false;
+        this.data.lastRunState = 'interrupted';
+        this.interruptTools();
         this.post({ type: 'chat/running', running: false });
         // A confirmed process stop is authoritative even when the separate history file is full.
         try { await this.persist(); return true; }
@@ -1101,7 +1240,11 @@ export class EditorChatRuntime {
         if (current.id !== scope.id || current.cwd !== scope.cwd) return false;
         const existing = this.data.messages.find(message => message.id === `image-result-${task.taskId}`);
         if (this.imageReceipts?.has(scope, task)) {
-            if (existing?.role === 'user') this.post({ type: 'message/append', message: existing });
+            if (existing?.role === 'user') {
+                const history = this.data.messages;
+                const message = hasStoredRows([existing]) ? (await this.store.page([existing]))[0] : existing;
+                if (!this.closed && this.data.messages === history) this.post({ type: 'message/append', message });
+            }
             return true;
         }
         if (this.imageDeliveryBusy() || !this.imageReceipts) return false;
@@ -1143,8 +1286,15 @@ export class EditorChatRuntime {
     public async receive(message: WebviewToExtension | Record<string, any>, view:string = this.panelInstanceId): Promise<void> {
         if (this.closed) return;
         const m = message as Record<string, any>;
-        if(m.type?.startsWith('queue/')){ const presentation=this.presentations.get(view),epoch=this.viewEpochs.get(view);if(!presentation)return;await this.taskQueue.receive(m as QueueRequest,view,()=>!this.closed&&this.presentations.get(view)===presentation&&epoch===this.viewEpochs.get(view));return; }
-        if (m.type === 'editorHistory/older' || m.type === 'editorHistory/latest') { this.showHistoryPage(m.type === 'editorHistory/latest'); return; }
+        if(m.type?.startsWith('queue/')){
+            const presentation=this.presentations.get(view),epoch=this.viewEpochs.get(view);
+            if(!presentation || view==='*')return;
+            if((m.type==='queue/submissionStatus' || m.type==='queue/submit') && (m.viewGeneration!==undefined || m.receiptKey!==undefined)
+                && m.viewGeneration!==epoch)return;
+            await this.taskQueue.receive(m as QueueRequest,view,()=>!this.closed && this.presentations.get(view)===presentation && epoch===this.viewEpochs.get(view));
+            return;
+        }
+        if (m.type === 'editorHistory/older' || m.type === 'editorHistory/latest') { await this.showHistoryPage(m.type === 'editorHistory/latest'); return; }
         if (m.type === 'file/uploadBlob') return this.receiveUpload(m);
         if (m.type === 'webview/ready') { await this.ready(false,view); return; }
         if (m.type.startsWith('imageGeneration/')) { await receiveImageMessage(this.data.conversationId, m as ImageWebviewRequest); return; }
@@ -1159,7 +1309,13 @@ export class EditorChatRuntime {
         if (m.type === 'askUser/answers') {
             await this.answerQuestionLocally(m.requestId,m.answers,m.notes); return;
         }
-        if (m.type === 'editorSession/draft') { this.updateDraft(m.text,m.attachments);this.drafts?.set(view,this.data.draft);return; }
+        if (m.type === 'editorSession/draft') {
+            if(m.viewGeneration!==undefined && this.viewEpochs.get(view)!==m.viewGeneration)return;
+            if(m.queueId!==undefined && !this.taskQueue.matches(m.queueId))return;
+            this.updateDraft(m.text,m.attachments);
+            if(this.data.draft)this.drafts?.set(view,{...this.data.draft,originalSubmissionId:m.originalSubmissionId});
+            return;
+        }
         if (m.type === 'user/cancel') {
             if (m.queueItemId !== undefined && (!this.remoteRunID() || m.queueItemId !== this.queueTurn?.itemId)) return;
             await this.cancel(true); return;
@@ -1168,9 +1324,11 @@ export class EditorChatRuntime {
         const sendEpoch = this.sendEpoch;
         const work = this.settingsQueue.then(async () => {
             if (m.type !== 'webview/ready' && m.type !== 'user/send' && this.initialization) await this.initialization;
-            if (!this.closed && (m.type !== 'user/send' || sendEpoch === this.sendEpoch)) await this.dispatch(m);
+            if (!this.closed && (m.type !== 'user/send' && m.type !== 'user/resend' || sendEpoch === this.sendEpoch)) await this.dispatch(m,view);
         });
-        const settled=endSwitch?work.finally(async()=>{await endSwitch();if(!this.closed)await this.taskQueue.receive({type:'queue/read'},view,()=>this.presentations.has(view));}):work;
+        const settled=endSwitch?work.finally(async()=>{
+            if(await endSwitch())await this.taskQueue.receive({type:'queue/read'},view,()=>this.presentations.has(view));
+        }):work;
         this.settingsQueue = settled.catch(() => {}); await settled;
     }
     /** Resolve native history from this conversation's saved CLI configuration, not the focused view. */
@@ -1182,18 +1340,15 @@ export class EditorChatRuntime {
         const sid=this.data.cliSessionId;
         if(sid)this.data.historyQueueGenerations={...this.data.historyQueueGenerations,[sid]:this.data.queueGeneration??this.data.remoteTargetEpoch??'initial'};
     }
-    /** Archive committed history without serializing the unsent in-memory draft. */
+    /** Stream a complete, standalone archive including paged history; exclude the transient composer draft. */
     private async archiveContext(): Promise<void> {
-        const directory = path.join(await this.store.resolveDirectory(), 'archive');
-        await fs.mkdir(directory, { recursive: true });
-        if ((await fs.lstat(directory)).isSymbolicLink()) throw new Error('Archive directory symlink rejected');
-        await fs.writeFile(path.join(directory, `${randomUUID()}.json`), JSON.stringify({ ...this.data, draft: undefined }), { flag: 'wx', mode: 0o600 });
+        await this.store.archive(this.data);
     }
     /** Start fresh in the current tab, retaining its settings and preserving the old history archive. */
     private async newChat(): Promise<void> {
         if (this.closed) return;
         cancelOfficeDialog(this.panelInstanceId);
-        await this.cancel(); await this.archiveContext();this.rememberQueueGeneration(); this.data.remoteTargetEpoch = randomUUID();this.drafts.clear();
+        await this.cancel(false,{leaving:true}); await this.archiveContext();this.rememberQueueGeneration(); this.data.remoteTargetEpoch = randomUUID();this.drafts.clear();
         await resetImageIdentity(this.data.cwd, this.data.conversationId);
         this.relay.usageRegistry.clearRequestUsageBindings(); this.latestUsage = undefined;
         this.data.queueGeneration=this.data.remoteTargetEpoch;this.data.cliSessionId = undefined; this.data.messages = []; this.assistant = undefined;
@@ -1210,13 +1365,13 @@ export class EditorChatRuntime {
         const entries = await EditorConversationStore.list(this.data.cwd);
         if (entries.some(entry => entry.id !== this.data.conversationId && entry.occupied && entry.conversation?.cliSessionId === sessionId)) throw new Error('该历史正在其他编辑区使用，请先关闭对应标签。');
         const file = path.join(editorProjectHistory(this.data.cwd, this.historyConfigDir()), `${sessionId}.jsonl`);
-        const stat = await fs.lstat(file); if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Invalid CLI history file');
-        await fs.access(file);
-        const messages = await parseSessionJsonl(file, { strict: true }); const title = await extractSessionTitle(file) || 'Chat';
-        if (this.data.cliSessionId === sessionId) this.relay.usageRegistry.restoreSegmentUsage(sessionId, messages, this.data.messages);
+        const messages = await parseSessionJsonl(file, { strict: true, expectedSessionId: sessionId }); const title = await extractSessionTitle(file) || 'Chat';
         if (this.closed) return;
+        if (this.isBusy()) throw new Error('Stop the current task before loading conversation history.');
+        if (this.data.cliSessionId === sessionId) this.relay.usageRegistry.restoreSegmentUsage(sessionId, messages, this.data.messages);
         cancelOfficeDialog(this.panelInstanceId);
-        await this.cancel(); await this.archiveContext();this.rememberQueueGeneration(); this.data.remoteTargetEpoch = randomUUID();this.drafts.clear();
+        await this.cancel(false,{leaving:this.data.cliSessionId!==sessionId});
+        await this.archiveContext();this.rememberQueueGeneration(); this.data.remoteTargetEpoch = randomUUID();this.drafts.clear();
         await resetImageIdentity(this.data.cwd, this.data.conversationId);
         this.relay.usageRegistry.clearRequestUsageBindings(); this.latestUsage = undefined;
         this.relay.usageRegistry.bindInitialSession(this.data.conversationId, sessionId);
@@ -1248,8 +1403,56 @@ export class EditorChatRuntime {
             reset: reason => this.resetTaskFlowContinuation(reason)
         });
     }
+    /** Only host-stored identities may reopen a frozen attachment. View requests
+     * supply edited prose, never a filename, resource ID, or replacement files. */
+    private readonly resendRequests = new Set<string>();
+    private async resendManaged(m:Record<string,any>,view:string,row?:ChatMessage):Promise<void> {
+        const {id,requestId,generation}=m;
+        const host=this.presentations.get(view), history=this.data.messages, epoch=this.sendEpoch;
+        const current=()=>!!host && !this.closed && this.presentations.get(view)===host && this.viewEpochs.get(view)===generation
+            && history===this.data.messages && epoch===this.sendEpoch;
+        if(!current() || typeof requestId!=='string' || !/^[\w.:-]{1,128}$/.test(requestId) || this.resendRequests.has(requestId))return;
+        this.resendRequests.add(requestId);
+        if(this.resendRequests.size>256)this.resendRequests.delete(this.resendRequests.values().next().value!);
+        let attempted=false, confirmed=false, missing=false;
+        try {
+            if(!row || m.managed!==true || typeof m.text!=='string' || Buffer.byteLength(m.text)>16*1024*1024 ||
+                !Object.keys(m).every(k=>['type','managed','generation','id','requestId','text'].includes(k)) ||
+                !this.historyWindow.includes(id) || history.filter(item=>item.id===id).length!==1 || !this.queueReady(false) || this.taskQueue.hasPending())return;
+            missing=true;
+            const original=cacheAttachmentRow(hasStoredRows([row])?(await this.store.page([row]))[0]:row);
+            if(!original.attachmentBinding || !this.taskQueue.matches(original.attachmentBinding.queueId) || !current())return;
+            const queue=await this.taskQueue.boundQueue(), nextId=randomUUID();
+            const valid=()=>current() && !this.cancelling && !this.taskQueue.hasPending() && !this.taskQueue.execution &&
+                this.taskQueue.matches(queue.id) && this.historyWindow.includes(id);
+            const resolve=()=>queue.resendAttachments(original,nextId,valid);
+            const resolved=await resolve();
+            missing=false;
+            if(!valid() || !await vscode.window.showWarningMessage('Resend may repeat file or command side effects. Continue?',{modal:true},'Resend'))return;
+            if(!valid() || !this.queueReady(false))return;
+            const verify=async()=>{
+                missing=true;
+                const check=await resolve();
+                if(check.binding.digest!==resolved.binding.digest)throw Error('STALE_ATTACHMENT');
+                missing=false;
+            };
+            // sendOwned verifies again after CLI startup and at the write boundary.
+            await this.submitOwned(m.text,resolved.files,false,undefined,undefined,valid,phase=>{
+                if(phase==='attempted'){if(!valid())throw Error('STALE_TARGET');attempted=true;}
+                if(phase==='confirmed' && attempted)confirmed=true;
+            },undefined,{id:nextId,binding:resolved.binding,verify});
+        }catch { /* Never expose a path, CLI error or the composed prompt to a presentation. */ }
+        finally {
+            if(current()){
+                this.toView(view,{type:'user/resendResult',id,requestId,generation,status:confirmed?'confirmed':attempted?'unknown':'rejected',
+                    ...(missing?{attachmentUnavailable:true as const}:{})});
+                if(confirmed && this.historyWindow.state(history).latest)await this.showHistoryPage(true);
+            }
+        }
+    }
+
     /** Serialize settings and sends; every saved setting belongs only to this conversation. */
-    private async dispatch(m: Record<string, any>): Promise<void> {
+    private async dispatch(m: Record<string, any>, view:string=this.panelInstanceId): Promise<void> {
         if ((await import('../setup/gate')).isCliUpdateInProgress()) throw new Error('CLI update in progress');
         const previous = this.data.settings;
         const settings = { ...previous };
@@ -1318,12 +1521,20 @@ export class EditorChatRuntime {
             case 'taskFlow/open': await this.openTaskFlow(); return;
             case 'taskFlow/retryCreate': await this.send(this.service.retryWorkflowCreation()); return;
             case 'user/resend': {
-                const original = this.data.messages.find(item => item.id === m.id && item.role === 'user');
-                if (!original) throw new Error('Message not found');
+                const history = this.data.messages;
+                const row = history.find(item => item.id === m.id && item.role === 'user');
+                if (m.managed || row?.privateAttachmentPrompt || row?.attachmentBinding) {
+                    await this.resendManaged(m,view,row);return;
+                }
+                if (!row) throw new Error('Message not found');
+                const original = cacheAttachmentRow(hasStoredRows([row]) ? (await this.store.page([row]))[0] : row);
+                if (this.closed || history !== this.data.messages) return;
+                if (original.privateAttachmentPrompt) { this.toView(view,{type:'toast',level:'warn',text:unavailable});return; }
                 const text = m.text === undefined ? original.text : m.text;
                 if (typeof text !== 'string' || !text.trim()) return;
                 if (!await vscode.window.showWarningMessage('Resend may repeat file or command side effects. Continue?', { modal: true }, 'Resend')) return;
-                await this.send(text); return;
+                if (!this.closed && history===this.data.messages && history.includes(row)) await this.send(text);
+                return;
             }
             case 'log': return;
             default: return;
@@ -1395,7 +1606,7 @@ export class EditorChatRuntime {
             await this.initialization?.catch(() => {});
             await this.starting?.catch(() => {}); await this.stopProcess(); await this.settingsQueue; await this.events;
             this.data.lastRunState = this.busy || this.background.size ? 'interrupted' : 'closed';
-            if (this.assistant) this.assistant.pending = false;
+            interruptHistory(this.data.messages);
             for (const step of [() => this.service.flush(), () => this.service.dispose(), () => this.persist(),
                 () => this.wakeupStore.saveAll([]), () => this.relay.dispose()]) {
                 try { await step(); } catch (error) { errors.push(error); }

@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { OwnedFileLock } from '../sharedFiles/ownedFileLock';
 import { replaceCheckpoint } from '../sharedFiles/checkpoint';
 import { decodeSnapshot, emptyQueue, QueueSnapshot } from './model';
+import { encodeCheckpoint } from './batch';
 import { QueueAttachmentStore, syncQueueDirectory } from './attachments';
 
 /** A lifetime writer lease. A busy/damaged lease or checkpoint is never treated as an empty queue. */
@@ -27,12 +28,13 @@ export class QueueStore {
         await this.lock.acquire();
     }
     /** Read a complete atomically published version; no ownership or write side effects for read-only views. */
-    public async read(): Promise<QueueSnapshot> {
+    public async read(required = false): Promise<QueueSnapshot> {
         try {
-            if (!(await fs.lstat(this.file)).isFile()) throw new Error('Invalid queue checkpoint file');
+            const entry = await fs.lstat(this.file);
+            if (!entry.isFile() || entry.nlink !== 1) throw new Error('Invalid queue checkpoint file');
             return decodeSnapshot(await fs.readFile(this.file, 'utf8'), this.key);
         } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return emptyQueue(this.key);
+            if (!required && (error as NodeJS.ErrnoException).code === 'ENOENT') return emptyQueue(this.key);
             throw error;
         }
     }
@@ -41,7 +43,7 @@ export class QueueStore {
     /** Commit a synced private temporary file and its directory entry by same-directory rename. */
     public async save(state: QueueSnapshot): Promise<void> {
         await this.check();
-        await replaceCheckpoint(this.file, JSON.stringify(state));
+        await replaceCheckpoint(this.file, encodeCheckpoint(state));
         if (state.schema >= 2) await syncQueueDirectory(path.dirname(this.file));
     }
     /** Reclaim unpublished staging files and previously referenced versions under the live writer lease. */

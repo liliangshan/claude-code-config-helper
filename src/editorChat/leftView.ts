@@ -44,10 +44,15 @@ export class LeftChatView {
 
     /** Mount the left chat directly, restoring its first conversation without an intermediate list page. */
     public mount(view: vscode.WebviewView): vscode.Disposable {
+        // A replacement can mount before VS Code disposes the previous renderer.
+        if (this.view) this.session.detach();
         this.view = view; this.visible = true; this.chatRenderedFor = undefined;
         const generation = ++this.generation;
         this.incoming?.dispose();
-        this.incoming = view.webview.onDidReceiveMessage(message => { void this.receive(message).catch(error => this.report(error)); });
+        this.incoming = view.webview.onDidReceiveMessage(message => {
+            if (this.view !== view || this.generation !== generation) return;
+            void this.receive(message).catch(error => this.report(error));
+        });
         void this.refresh().catch(() => {});
         return { dispose: () => {
             if (this.view !== view || this.generation !== generation) return;
@@ -135,7 +140,7 @@ export class LeftChatView {
         const nonce = createWebviewNonce();
         let html = await fs.readFile(vscode.Uri.joinPath(root, 'index.html').fsPath, 'utf8');
         const replacements: Record<string, string> = { cspSource: view.webview.cspSource, nonce };
-        for (const [key, file] of Object.entries({ permissionStyleUri: 'permissionPicker.css', permissionScriptUri: 'permissionPicker.js', chatPolishStyleUri: 'chatPolish.css', thinkingScriptUri: 'thinking.js', remoteOfficeStyleUri: 'remoteOffice.css', remoteOfficeScriptUri: 'remoteOffice.js', imageStyleUri: 'imageGeneration.css', imageScriptUri: 'imageGeneration.js', styleUri: 'style.css', cacheSolutionScriptUri: 'cacheSolution.js', clipboardUri: 'clipboard.js', markdownLinksUri: 'markdownLinks.js', taskQueueScriptUri: 'taskQueue.js', scriptUri: 'main.js' })) {
+        for (const [key, file] of Object.entries({ permissionStyleUri: 'permissionPicker.css', permissionScriptUri: 'permissionPicker.js', chatPolishStyleUri: 'chatPolish.css', thinkingScriptUri: 'thinking.js', remoteOfficeStyleUri: 'remoteOffice.css', remoteOfficeScriptUri: 'remoteOffice.js', imageStyleUri: 'imageGeneration.css', imageScriptUri: 'imageGeneration.js', styleUri: 'style.css', cacheSolutionScriptUri: 'cacheSolution.js', clipboardUri: 'clipboard.js', markdownLinksUri: 'markdownLinks.js', taskQueueScriptUri: 'taskQueue.js', taskHistoryScriptUri: 'taskHistory.js', scriptUri: 'main.js' })) {
             replacements[key] = String(view.webview.asWebviewUri(vscode.Uri.joinPath(root, file)));
         }
         html = html.replace(/{{(\w+)}}/g, (match, key: string) => replacements[key] ?? match)

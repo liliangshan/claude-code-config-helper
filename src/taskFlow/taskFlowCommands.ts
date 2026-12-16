@@ -172,6 +172,7 @@ export async function handleTaskFlowRestoreChoice(choice: 'continue' | 'clear' |
         if (!service) return;
         try {
             autoContinueScheduler?.cancel('用户从恢复对话框继续任务流');
+            autoContinueScheduler?.resetMissingToolCounter('用户从恢复对话框继续任务流');
             const prompt = service.buildContinuePrompt();
             await appendUserMessageAndSend(prompt);
         } catch (err) {

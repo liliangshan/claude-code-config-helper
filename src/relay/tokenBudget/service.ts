@@ -331,12 +331,6 @@ export class TokenBudgetService implements vscode.Disposable {
         if (this.deferUntilLoaded(() => this.updateCliUsage(sessionId, contextLimit, outputTokens))) return;
         const session = this.store.getSession(sessionId);
         if (!session) return;
-        if (typeof contextLimit === 'number' && Number.isFinite(contextLimit) && contextLimit > 0) {
-            Logger.info(
-                `[tokenBudget] 忽略 CLI contextWindow=${contextLimit}：`
-                + `保留 ${session.providerId}/${session.modelId} 当前 contextLimit=${session.contextLimit}`
-            );
-        }
         let changed = false;
         if (typeof outputTokens === 'number' && Number.isFinite(outputTokens) && outputTokens > 0) {
             session.current.outputTokens = Math.floor(outputTokens);
@@ -578,29 +572,10 @@ export class TokenBudgetService implements vscode.Disposable {
      * @param modelId    模型 id。
      * @returns 上下文上限。
      */
-    /** 最近一次上下文配置解析结果；相同模型和配置不重复刷日志。 */
-    private lastContextLimitLog = '';
-
-    /** 仅在模型、上限或来源变化时输出配置解析日志。 */
-    private logContextLimit(message: string, warning = false): void {
-        if (this.lastContextLimitLog === message) return;
-        this.lastContextLimitLog = message;
-        if (warning) Logger.warn(message);
-        else Logger.info(message);
-    }
-
-    /**
-     * 读取主模型配置并使用共享解析器，不重复维护静态表。
-     * @param providerId 提供商 id。
-     * @param modelId 模型 id。
-     * @returns 配置、静态表或默认窗口。
-     */
     private resolveContextLimit(providerId: string, modelId: string): number {
         const provider = this.deps.configManager.getProvider(providerId);
         const model = provider?.models.find((m) => m.modelId === modelId);
-        const window = resolveContextWindow(modelId, model?.contextLength);
-        this.logContextLimit(`[tokenBudget] contextLimit=${window.contextLimit} source=${window.source} model=${providerId}/${modelId}`);
-        return window.contextLimit;
+        return resolveContextWindow(modelId, model?.contextLength).contextLimit;
     }
 
     /**

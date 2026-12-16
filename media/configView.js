@@ -1044,6 +1044,14 @@
 
 
 
+    const cloud = !embedded && window.createCloudSettings?.({
+        text, t, createId, translations, renderSectionHead, renderSwitch,
+        post: message=>vscode.postMessage(message), language:()=>currentLanguage,
+        enabled:()=>!!state && !providersOnly,
+        openModal:()=>{ modalState={type:'cloud'}; render(); }, closeModal,
+        editing:()=>modalState?.type==='cloud'
+    });
+
     /** 渲染整个应用。 */
     function render() {
         const app = document.getElementById(embedded ? 'setup-providers' : 'app');
@@ -1066,10 +1074,12 @@
             ${providersOnly ? '' : renderHeader()}
             ${providersOnly ? '' : renderClaudeCard()}
             ${renderProvidersCard()}
+            ${cloud && !providersOnly ? cloud.card() : ''}
         `;
         app.querySelector('.config-modal-slot').innerHTML = renderModal();
         shell.inert = !!modalState;
         bindEvents();
+        if (cloud && !providersOnly) cloud.bind();
         applyI18n();
         renderCliUpdate();
         applyPendingAd();
@@ -1373,6 +1383,7 @@
     /** 渲染编辑模态框。 */
     function renderModal() {
         if (!modalState) return '';
+        if (modalState.type === 'cloud') return cloud.modal();
         if (modalState.type === 'deleteProvider') return renderProviderRemoval();
         if (modalState.type === 'provider') return renderProviderModal();
         return renderModelModal();
@@ -1395,6 +1406,7 @@
                         <div class="field"><label for="provider-auth-mode">${t('authMode')}</label><select id="provider-auth-mode">
                             ${['api_key', 'auth_token', 'none'].map((item) => `<option value="${item}" ${provider.authMode === item ? 'selected' : ''}>${item}</option>`).join('')}
                         </select></div>
+                        ${cloud && !providersOnly ? cloud.policy(provider) : ''}
                         <div class="checkbox-row"><input id="provider-enabled" type="checkbox" ${provider.enabled ? 'checked' : ''} /><label for="provider-enabled">${t('enabled')}</label></div>
                         <div class="checkbox-row"><input id="provider-autofetch" type="checkbox" ${provider.autoFetchModels ? 'checked' : ''} /><label for="provider-autofetch">${t('autoFetchModels')}</label></div>
                     </div>
@@ -1665,6 +1677,7 @@
 
     /** Find the original action after a list rebuild; never return focus to a same-named model on another provider. */
     function focusAfterEditor(editor) {
+        if (editor.type === 'cloud') { cloud.restoreFocus(); return; }
         const id = editor.type === 'model' || editor.type === 'deleteProvider' ? editor.providerId : editor.provider?.id;
         const card = id && document.querySelector(`[data-provider-id="${CSS.escape(id)}"]`);
         const row = editor.model && card?.querySelector(`[data-model-id="${CSS.escape(editor.model.modelId)}"]`);
@@ -1711,7 +1724,10 @@
         provider.updatedAt = Date.now();
         const apiKey = document.getElementById('provider-api-key').value.trim();
         if (provider.enabled && provider.autoFetchModels) expandedProviderIds.add(id);
+        const transport = document.getElementById('provider-image-transport');
+        if (transport && !providersOnly && !embedded) provider.imageTransport = transport.value;
         const original = existing && Object.fromEntries(['name','baseUrl','apiType','authMode','enabled','autoFetchModels'].map(key => [key, existing[key]]));
+        if (original && provider.imageTransport) original.imageTransport = existing.imageTransport || 'workspace';
         submitModal('saveProvider', { provider, original, ...(apiKey ? { apiKey } : {}) });
     }
 
@@ -1863,16 +1879,26 @@
     window.addEventListener('message', (event) => {
         const message = embedded ? event.data?.type === 'setup/providers' ? event.data.message : null : event.data;
         if (!message) return;
+        if (message.type === 'cloudStorage/result') {
+            if (cloud && !providersOnly) cloud.receive(message);
+            return;
+        }
         if (message.type === 'cli/update') {
             cliUpdateState = message.payload || { busy: false };
             renderCliUpdate();
         } else if (message.type === 'state') {
+            const modeChanged = providersOnly !== (message.providersOnly === true);
             state = message.payload;
             providersOnly = message.providersOnly === true;
+            if (modeChanged) {
+                if (modalState?.type==='cloud') cloud.clearCredentials();
+                modalState = null;
+            }
             configuredLanguage = state.configuredLanguage || 'auto';
             currentLanguage = state.resolvedLanguage || 'en';
             // A background model refresh may finish while another form is open. Keep unsaved fields intact.
             if (!modalState) render();
+            if (cloud) cloud.refresh();
         } else if (message.type === 'config/saveReceipt') {
             if (!modalState?.submissionId || modalState.submissionId !== message.submissionId) return;
             delete modalState.submissionId;

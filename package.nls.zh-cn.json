@@ -41,7 +41,7 @@
     "configuration.title": "LLS CCAI",
     "configuration.autoReloadWindow.description": "切换 Claude Code 当前模型后自动重新加载窗口。",
     "configuration.language.description": "LLS CCAI 设置界面的显示语言。Auto 会跟随 VS Code 显示语言。",
-    "configuration.relay.debugRecord.description": "在 .LLSOAI 保存 Relay 诊断摘要（请求 ID、时间、大小和状态）。默认关闭，不保存请求或响应正文。",
+    "configuration.relay.debugRecord.description": "额外保存 Relay 诊断摘要（请求 ID、时间、大小和状态），默认关闭。此设置不控制主区与左侧并行区自动保存到 .LLSOAI/chat/ 的请求体快照。",
     "configuration.taskFlowBypassPermissions.description": "启用后，一键写入 Claude Code 配置时会设置 initialPermissionMode=bypassPermissions 和 allowDangerouslySkipPermissions=true。仅建议在可信沙箱环境使用。",
     "configuration.taskFlow.target.description": "externalClaudeCode 聚焦 Claude Code 并复制提示词，由用户手动粘贴发送；builtinChat 直接发送到已绑定的内置聊天。",
     "configuration.chat.enabled.description": "内置聊天的兼容标记（默认关闭）。打开聊天取决于安装引导是否就绪，不由此标记控制。",

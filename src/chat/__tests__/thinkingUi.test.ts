@@ -12,6 +12,8 @@ class Element {
     public className = ''; public textContent = ''; public open = false;
     public dataset: Record<string, string> = {};
     public children: Element[] = [];
+    public get lastElementChild(): Element | undefined { return this.children.at(-1); }
+    public get childElementCount(): number { return this.children.length; }
     private parent?: Element;
     /** Match Node.contains, including the node itself. */
     public contains(node:Element):boolean { return this===node || this.children.some(child=>child.contains(node)); }
@@ -39,12 +41,12 @@ class Element {
 }
 
 /** Start isolated per-Webview state with actual localized controller code. */
-function fixture() {
+function fixture(id = 'thinking:1:0') {
     const window: any = {};
     runInNewContext(source, { window, document: { createElement: (tag: string) => new Element(tag) } });
     const ui = window.createThinkingUi('zh-cn');
     const container = new Element();
-    const segment = { id: 'thinking:1:0', kind: 'markdown', text: '> 💭 原始内容', thinking: { text: '原始内容', complete: false } };
+    const segment = { id, kind: 'markdown', text: '> 💭 原始内容', thinking: { text: '原始内容', complete: false } };
     const anchor: Element = ui.render(container, segment, 'message-one');
     const root = anchor.querySelector('.thinking-disclosure');
     return { ui, container, segment, anchor, root, panel: root.querySelector('details'), body: root.querySelector('.thinking-disclosure__block') };
@@ -92,41 +94,60 @@ test('thinking contains literal visible text only and does not capture ordinary 
     assert.equal(f.ui.visible({ kind: 'markdown', thinking: { text: ' ', complete: true } }), null);
 });
 
-/** Thinking across requests shares one reply disclosure without moving intervening tool nodes or losing member text. */
-test('multiple thinking blocks share one disclosure with isolated request members and stable in-place updates', () => {
+/** Multiple requests in one CLI turn have distinct controls even when the provider reuses a block ID. */
+test('thinking stays beside its own request, with isolated manual state and stable streaming nodes', () => {
     const f = fixture();
+    const render = (requestId: string, id = f.segment.id): Element => f.ui.render(f.container,
+        { ...f.segment, id, requestId, responseMessageId: 'shared-response' }, 'message-one');
+    const first = render('r1');
+    const firstPanel = first.querySelector('details');
+    f.ui.update(first, { ...f.segment, thinking: { text: 'first', complete: true } }, true);
+    assert.equal(firstPanel.open, false);
     const tool = new Element(); tool.className = 'tool'; f.container.appendChild(tool);
-    const second = { ...f.segment, id: 'thinking:2:0', requestId: 'request-two', thinking: { text: '第二段思考', complete: false } };
-    const anchor: Element = f.ui.render(f.container, second, 'message-one');
-    assert.equal(f.container.querySelectorAll('.thinking-disclosure').length, 1);
-    assert.equal(f.container.querySelectorAll('details').length, 1);
-    assert.equal(f.container.children[1], tool);
-    assert.equal(f.container.children[2], anchor);
-    assert.equal(anchor.dataset.segmentId, 'thinking:2:0');
-    const blocks = f.root.querySelectorAll('.thinking-disclosure__block');
-    assert.deepEqual(blocks.map(block => block.textContent), ['原始内容', '第二段思考']);
-    f.ui.update(f.anchor, { ...f.segment, thinking: { text: '第一段已完成', complete: true } }, true);
-    assert.equal(f.panel.open, true, 'A second incomplete block keeps the one disclosure active');
-    f.panel.querySelector('summary').handlers.get('click')!(); f.panel.open = false;
-    f.ui.update(anchor, { ...second, thinking: { text: '第二段新增内容', complete: false } }, true);
-    assert.equal(f.panel.open, false, 'New member content respects the reply-level manual collapse');
-    assert.equal(f.root.querySelectorAll('.thinking-disclosure__block')[0], blocks[0]);
-    assert.equal(f.root.querySelectorAll('.thinking-disclosure__block')[1], blocks[1]);
-    assert.equal(blocks[0].textContent, '第一段已完成'); assert.equal(blocks[1].textContent, '第二段新增内容');
-    const same: Element = f.ui.render(f.container, second, 'message-one');
-    assert.equal(same, anchor); assert.equal(f.root.querySelectorAll('.thinking-disclosure__block').length, 2);
-    f.ui.update(anchor, { ...second, thinking: { text: '第二段已完成', complete: true } }, true);
-    assert.equal(f.root.dataset.complete, 'true'); assert.equal(f.root.dataset.pending, 'false');
-    const repeatedId = f.ui.render(f.container, { ...second, requestId: 'request-three' }, 'message-one');
-    assert.notEqual(repeatedId, anchor); assert.equal(f.root.querySelectorAll('.thinking-disclosure__block').length, 3);
-    const other = new Element(); f.ui.render(other, second, 'another-reply');
-    assert.equal(other.querySelectorAll('.thinking-disclosure').length, 1);
-    const otherUi = fixture(); assert.equal(otherUi.container.querySelectorAll('.thinking-disclosure__block').length, 1);
+    const second = render('r2');
+    const secondPanel = second.querySelector('details');
+    const secondBlock = second.querySelector('.thinking-disclosure__block');
+    f.ui.settle(f.container, true);
+    assert.deepEqual(f.container.children, [f.anchor, first, tool, second]);
+    assert.equal(firstPanel.open, false);
+    assert.equal(secondPanel.open, true);
+    secondPanel.querySelector('summary').handlers.get('click')!(); secondPanel.open = false;
+    f.ui.update(second, { ...f.segment, thinking: { text: 'updated', complete: false } }, true);
+    assert.equal(secondPanel.open, false);
+    assert.equal(second.querySelector('.thinking-disclosure__block'), secondBlock);
+    assert.equal(secondBlock.textContent, 'updated');
+    assert.equal(first.querySelector('.thinking-disclosure__block').textContent, 'first');
+    const third = render('r3');
+    f.ui.settle(f.container,true);
+    assert.equal(third.querySelector('details').open,true);
+    assert.equal(secondPanel.open,false);
+    assert.equal(render('r3'),third);
+    render('r3', 'thinking:3:2');
+    assert.equal(third.querySelectorAll('.thinking-disclosure__block').length,2);
+    assert.equal(f.container.querySelectorAll('details').length,4);
+});
+
+test('missing request IDs use the usage context, response ID, or CLI message ordinal', () => {
+    const f = fixture();
+    const render = (id:string, fields = {}) => f.ui.render(f.container, {...f.segment,id,...fields}, 'message-one');
+    render('thinking:1:2');
+    assert.equal(f.root.querySelectorAll('.thinking-disclosure__block').length, 2);
+    const tool = new Element(); f.container.appendChild(tool);
+    const next = render('thinking:2:0');
+    assert.ok(next.querySelector('details'));
+    const response = render('a', {responseMessageId:'response-a'});
+    render('b', {responseMessageId:'response-a'});
+    assert.equal(response.querySelectorAll('.thinking-disclosure__block').length, 2);
+    assert.ok(render('c', {responseMessageId:'response-b'}).querySelector('details'));
+    const usage = render('d', {requestUsage:{context:{requestId:'usage-id'}}});
+    render('e', {requestId:'usage-id'});
+    assert.equal(usage.querySelectorAll('.thinking-disclosure__block').length,2);
+    assert.equal(f.container.querySelectorAll('details').length,5);
 });
 
 /** A streaming replacement can detach one anchor while its siblings and the container survive. */
 test('L06 removed thinking anchors are not reused or counted twice', () => {
-    const f=fixture(), second={...f.segment,id:'second',thinking:{text:'second fixture',complete:false}};
+    const f=fixture(), second={...f.segment,id:'thinking:1:1',thinking:{text:'second fixture',complete:false}};
     const other:Element=f.ui.render(f.container,second,'message-one');
     other.remove(); const again:Element=f.ui.render(f.container,second,'message-one');
     assert.ok(f.container.contains(again));assert.notEqual(again,other);
@@ -138,9 +159,9 @@ test('L06 removed thinking anchors are not reused or counted twice', () => {
     assert.equal(f.container.querySelectorAll('details').length,1);
 });
 
-/** Legacy and structured thinking can share one reply without deduplicating distinct id-less historical blocks. */
+/** ID-less blocks only share a disclosure with their immediate legacy neighbors. */
 test('grouped thinking settles only when all members complete and keeps ordered legacy text', () => {
-    const f = fixture();
+    const f = fixture('legacy-first');
     const legacy = f.ui.render(f.container, { kind: 'markdown', text: '> 💭 历史第一段\n> 下一行' }, 'message-one');
     const another = f.ui.render(f.container, { kind: 'markdown', text: '> 💭 历史第二段' }, 'message-one');
     assert.notEqual(legacy, another);

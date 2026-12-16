@@ -4,21 +4,41 @@
 .github/**
 src/**
 node_modules/**
-!node_modules/js-tiktoken/**
-!node_modules/base64-js/**
-!node_modules/htmlparser2/**
-!node_modules/entities/**
-!node_modules/domhandler/**
-!node_modules/domutils/**
-!node_modules/domelementtype/**
-!node_modules/dom-serializer/**
-!node_modules/ws/**
-!node_modules/jpeg-js/**
-!node_modules/pngjs/**
-!node_modules/image-size/**
-!node_modules/@cwasm/webp/**
-!node_modules/@canvas/image-data/**
-!node_modules/omggif/**
+# Keep production entry points, runtime data and license notices. Broad package
+# negations also re-include maps, fixtures and snapshots with vsce 2.x.
+!node_modules/@(js-tiktoken|base64-js|htmlparser2|entities|domhandler|domutils|domelementtype|dom-serializer|ws|jpeg-js|pngjs|image-size)/@(package.json|LICENSE*|[Rr][Ee][Aa][Dd][Mm][Ee]*|*.js|*.mjs)
+!node_modules/@(js-tiktoken|htmlparser2|entities|image-size)/dist/**/*.@(js|cjs|json|mjs)
+!node_modules/@(domhandler|domutils|domelementtype|dom-serializer|ws|jpeg-js|pngjs)/lib/**/*.@(js|json)
+!node_modules/dom-serializer/node_modules/entities/@(package.json|LICENSE*|readme.md)
+!node_modules/dom-serializer/node_modules/entities/lib/**/*.@(js|json)
+!node_modules/@cwasm/webp/@(package.json|index.js|webp.wasm|readme.md)
+!node_modules/@canvas/image-data/@(package.json|index.js|browser.js|readme.md)
+!node_modules/omggif/@(package.json|omggif.js|README)
+# Cloud image SDKs: vsce enumerates the production tree. Only include CommonJS,
+# runtime data and notices. Negations override all excludes in vsce 2.x.
+!node_modules/@(@aws-sdk|@smithy|@aws)/*/@(package.json|LICENSE*|*.js)
+!node_modules/@(@aws-sdk|@smithy|@aws)/*/dist-cjs/**/*.js
+!node_modules/@(address|agentkeepalive|ali-oss|any-promise|asn1|assert-plus|asynckit|aws-sign2|aws4|bcrypt-pbkdf|bowser|builtin-status-codes|call-bind-apply-helpers|call-bound|caseless|combined-stream|content-type|copy-to|core-util-is|cos-fast-xml-parser|cos-nodejs-sdk-v5|cos-request|dashdash|dateformat|debug|default-user-agent|delayed-stream|destroy|digest-header|dunder-proto)/@(package.json|[Ll]icense*|LICENSE*|!(bench|test|tests|*.test|test-*|*.config).js)
+!node_modules/@(ecc-jsbn|ee-first|end-of-stream|end-or-error|es-define-property|es-errors|es-object-atoms|es-set-tostringtag|escape-html|extend|extend-shallow|extsprintf|forever-agent|form-data|formstream|function-bind|get-intrinsic|get-proto|get-ready|getpass|gopd|has-symbols|has-tostringtag|hasown|http-signature|humanize-ms|iconv-lite|inherits|is-class-hotfix|is-extendable|is-type-of|is-typedarray|isarray|isstream)/@(package.json|[Ll]icense*|LICENSE*|!(bench|test|tests|*.test|test-*|*.config).js)
+!node_modules/jsbn/@(package.json|LICENSE|index.js)
+!node_modules/@(js-base64|json-schema|json-stringify-safe|jsprim|jstoxml|lodash|math-intrinsics|merge-descriptors|mime|mime-db|mime-types|minimist|mkdirp|ms|mz|node-hex|oauth-sign|object-assign|object-inspect|once|os-name|osx-release|pause-stream|performance-now|platform|process-nextick-args|psl|pump|punycode|qs|querystringify)/@(package.json|[Ll]icense*|LICENSE*|!(bench|test|tests|*.test|test-*|*.config).js)
+!node_modules/@(readable-stream|requires-port|safe-buffer|safer-buffer|sax|sdk-base|semver|side-channel|side-channel-list|side-channel-map|side-channel-weakmap|sshpk|statuses|stream-http|stream-wormhole|string_decoder|strnum|thenify|thenify-all|through|to-arraybuffer|tough-cookie|tslib|tunnel-agent|tweetnacl|unescape|universalify|url-parse|urllib|util-deprecate|utility|verror|win-release|wrappy|xml2js|xmlbuilder|xtend)/@(package.json|[Ll]icense*|LICENSE*|!(bench|test|tests|*.test|test-*|*.config).js)
+!node_modules/@(address|agentkeepalive|ali-oss|asn1|asynckit|combined-stream|core-util-is|cos-request|dashdash|dateformat|delayed-stream|ecc-jsbn|extsprintf|form-data|formstream|getpass|http-signature|iconv-lite|json-schema|jsprim|node-hex|performance-now|qs|readable-stream|sax|sshpk|stream-http|string_decoder|tough-cookie|urllib|verror|xml2js|xmlbuilder)/lib/**/*.js
+!node_modules/@(ali-oss|readable-stream|string_decoder|verror)/node_modules/@(bowser|safe-buffer|core-util-is)/@(package.json|LICENSE*|[Ll]icense*|index.js)
+!node_modules/ali-oss/node_modules/bowser/src/bowser.js
+!node_modules/verror/node_modules/core-util-is/lib/util.js
+!node_modules/cos-nodejs-sdk-v5/sdk/*.js
+!node_modules/@(cos-fast-xml-parser|debug|bowser)/src/**/*.js
+!node_modules/iconv-lite/encodings/**/*.@(js|json)
+!node_modules/any-promise/register/*.js
+!node_modules/math-intrinsics/constants/*.js
+!node_modules/mime/types/*.js
+!node_modules/mime-db/db.json
+!node_modules/statuses/codes.json
+!node_modules/jstoxml/dist/jstoxml.js
+!node_modules/psl/dist/psl.cjs
+!node_modules/tslib/CopyrightNotice.txt
+!node_modules/ecc-jsbn/lib/LICENSE-jsbn
 tsconfig.json
 **/*.map
 **/*.ts

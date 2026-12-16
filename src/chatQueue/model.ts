@@ -1,6 +1,7 @@
 /** @file Durable, host-owned identities and receipt format for a single desktop conversation generation. */
 import { createHash } from 'node:crypto';
 import { isQueueAttachment, isResourceId, type QueueAttachment } from './attachments';
+import { restoreBatch } from './batch';
 
 export interface QueueIdentity {
     workspaceId: string;
@@ -19,6 +20,8 @@ export interface Binding { queueId: string; executionId: string }
 export interface Dispatch extends Binding { itemId: string; revision: number; text: string; attachments?: QueueAttachment[] }
 export interface QueueItem {
     itemId: string; submissionId: string;
+    /** Host-only correlation digest, not a delivery acknowledgement or execution grant. */
+    desktopReceipt?: string;
     /** Immutable checkpoint offset (one-based), not the task's current position on screen. */
     sequence: number; revision: number;
     origin: 'direct' | 'queued';
@@ -29,6 +32,8 @@ export interface QueueItem {
     failureReason?: 'attachment-unavailable';
     /** History may retain a private copy after the queue body is released. */
     historyAttachmentIds?: string[];
+    /** Frozen at dispatch; pins, not this metadata, control resource lifetime. */
+    historyManifest?: {revision:number; executionId:string; messageId:string; files:QueueAttachment[]};
     editor?: string;
     remote?: RemoteQueueOwner;
     /** Local submission: exact directory grant, null if private; older checkpoints have no field. */
@@ -44,7 +49,30 @@ export interface QueueEvent {
     itemId:string; executionId:string; binding:string; status:Outcome; occurredAt:number;
     result?:string; truncated?:boolean;
 }
+export interface DetailIntegrity { version:1; sha256:string }
+/** Desktop-only metadata: never reuse a display number, title or history reference for dispatch. */
+export interface DisplayBatchRow {
+    itemId: string;
+    number: number;
+    title: string;
+    attachmentCount: number;
+    resultPreview?: string;
+    previewTruncated?: boolean;
+    /** In memory only. Verified locators use a separate private index on disk so
+     * strict older batch readers retain the completed row but cannot open it. */
+    detailRef?: {executionId: string; completedAt: number; rootKey: string; integrity?: DetailIntegrity};
+}
+export interface DisplayBatch {
+    format: 1;
+    atVersion: number;
+    id: string;
+    nextNumber: number;
+    rows: DisplayBatchRow[];
+}
 export interface QueueSnapshot {
+    displayBatch?: DisplayBatch;
+    /** Bounded, host-private display rows from closed batches, not an execution or authorization source. */
+    priorResults?: DisplayBatchRow[];
     pendingResults?:QueueEvent[];
     // Schema 3 protects phone-edited desktop tasks from older writers that cannot recheck their dispatch grant.
     schema: 1 | 2 | 3; queueId: string; queueVersion: number; pausedReason: PauseReason | null;
@@ -82,6 +110,7 @@ export function decodeSnapshot(body: string, queueId: string): QueueSnapshot {
     for (const [i, item] of s.items.entries()) {
         if (!item || !nonempty(item.itemId) || items.has(item.itemId) || !nonempty(item.submissionId) || submissions.has(item.submissionId)
             || item.sequence !== i + 1 || !Number.isSafeInteger(item.revision) || item.revision < 1 || !['direct','queued'].includes(item.origin)) throw invalid();
+        if (item.desktopReceipt !== undefined && (item.remote || typeof item.desktopReceipt !== 'string' || !queueDigest.test(item.desktopReceipt))) throw invalid();
         if (item.desktopBinding !== undefined && (item.remote || item.directOnly ||
             (item.desktopBinding !== null && (typeof item.desktopBinding !== 'string' || !queueDigest.test(item.desktopBinding))))) throw invalid();
         if (item.desktopEdited !== undefined && (item.desktopEdited !== true || !item.desktopBinding || s.schema !== 3)) throw invalid();
@@ -97,6 +126,13 @@ export function decodeSnapshot(body: string, queueId: string): QueueSnapshot {
             || new Set(attachments.map(a => a.id)).size !== attachments.length || item.directOnly)) throw invalid();
         if (history !== undefined && (!Array.isArray(history) || !history.length || !history.every(isResourceId)
             || new Set(history).size !== history.length)) throw invalid();
+        // Optional evidence must never make an otherwise valid old queue unreadable.
+        // Ignore malformed or incomplete manifests; missing proof disables resend.
+        const manifest=item.historyManifest;
+        if (manifest !== undefined && (!manifest || !history || history.length>128 || manifest.revision!==item.revision
+            || manifest.executionId!==item.execution?.id || typeof manifest.messageId!=='string' || !/^msg-[a-f0-9]{64}$/.test(manifest.messageId)
+            || !Array.isArray(manifest.files) || manifest.files.length!==history.length
+            || !manifest.files.every((a,index)=>isQueueAttachment(a) && a.name.length<=255 && !a.sourcePath && !a.remoteImage && a.id===history[index]))) delete item.historyManifest;
         if (item.failureReason !== undefined && (item.failureReason !== 'attachment-unavailable' || state !== 'failed' || !attachments)) throw invalid();
         const retainedFailure = state === 'failed' && (item.text !== undefined || attachments !== undefined);
         if (hasBody || retainedFailure) {
@@ -133,5 +169,7 @@ export function decodeSnapshot(body: string, queueId: string): QueueSnapshot {
             if(seen.has(key))throw invalid();seen.add(key);
         }
     }
+    // Display metadata is optional and never relaxes the execution or outbox checks above.
+    restoreBatch(s);
     return s;
 }

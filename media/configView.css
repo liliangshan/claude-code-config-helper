@@ -1278,3 +1278,91 @@ textarea {
     .providers-heading > .section-icon { display: none; }
     .providers-heading .section-head-text h2 { font-size: 15px; }
 }
+
+/* Image storage shares provider surfaces and buttons, scoped additions only. */
+.cloud-settings, .cloud-modal, .cloud-policy { overflow-wrap: anywhere; min-width: 0; }
+.cloud-settings .providers-heading > button {
+    width: auto; max-width: 100%; min-height: 32px; padding: 6px 10px; font-size: 12px; white-space: normal;
+}
+.cloud-settings .cloud-info, .cloud-settings .field, .cloud-modal .field,
+.cloud-settings select, .cloud-modal :is(input, select), .cloud-policy select { min-width: 0; max-width: 100%; }
+.cloud-settings .cloud-info { flex: 1 1 auto; }
+.cloud-settings .card-actions { flex-wrap: wrap; max-width: 100%; }
+.cloud-settings .card-actions button, .cloud-modal button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.cloud-settings .cloud-note, .cloud-modal .cloud-note, .cloud-policy small {
+    color: var(--muted); line-height: 1.5; font-size: 12px; margin: 0;
+}
+.cloud-settings .cloud-controls { display: flex; align-items: flex-end; gap: 8px; margin: 12px 0; }
+.cloud-controls .field { flex: 1 1 auto; }
+.cloud-controls > .cloud-note { align-self: center; }
+.cloud-controls > button { flex: 0 0 auto; min-height: 30px; font-size: 12px; white-space: nowrap; }
+@media (min-width: 761px) {
+    .cloud-settings .cloud-row .card-actions { flex: 0 0 auto; max-width: 55%; justify-content: flex-end; }
+}
+@media (max-width: 520px) {
+    .cloud-settings .cloud-row .card-actions { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+    .cloud-settings .cloud-row .card-actions button { width: 100%; }
+}
+.cloud-settings .cloud-model { border-top: 1px solid var(--border); padding-top: 14px; margin-top: 14px; }
+.cloud-model .cloud-toggle { display: flex; align-items: center; gap: 9px; margin: 0; }
+.cloud-settings .cloud-url-fetch { display: grid; gap: 6px; min-width: 0; }
+.cloud-settings .cloud-retention { display: grid; gap: 8px; min-width: 0; }
+.cloud-retention .cloud-days-row, .cloud-retention .cloud-report {
+    display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; min-width: 0;
+}
+.cloud-retention .cloud-days-row .field { flex: 1 1 150px; }
+.cloud-retention .cloud-days-row input { width: 100%; min-width: 0; }
+.cloud-retention .cloud-days-row input:invalid { border-color: var(--danger-label); }
+.cloud-retention .cloud-days-row .card-actions { flex: 0 1 auto; max-width: 100%; }
+.cloud-retention .cloud-report .cloud-note { flex: 1 1 200px; min-width: 0; }
+.cloud-retention .cloud-report button { font-size: 12px; }
+.cloud-retention #cloud-impact:empty { display: none; }
+.cloud-retention #cloud-days:focus-visible { outline: 2px solid var(--vscode-focusBorder, currentColor); outline-offset: 2px; }
+@media (max-width: 520px) {
+    .cloud-settings .cloud-retention .card-actions { width: 100%; }
+    .cloud-retention #cloud-preview { grid-column: 1 / -1; }
+}
+.cloud-model .switch input { min-height: 0; margin: 0; padding: 0; border: 0; }
+.cloud-model .switch:has(:disabled) { opacity: .6; }
+.cloud-model .switch input:disabled + span { cursor: not-allowed; }
+.cloud-settings .cloud-status:not(:empty) { margin: 10px 0; font-size: 12px; line-height: 1.55; }
+.cloud-status[data-error], .cloud-modal .cloud-status[data-error] { color: var(--danger-label); }
+.cloud-settings :is(button,select):focus-visible, .cloud-modal :focus-visible, .cloud-policy select:focus-visible,
+.cloud-model .switch input:focus-visible + span { outline: 2px solid var(--vscode-focusBorder, currentColor); outline-offset: 2px; }
+.cloud-modal { display: flex; flex-direction: column; overflow: hidden; }
+.cloud-modal h2 { margin: 0 0 12px; }
+.cloud-modal .cloud-fields { min-height: 0; overflow: auto; padding: 4px; margin: 0 -4px; }
+.cloud-modal .grid { align-items: start; }
+.cloud-modal .cloud-key-fields { grid-column: 1 / -1; min-width: 0; }
+.cloud-modal .cloud-key-fields input { width: 100%; box-sizing: border-box; }
+.cloud-modal .modal-footer { align-items: center; flex-wrap: wrap; border-top: 1px solid var(--border); padding-top: 12px; }
+.cloud-modal .cloud-status { flex: 1 1 180px; min-width: 0; font-size: 12px; line-height: 1.5; }
+.cloud-modal .cloud-status[data-success] { color: var(--vscode-testing-iconPassed, var(--fg)); }
+.cloud-modal .cloud-status[data-hint] { color: var(--muted); }
+.cloud-modal .cloud-status[data-public], .cloud-modal .cloud-public-note, .cloud-settings .cloud-public-note {
+    color: var(--vscode-editorWarning-foreground, var(--fg));
+}
+.cloud-settings .cloud-public-note { margin-top: 4px; }
+.cloud-modal .cloud-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; max-width: 100%; }
+.cloud-modal .cloud-actions button { flex: 0 0 auto; }
+.cloud-settings [hidden], .cloud-modal [hidden] { display: none !important; }
+@media (max-width: 520px) {
+    .cloud-settings .providers-heading > button { max-width: 42vw; }
+    .cloud-modal .modal-footer { margin-top: 8px; gap: 6px; }
+    .cloud-modal .cloud-status:empty { display: none; }
+    .cloud-modal .cloud-status:not(:empty) { flex-basis: 100%; }
+    .cloud-modal .cloud-actions { gap: 6px; }
+}
+@media (max-width: 380px) {
+    .cloud-modal .cloud-actions { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); width: 100%; }
+    .cloud-modal #cloud-test { grid-column: 1 / -1; grid-row: 1; }
+    .cloud-modal #cloud-cancel, .cloud-modal #cloud-save { grid-row: 2; }
+}
+@media (forced-colors: active) {
+    .cloud-settings .switch-slider::before { forced-color-adjust: none; background: ButtonText; }
+    .cloud-settings .switch input:checked + span { outline: 1px solid Highlight; }
+    .cloud-retention button { border: 1px solid ButtonText; }
+    .cloud-retention button:disabled { border-color: GrayText; }
+    .cloud-modal .cloud-actions button:not(:focus-visible) { outline: 1px solid ButtonText; outline-offset: -1px; }
+    .cloud-modal .cloud-actions button:disabled { outline-color: GrayText; }
+}

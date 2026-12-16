@@ -26,8 +26,10 @@ import { configureSetup } from './setup/entry';
 import { applyPendingSetupReset } from './setup/resetRequest';
 import { requireSetup } from './setup/gate';
 import { configureImages } from './imageTools/entry';
+import { configureCloudStorage } from './cloudStorage/entry';
 import { configureEditorChat } from './editorChat/entry';
 import { configureRemoteWorkspace } from './remoteWorkspace/entry';
+import { notifyRemoteChange } from './remoteWorkspace/registry';
 import { ChatViewHost } from './chat/chatViewHost';
 import { createCliLifecycleServices, registerChatCliStatusHandlers } from './chatRuntime/cliLifecycle';
 import { chatSessionState, restorePersistedChatSession } from './chatRuntime/chatSession';
@@ -113,6 +115,7 @@ function registerDisposables(
     context.subscriptions.push(configManager, chatViewHost, llsTaskService);
     if (routes.normal.process) context.subscriptions.push(routes.normal.process);
     context.subscriptions.push(llsTaskService.onDidChange(() => {
+        notifyRemoteChange();
         void postChatTaskFlowStatus();
         // 工作流被清空或全部任务完成时，把切到任务流模型的主 CLI 还原回原主模型。
         // updateTaskStatuses 与 clear 都会触发 onDidChange，因此最后一个任务被标记
@@ -153,6 +156,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     restorePersistedChatSession();
 
     const services = createCoreServices(context);
+    configureCloudStorage(context, services.configManager);
     await configureImages(context, services.configManager).catch(() => Logger.warn('Image configuration initialization failed; open image settings for details.'));
     configureSetup(context, services.configManager);
     configureEditorChat(context, services.configManager);

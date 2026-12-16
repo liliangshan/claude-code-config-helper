@@ -8,6 +8,7 @@
 import * as vscode from 'vscode';
 
 import { OUTPUT_CHANNEL_NAME } from './constants';
+import { redactCloudText } from './cloudStorage/redaction';
 
 /**
  * 日志级别。
@@ -84,14 +85,8 @@ export class Logger {
      * 内部统一格式化并写入 OutputChannel。
      */
     private static write(level: LogLevel, message: string, meta?: unknown): void {
-        if (!Logger.channel) {
-            // 未初始化时降级到 console，避免完全静默
-            // eslint-disable-next-line no-console
-            console.log(`[claude-router][${level}] ${message}`, meta ?? '');
-            return;
-        }
         const ts = new Date().toISOString();
-        let line = `[${ts}] [${level.toUpperCase()}] ${message}`;
+        let line = Logger.channel ? `[${ts}] [${level.toUpperCase()}] ${message}` : `[claude-router][${level}] ${message}`;
         if (meta !== undefined) {
             try {
                 const text =
@@ -101,6 +96,8 @@ export class Logger {
                 line += `\n[unserializable meta]`;
             }
         }
-        Logger.channel.appendLine(line);
+        const safe=redactCloudText(line);
+        if (Logger.channel) Logger.channel.appendLine(safe);
+        else console.log(safe);
     }
 }

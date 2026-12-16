@@ -1,4 +1,5 @@
 /** @file Bounded plain-text tool output projection; never transmit credentials or inline binary blobs. */
+import { redactCloudText } from '../cloudStorage/redaction';
 export const TOOL_RESULT_LIMIT = 16000;
 
 /** Clip JavaScript UTF-16 units without leaving an isolated high surrogate at the boundary. */
@@ -39,7 +40,7 @@ function redactFields(text: string): string {
 /** Redact before clipping; reject oversized payloads rather than scanning or exposing a partly redacted prefix. */
 export function safeToolResult(value: string, secrets: string[] = [], limit = TOOL_RESULT_LIMIT): { text: string; truncated: boolean } {
     if (value.length > 1024 * 1024) return { text: clipToolText('[OUTPUT OMITTED: exceeds safe processing limit]', limit), truncated: true };
-    let text = value;
+    let text = redactCloudText(value);
     for (const secret of secrets.filter(secret => secret.length >= 8).sort((a, b) => b.length - a.length)) {
         for (const variant of new Set([secret, JSON.stringify(secret).slice(1, -1), encodeURIComponent(secret)])) text = text.split(variant).join('[REDACTED]');
     }

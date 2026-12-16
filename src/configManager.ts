@@ -220,13 +220,7 @@ export class ConfigManager implements vscode.Disposable {
         this.changeEmitter.fire();
     }
 
-    /**
-     * 读取是否开启 Relay 请求 messages 调试落盘。
-     *
-     * 默认关闭：开启后每次转发都要做一次内容去重与追加写盘，属于纯排障开销。
-     *
-     * @returns true 表示允许 DebugRecorder 写 .LLSOAI/chat/yyyy-MM-dd/yyyy-MM-dd.jsonl。
-     */
+    /** 仅控制额外的 Relay 诊断元数据，不影响主区和左侧并行区的请求体快照。 */
     public getRelayDebugRecordEnabled(): boolean {
         return vscode.workspace
             .getConfiguration(CCAI_NAMESPACE)
@@ -373,8 +367,9 @@ export class ConfigManager implements vscode.Disposable {
             if (apiKey !== undefined && original.baseUrl !== previous.baseUrl && provider.baseUrl !== previous.baseUrl) {
                 throw new Error('提供商地址已变更，请重新核对地址后再保存密钥。');
             }
-            const patch = Object.fromEntries((['name','baseUrl','apiType','authMode','enabled','autoFetchModels'] as const)
-                .filter(key => original[key] !== provider[key]).map(key => [key,provider[key]]));
+            const patch = Object.fromEntries((['name','baseUrl','apiType','authMode','enabled','autoFetchModels','imageTransport'] as const)
+                .filter(key => original[key] !== provider[key] && (key!=='imageTransport' || provider[key]!==undefined))
+                .map(key => [key,provider[key]]));
             provider = { ...previous, ...patch };
         }
         const normalized = this.normalizeProvider({
@@ -776,6 +771,11 @@ export class ConfigManager implements vscode.Disposable {
             name: provider.name || '未命名提供商',
             baseUrl: provider.baseUrl || '',
             apiType: provider.apiType || 'openai-compatible',
+            // Missing legacy values still require separate approval of the actual model.
+            // Unknown policy values must not silently enable uploads.
+            ...(provider.imageTransport===undefined ? {} : {
+                imageTransport: provider.imageTransport==='workspace' ? 'workspace' as const : 'inline' as const
+            }),
             models: Array.isArray(provider.models)
                 ? provider.models.map((model) => this.normalizeModel(model))
                 : [],

@@ -3,6 +3,7 @@ import type { ApiType } from '../types';
 import type { RequestUsageContext } from './requestUsage';
 import { SseStreamPrefix } from './sseStreamPrefix';
 import { safeRelayDiagnostic } from './failureDiagnostics';
+import { signedText } from '../cloudStorage/redaction';
 
 /** 原始状态与本地映射状态分别保存；未知不得当作成功。 */
 export interface RelayRequestOutcome {
@@ -72,7 +73,8 @@ export class RequestOutcomeReporter {
     public headers(status: number | undefined, retryAfter?: string | string[]): void {
         if (this.reported) return;
         this.value.upstreamStatus = status;
-        this.value.retryAfter = Array.isArray(retryAfter) ? retryAfter[0] : retryAfter;
+        const retry = Array.isArray(retryAfter) ? retryAfter[0] : retryAfter;
+        this.value.retryAfter = retry && signedText(retry,this.secrets) ? undefined : retry;
         if (status && status >= 400) this.fail('upstream_http');
     }
     /** Preserve the first failure stage/code and optionally retain its redacted explanation. */
@@ -80,7 +82,7 @@ export class RequestOutcomeReporter {
         if (this.reported) return;
         if (!this.value.stage || this.value.stage === stage) this.detail(message);
         if (!this.value.stage) this.value.stage = stage;
-        if (code && !this.value.code) this.value.code = code;
+        if (code && !this.value.code) this.value.code = signedText(code,this.secrets) ? 'upstream_error' : code;
         this.value.status = aborted && this.value.status !== 'error' ? 'aborted' : 'error';
     }
     /** Extract protocol failure codes plus bounded error.message only; successful response content is never logged. */

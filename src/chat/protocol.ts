@@ -72,10 +72,11 @@ export interface ChatSegment {
          * - `running`：工具正在执行
          * - `success`：执行成功
          * - `failed`：执行失败（其他类错误）
+         * - `interrupted`：原宿主已中断，工具没有可确认的终态；不代表成功或失败。
          * - `permission_denied`：被 Claude CLI 权限策略拦截，需要用户调整
          *   `claudeCodeConfigHelper.chat.permissionMode` 或在 VS Code 终端手动执行
          */
-        status: 'pending' | 'running' | 'success' | 'failed' | 'permission_denied';
+        status: 'pending' | 'running' | 'success' | 'failed' | 'permission_denied' | 'interrupted';
         /** 工具调用摘要（一行紧凑展示，前端可在此基础上按工具名替换）。 */
         summary?: string;
         /** 工具调用详情（默认为 input 的 pretty JSON，前端可按工具名特化展示）。 */
@@ -168,14 +169,16 @@ export interface ChatMessage {
     /**
      * 消息原始文本。
      *
-     * 对 user 消息：保存调用 `appendLocalChatMessage('user', text, segments)`
-     * 时传入的完整 prompt 文本（含通过附件构造出来的 `@file` 标记）。前端
-     * Webview 渲染 user 消息时会优先读取该字段；重发功能也依赖它，确保
-     * 重发出去的内容与首次发送时等价。
+     * 普通用户消息保留原始输入及普通文件引用。受管附件消息只保留用户正文；
+     * 重发时宿主根据独立的冻结清单重建派发引用，不从此字段解析文件。
      */
     text?: string;
-    /** Render user segments instead of the resend prompt, which contains private queue references. */
+    /** Managed user messages are projected before transport. No private paths in display text. */
     privateAttachmentPrompt?: true;
+    /** Host-only link to an ordered queue manifest. Never accepted from a renderer. */
+    attachmentBinding?: {queueId:string; itemId:string; revision:number; executionId:string; digest:string};
+    /** Display-only: a legacy or native row with no verifiable resend source. */
+    attachmentUnavailable?: true;
     /** Explicit remote command provenance; never inferred from active focus or message text. */
     remoteCommandId?: string;
     /** 是否仍在流式生成中。 */
@@ -205,6 +208,11 @@ export interface ChatComposerAttachment {
     /** 当前选中的文本，仅在有选区时填充。 */
     selectedText?: string;
 }
+
+/** Volatile editor contents, never part of queue evidence or a persisted view state. */
+export interface PendingComposerDraft {text:string;attachments:ChatComposerAttachment[];original:boolean}
+export type MainDraftRequest = {queueId:string;viewGeneration:string;submissionId:string;receiptKey:string} & (
+    {type:'composer/pendingDraft';draft?:PendingComposerDraft} | {type:'composer/recoverDraft'});
 
 /** Chat 输入框底部模型切换选项。 */
 export interface ChatModelOption {
@@ -271,8 +279,63 @@ export type ChatUiLanguage = 'en' | 'zh-cn' | 'zh-tw' | 'ko' | 'ja' | 'fr' | 'de
 /** 恢复 UI 仅接收身份和状态，不传原始 prompt。 */
 export type RequestRecoveryViewState = Omit<import('../chatRuntime/requestRecovery').RecoveryContext, 'originalPrompt' | 'lastFailure'>;
 
+export interface NativeTodoSnapshot {
+    revision: number;
+    items: {status: 'pending' | 'in_progress' | 'completed'; content: string; activeForm?: string}[];
+}
+
+/** Main sidebar only. No file names, native offsets or mutable session identifiers cross this boundary. */
+export interface MainHistoryState {
+    /** Only a delivery covering the live edge can advance the renderer's read watermark. */
+    contentRevision?: number;
+    readRevision?: number;
+    unreadRevision?: number;
+    /** Absent: no reliable evidence. An empty list explicitly clears the native panel. */
+    nativeTodo?: NativeTodoSnapshot;
+    generation: string;
+    /** Monotonic within the generation. Absent only on pre-viewport hosts. */
+    revision?: number;
+    /** One-use neighboring page handles; absent at the corresponding edge. */
+    older?: string;
+    newer?: string;
+    /** New live rows are not adjacent to this historical window. */
+    unseen?: boolean;
+    /** No verified join between the live window and disk. Do not guess from text. */
+    reload?: boolean;
+    /** One-use handle for a separate read-only JSONL snapshot, never a path. */
+    native?: string;
+    readOnly?: boolean;
+    /** Exact subset of displayed user IDs still addressable in the live session. */
+    resendIds: string[];
+}
+
+export type MainHistoryRequest = { requestId: string; generation: string } & (
+    | { type: 'mainHistory/older' | 'mainHistory/newer' | 'mainHistory/native'; pageId: string }
+    | { type: 'mainHistory/latest' }
+);
+
+export interface MainHistoryViewport {
+    type: 'mainHistory/viewport'; generation: string;
+    revision: number; sequence: number; following: boolean; anchorId?: string;
+    /** Highest actually rendered live content, never a state-only notification. */
+    contentRevision?: number;
+    /** Keep revision unchanged when a proposed mutation would evict a reader. */
+    rejectedRevision?: number;
+}
+export interface WindowChange { baseRevision: number; nextRevision: number }
+
+/** Restore prepends only the missing cache prefix. Latest replaces the display, never the live session. */
+export type MainHistoryUpdate = Partial<WindowChange> & {
+    type: 'mainHistory/page'; direction: 'older' | 'newer' | 'latest' | 'restore' | 'native' | 'follow';
+    requestId?: string; generation: string;
+    messages: ChatMessage[]; dropIds: string[]; mainHistory: MainHistoryState;
+    error?: 'retry' | 'reload';
+};
+
 /** 扩展宿主发送给 Webview 的消息。 */
 export type ExtensionToWebview =
+    | MainHistoryUpdate
+    | { type: 'mainHistory/state'; mainHistory: MainHistoryState }
     | import('../chatQueue/protocol').QueueMessage
     | import('../imageTools/types').ImageWebviewMessage
     | {
@@ -291,6 +354,8 @@ export type ExtensionToWebview =
       }
     | {
           type: 'session/init'; messages: ChatMessage[]; cliPath: string;
+          /** Only the main sidebar receives a paged display generation. */
+          mainHistory?: MainHistoryState;
           /** Explicit history selection replaces the visible transcript even when message IDs match the cache. */
           replace?: boolean;
           /** Independent-chat page navigation must not reset actual execution or recovery state. */
@@ -303,36 +368,27 @@ export type ExtensionToWebview =
     | { type: 'sessions/list/result'; sessions: SessionListItem[] }
     | { type: 'request/recovery'; state: RequestRecoveryViewState | null }
     | { type: 'request/usage'; summary: RequestUsageSummary }
-    | { type: 'message/append'; message: ChatMessage }
-    | { type: 'message/patch'; id: string; segments: ChatSegment[]; pending?: boolean; append?: boolean; historyOnly?: boolean }
+    | (Partial<WindowChange> & { type: 'message/append'; message: ChatMessage; mainHistory?: MainHistoryState; dropIds?: string[] })
+    | { type: 'message/patch'; id: string; segments: ChatSegment[]; pending?: boolean; append?: boolean; historyOnly?: boolean; generation?: string;
+          contentRevision?: number; nativeTodo?: NativeTodoSnapshot }
     | {
-          /**
-           * 局部截断消息列表。
-           *
-           * 用于"重发"等场景：只删除从 `fromIndex` 起（含自身）的所有消息节点，
-           * 而不像 `session/init` 那样把整个消息容器全量重建。这样可以避免
-           * 重绘期间 scrollTop 跳到 0 又被随后的 append 拉到底部产生的"闪滚"。
-           *
-           * `fromIndex` 与每条消息节点上的 `data-index` 对应：扩展端用消息在
-           * `chatMessages` 数组中的下标，Webview 端在 `appendMessage` 渲染时
-           * 写入 `dataset.index` 作为稳定的"位置坐标"。
-           */
           type: 'messages/truncate';
-          /** 起始消息索引（基于 chatMessages 数组的下标）。 */
+          resendRequestId?: string;
+          /** Legacy non-paged renderer only. A paged main view must use IDs, never this offset. */
           fromIndex: number;
+          fromId?: string;
+          dropIds?: string[];
+          /** Rotate on resend. A non-contiguous retained prefix needs a bounded replacement. */
+          generation?: string;
+          mainHistory?: MainHistoryState;
+          replacement?: ChatMessage[];
       }
     | {
-          /**
-           * 丢弃消息列表头部最早的若干条。
-           *
-           * 扩展端在内存消息数超过窗口上限时会裁掉最早的消息；若不同步告知
-           * Webview，双方的消息 id 序列就会失配，随后每次 `session/init` 都会被
-           * 判定为"新会话"而触发全量清空重绘（表现为聊天区从顶部滚到底部）。
-           * 同时 `data-index` 也会与扩展端数组下标错位，影响 `messages/truncate`。
-           */
           type: 'messages/dropHead';
-          /** 需要从头部移除的消息条数。 */
+          /** Independent chat uses count; main chat retires live permissions by ID, not historical DOM nodes. */
           count: number;
+          ids?: string[];
+          mainHistory?: MainHistoryState;
       }
     | { type: 'message/error'; id?: string; error: string; detail?: string }
     /**
@@ -342,8 +398,10 @@ export type ExtensionToWebview =
     | { type: 'route/changed'; route: ChatRoute }
     | { type: 'chat/running'; running: boolean; route?: ChatRoute }
     | { type: 'cli/status'; status: 'idle' | 'starting' | 'running' | 'exited' | 'error'; detail?: string }
-    | { type: 'toast'; level: 'info' | 'success' | 'warn' | 'error'; text: string }
+    | { type: 'toast'; level: 'info' | 'success' | 'warn' | 'error'; text: string; viewGeneration?:string }
+    | { type: 'user/resendResult'; requestId:string; id:string; generation:string; status:'rejected'|'unknown'|'confirmed'; nextGeneration?:string; attachmentUnavailable?:true }
     | { type: 'composer/sendReceipt'; submissionId: string; accepted: boolean }
+    | { type: 'composer/recoveredDraft'; queueId:string; viewGeneration:string; submissionId:string; draft:PendingComposerDraft }
     | { type: 'composer/fill'; text: string; focus?: boolean }
     | { type: 'composer/defaultAttachment'; attachment?: ChatComposerAttachment; path?: string; name?: string }
     | { type: 'composer/addAttachments'; attachments: ChatComposerAttachment[]; focus?: boolean }
@@ -554,6 +612,9 @@ export interface LlsTaskSnapshotPayload {
 
 /** Webview 发送给扩展宿主的消息。 */
 export type WebviewToExtension =
+    | MainHistoryRequest
+    | MainHistoryViewport
+    | MainDraftRequest
     | import('../chatQueue/protocol').QueueRequest
     | import('../imageTools/types').ImageWebviewRequest
     | { type: 'topAd/load' }
@@ -561,7 +622,7 @@ export type WebviewToExtension =
     | { type: 'request/retry'; identity: import('../chatRuntime/requestRecovery').RecoveryIdentity }
     | { type: 'user/send'; text: string; attachments?: ChatComposerAttachment[]; submissionId?: string }
     /** Fence a queue-panel stop to its displayed item; legacy composers have no item. */
-    | { type: 'user/cancel'; queueItemId?: string }
+    | { type: 'user/cancel'; queueItemId?: string; viewGeneration?:string }
     | {
           /**
            * 重发某条 user 消息。Webview 通过点击 user 消息下方的"重发"
@@ -569,6 +630,11 @@ export type WebviewToExtension =
            * 文本作为新一轮 user 消息重新发送。
            */
           type: 'user/resend';
+          requestId?: string;
+          /** Main sidebar binds resend to the displayed session. Independent chats use their own gate. */
+          generation?: string;
+          /** Required by managed-attachment edits; never accept resource paths from the view. */
+          managed?: true;
           /** 待重发的 user 消息 ID。 */
           id: string;
           /**

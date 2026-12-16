@@ -10,8 +10,11 @@ function hostFixture() {
     const send=message=>dispatchEvent(new MessageEvent('message',{data:{type:'from-extension',message}}));
     let copies=0,correct=true,ready=false,sends=0;
     window.acquireVsCodeApi=()=>({getState:()=>({}),setState(){},postMessage(m){
-        if(m.type==='webview/ready')ready=true;
-        if(m.type==='user/send')sends++; // Transport ends here; never invoke a CLI or retain the payload.
+        if(m.type==='webview/ready') {
+            // The real sidebar waits for its queue identity before accepting a draft.
+            queueMicrotask(()=>{send({type:'queue/snapshot',snapshot:{queueId:'long-fixture',version:1,paused:null,items:[]}});ready=true;});
+        }
+        if(m.type==='queue/submit' && m.queueId==='long-fixture')sends++; // No actual CLI receives the fixture.
         if(m.type==='clipboard/write'){const index=copies++;correct=correct&&m.text===['First selection','Second selection'][index];queueMicrotask(()=>send({type:'clipboard/result',requestId:m.requestId,ok:true}));}
     }});
     const texts=['First selection','Second selection'];
@@ -27,8 +30,8 @@ function hostFixture() {
 }
 
 /** Use the real main-chat builder, including the complete boot sequence and original CSP. */
-async function html(host = hostFixture) {
-    require('../out/chat/__tests__/testUtils/vscodeStub').installVscodeStub({values:{}});
+async function html(host = hostFixture, stubConfig = {values:{}}) {
+    require('../out/chat/__tests__/testUtils/vscodeStub').installVscodeStub(stubConfig);
     const vscode=require('vscode');vscode.Uri.joinPath=(uri,...parts)=>({fsPath:path.join(uri.fsPath,...parts)});
     const {ChatViewHost}=require('../out/chat/chatViewHost');
     const h=Object.assign(Object.create(ChatViewHost.prototype),{context:{extensionUri:{fsPath:path.resolve(__dirname,'..')}}});
@@ -50,18 +53,36 @@ async function check(driver,url,width,baseline) {
     for(let i=0;i<100&&!await ev('!!window.probe?.ready()');i++)await new Promise(r=>setTimeout(r,25));
     assert.ok(await ev(`probe.ready() && !!document.querySelector('[data-role="composer-shortcut-bar"]')`),'Incomplete chat boot');
     await ev('probe.history(36)');await animate();assert.equal(await ev(`document.querySelectorAll('.claudeTodoList_07S1Yg > *').length`),36);const native=await metrics();
-    await ev('probe.history();probe.flow(36)');await animate();assert.equal(await ev(`document.querySelectorAll('.taskFlowTodoList_07S1Yg > *').length`),36);const flow=await metrics();
+    // The workflow is folded on arrival. Explicitly open it before measuring its scrollable body.
+    await ev('probe.history();probe.flow(36)');await animate();
+    if(!baseline)assert.equal(await ev(`document.querySelector('.taskFlowTodoHeader_07S1Yg').getAttribute('aria-expanded')`),'false');
+    if(await ev(`document.querySelector('.taskFlowTodoHeader_07S1Yg').getAttribute('aria-expanded')==='false'`)){await click('.taskFlowTodoHeader_07S1Yg');await animate();}
+    assert.equal(await ev(`document.querySelectorAll('.taskFlowTodoList_07S1Yg > *').length`),36);const flow=await metrics();
     await ev('probe.flow(0);probe.files(24)');await animate();assert.equal(await ev(`document.querySelectorAll('.attachment-pill').length`),24);const attachments=await metrics();
-    await ev('probe.history(36);probe.flow(36)');await animate();const together=await metrics();
+    await ev('probe.history(36);probe.flow(36)');await animate();
+    if(!baseline){
+        await ev(`probe.send({type:'queue/snapshot',snapshot:{queueId:'long-fixture',version:2,paused:null,items:Array.from({length:20},(_,i)=>({itemId:'row-'+i,sequence:i+1,state:'waiting',revision:1,text:'Task '+i}))}})`);
+        await click('.taskFlowTodoHeader_07S1Yg');await click('.task-queue__toggle');await animate();
+        assert.equal(await ev(`document.querySelectorAll('.task-queue li').length`),20);
+    }
+    const together=await metrics();
     if(!baseline){for(const m of [native,flow,attachments,together])assert.ok(m.input&&m.send&&m.list>40,`${width}px footer or transcript inaccessible: ${JSON.stringify(m)}`);
         for(const selector of ['.claudeTodoList_07S1Yg','.taskFlowTodoList_07S1Yg','.attachment-bar'])assert.ok(await ev(`(()=>{const e=document.querySelector('${selector}');e.scrollTop=e.scrollHeight;return e.scrollTop>0 && e.lastElementChild.getBoundingClientRect().bottom<=e.getBoundingClientRect().bottom+1;})()`),selector);
         await click('.claudeTodoHeader_07S1Yg');await click('.claudeTodoHeader_07S1Yg');await click('.taskFlowTodoHeader_07S1Yg');await click('.taskFlowTodoHeader_07S1Yg');
         await click('[data-role="composer"]');await cmd('Input.insertText',{text:'fixture input'});await click('[data-role="send"]');assert.equal(await ev('probe.sendCount()'),1);
     }
     await ev(`probe.history();probe.flow(0);document.querySelectorAll('.attachment-pill__remove').length && document.querySelector('[data-role="context-clear"]').click();probe.ask()`);await animate();
+    // Wait for the dialog's deferred autofocus before moving to the option. Two animation
+    // frames alone may finish before the scheduled focus and send Enter to the textarea.
+    assert.ok(await ev(`(async()=>{for(let i=0;i<90;i++){
+        if(document.activeElement?.matches('.ask-modal__custom-input'))return true;
+        await new Promise(resolve=>requestAnimationFrame(resolve));
+    }return false;})()`),'Question did not receive initial focus');
     await ev(`document.querySelector('.ask-modal__option').focus()`);for(const type of ['keyDown','keyUp'])await cmd('Input.dispatchKeyEvent',{type,key:'Enter',code:'Enter',windowsVirtualKeyCode:13,...(type==='keyDown'?{text:'\r'}:{})});
     const question=await ev(`(()=>{const e=document.querySelector('.ask-modal__option.is-selected'),b=document.querySelector('.ask-modal__body');return {checks:[e,e.querySelector('.ask-modal__option-label')].filter(x=>getComputedStyle(x,'::after').content.includes('✓')).length,overflow:b.scrollWidth-b.clientWidth};})()`);
-    await ev(`probe.send({type:'askUser/closed',requestId:'q'});probe.history()`);await animate();
+    // The non-paged compatibility view still performs its last initial scroll at 300 ms.
+    // Select only after that scheduled scroll; it can otherwise land between selection and hit testing.
+    await ev(`probe.send({type:'askUser/closed',requestId:'q'});probe.history();new Promise(resolve=>setTimeout(resolve,310))`);await animate();
     // Use one real secondary click, then explicitly reproduce a compatibility mousedown after selection collapse.
     const bubble=i=>`[data-id="u${i}"] .userMessage_07S1Yg`;
     await ev(`probe.select('${bubble(0)}')`);await click(bubble(0),'right');await click('.chat-copy-menu button');
@@ -77,6 +98,20 @@ async function check(driver,url,width,baseline) {
 }
 
 /** Run only against temporary local files and a disposable browser profile. */
-async function main(){const tmp=await fs.mkdtemp(path.join(os.tmpdir(),'chat-long-content-'));let driver;try {const file=path.join(tmp,'chat.html');await fs.writeFile(file,await html());driver=browser(tmp);for(const width of [320,760])await check(driver,pathToFileURL(file).href,width,process.argv.includes('--baseline'));}finally{if(driver)await driver.close();await fs.rm(tmp,{recursive:true,force:true});}}
+async function main() {
+    const tmp=await fs.mkdtemp(path.join(os.tmpdir(),'chat-long-content-'));
+    const baseline=process.argv.includes('--baseline');
+    let driver;
+    try {
+        const file=path.join(tmp,'chat.html');
+        await fs.writeFile(file,await html());
+        driver=browser(tmp);
+        for(const width of [320,760]) await check(driver,pathToFileURL(file).href,width,baseline);
+        if (!baseline) await require('./check-main-history.cjs').checkMainHistory(driver,tmp,html);
+    } finally {
+        if(driver) await driver.close();
+        await fs.rm(tmp,{recursive:true,force:true,maxRetries:3});
+    }
+}
 module.exports = {html};
 if (require.main === module) main().catch(e=>{console.error(e.message);process.exitCode=1;});

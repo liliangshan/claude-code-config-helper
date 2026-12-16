@@ -20,8 +20,8 @@ import { InvalidMessagesRequest, rejectInvalidConversion } from './requestValida
 import { convertAnthropicToOpenAIChat } from './converters/anthropicToOpenAIChat';
 import { buildAnthropicErrorFromUpstream, publicUpstreamHttpFailure, formatAnthropicSseError, sanitizeErrorMessage } from './converters/openAIErrorToAnthropic';
 import { ChatInlineError, convertOpenAIChatJsonToAnthropic, OpenAIChatToAnthropicStreamConverter, type ChatStreamFailure } from './converters/openAIChatToAnthropic';
-import type { DebugRecorder } from './debugRecorder';
-import { buildOpenAIForwardHeaders, describeOpenAIAuthHeaders } from './openAIHeaders';
+import { exchangeSummary, type DebugRecorder } from './debugRecorder';
+import { buildOpenAIForwardHeaders } from './openAIHeaders';
 import { extractExplicitCacheSessionId } from './explicitPromptCache';
 import { buildForwardHeaders, redactHeaders } from './forwardHeadersCommon';
 import { resolveModelCacheMode, resolveModelExplicitCache, resolveReasoningMode } from './modelCacheMode';
@@ -33,7 +33,10 @@ import { bindClientAbortToUpstream } from './upstreamAbort';
 import { UPSTREAM_FIRST_BYTE_TIMEOUT_MS, UPSTREAM_STREAM_IDLE_TIMEOUT_MS } from './upstreamTimeouts';
 import { requiresNativeWebSearch, NativeWebSearchError } from './converters/nativeWebSearch';
 import { chatSearchQuery } from './converters/chatWebSearch';
+import { archiveBeforeSend } from './requestArchive';
 import { relayDiagnosticSecrets, safeRelayDiagnostic } from './failureDiagnostics';
+import { CloudEchoStream, cleanResponseJson, unsafeResponseHeader } from './cloudEcho';
+import { imageSecrets } from '../cloudStorage/redaction';
 import { readRequestSessionId } from './requestUsage';
 import { getRequestUsageReporter, type UsageSink } from './usageReporter';
 
@@ -64,7 +67,7 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
     public constructor(
         private readonly recorder?: DebugRecorder,
         private readonly taskDeps?: OpenAIChatProxyTaskDeps,
-        private readonly usageSink?: UsageSink,
+        public readonly usageSink?: UsageSink,
         private readonly tokenBudget?: TokenBudgetService,
         private readonly fileOpenObserver?: (toolName: string, input: unknown) => void
     ) {}
@@ -115,7 +118,6 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
         } catch (err) {
             Logger.warn(`[tokenBudget] beforeSend 调用异常：${err instanceof Error ? err.message : String(err)}`);
         }
-        await this.safeRecordRequestBody(injectedBodyText);
         const anthropicBody = this.parseJson(injectedBodyText);
         const reasoningMode = resolveReasoningMode(provider, modelId);
         const explicitCache = resolveModelExplicitCache(provider, modelId);
@@ -137,14 +139,10 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
             return;
         }
         const upstreamBodyText = JSON.stringify(converted.body);
+        if (!await archiveBeforeSend(ctx, upstreamBodyText)) return;
         const headers = buildOpenAIForwardHeaders(provider, req.headers);
         headers['content-length'] = String(Buffer.byteLength(upstreamBodyText, 'utf-8'));
 
-        Logger.info(
-            `OpenAI Chat 转发：${safeRelayDiagnostic(upstreamUrl.toString(), relayDiagnosticSecrets(ctx))} model=${modelId} requestId=${ctx.usageContext?.requestId || 'unavailable'} auth=${JSON.stringify(
-                describeOpenAIAuthHeaders(provider, headers)
-            )} headers=${safeRelayDiagnostic(JSON.stringify(redactHeaders(headers)), relayDiagnosticSecrets(ctx), 2000)}`
-        );
         await this.forward({ ctx, startedAt, upstreamUrl, headers, anthropicBodyText: injectedBodyText, upstreamBodyText, reasoningMode });
     }
 
@@ -263,7 +261,7 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
                 if (settled) return;
                 ctx.outcome?.fail('upstream_connect', (err as NodeJS.ErrnoException).code, false, err.message);
                 errorMessage = err.message;
-                this.writeJsonError(ctx.res, 502, buildAnthropicErrorFromUpstream(502, err.message));
+                this.writeJsonError(ctx.res, 502, buildAnthropicErrorFromUpstream(502, safeRelayDiagnostic(err.message,relayDiagnosticSecrets(ctx))));
                 finish();
             });
             // 提前关闭只记录一次中断，正常 finish 后忽略。
@@ -308,7 +306,7 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
         reasoningMode: ModelReasoningMode
     ): string {
         try {
-            const parsed = JSON.parse(body) as unknown;
+            const parsed = JSON.parse(cleanResponseJson(body,ctx)) as unknown;
             ctx.outcome?.json(parsed);
             const converted = convertOpenAIChatJsonToAnthropic(parsed, reasoningMode, chatSearchQuery(ctx.parsedBody));
             const anthropicBody = JSON.stringify(converted.body);
@@ -320,7 +318,7 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
             usageReporter.observeOpenAIUsage('chat')((parsed as {usage?: unknown} | null)?.usage);
             const finalBody = usageReporter.forwardJson(intercepted.body);
             ctx.res.statusCode = statusCode;
-            this.copyResponseHeaders(ctx.res, headers, 'application/json; charset=utf-8');
+            this.copyResponseHeaders(ctx, headers, 'application/json; charset=utf-8');
             ctx.res.end(finalBody);
             return finalBody;
         } catch (err) {
@@ -353,12 +351,13 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
     ): void {
         void upstreamBodyText;
         ctx.res.statusCode = upstreamRes.statusCode ?? 200;
-        this.copyResponseHeaders(ctx.res, upstreamRes.headers, 'text/event-stream; charset=utf-8');
+        this.copyResponseHeaders(ctx, upstreamRes.headers, 'text/event-stream; charset=utf-8');
         const usageReporter = getRequestUsageReporter(ctx, this.usageSink);
         const converter = new OpenAIChatToAnthropicStreamConverter(reasoningMode, chatSearchQuery(ctx.parsedBody), usageReporter.observeOpenAIUsage('chat'));
         const interceptor = this.taskDeps && !ctx.compactCommandTriggered && !requiresNativeWebSearch(ctx.parsedBody) ? new LlsTaskStreamingInterceptor(this.toInterceptorDeps()) : undefined;
         const chunks: string[] = [];
         const decoder = new StringDecoder('utf8');
+        const echo = new CloudEchoStream(ctx);
         let decoderEnded = false;
         /** 刷新跨分片 UTF-8 字节后结束转换，所有终止路径共用一次解码收尾。 */
         const finishConversion = (): string => {
@@ -366,7 +365,7 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
             decoderEnded = true;
             const tail = decoder.end();
             if (tail) ctx.outcome?.feed(tail);
-            return converter.feed(tail) + converter.end();
+            return echo.feed(converter.feed(tail) + converter.end()) + echo.end();
         };
         /** End a protocol failure without running the interceptor's success scheduling. */
         const finishProtocolError = (converted: string, code: ChatStreamFailure): void => {
@@ -402,7 +401,7 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
             if (decoderEnded) return;
             const text = decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf-8'));
             ctx.outcome?.feed(text);
-            const converted = converter.feed(text);
+            const converted = echo.feed(converter.feed(text));
             const failure = converter.getFailure();
             if (failure) { finishProtocolError(converted, failure); return; }
             if (!converted) return;
@@ -415,7 +414,7 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
             const tail = finishConversion();
             const failure = converter.getFailure();
             if (failure) { finishProtocolError(tail, failure); return; }
-            const out = usageReporter.forwardStream(interceptor ? interceptor.feed(tail) + interceptor.end() : tail) + usageReporter.finishStream();
+            const out = usageReporter.forwardStream(interceptor ? interceptor.feed(tail) + (echo.failed ? '' : interceptor.end()) : tail) + usageReporter.finishStream();
             chunks.push(out);
             if (out && !ctx.res.destroyed && !ctx.res.writableEnded) {
                 ctx.res.write(out);
@@ -429,7 +428,7 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
         upstreamRes.on('error', (err) => {
             if (decoderEnded) return;
             ctx.outcome?.fail('upstream_stream', (err as NodeJS.ErrnoException).code, false, err.message);
-            const message = sanitizeErrorMessage(`上游响应流中断：${err.message}`);
+            const message = sanitizeErrorMessage(`上游响应流中断：${safeRelayDiagnostic(err.message,relayDiagnosticSecrets(ctx))}`);
             finishConversion(); // Collect terminal diagnostics, but never forward a success tail on failure.
             const out = usageReporter.forwardStream(formatAnthropicSseError('api_error', message)) + usageReporter.finishStream();
             chunks.push(out);
@@ -486,11 +485,12 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
      * @param headers 上游响应头。
      * @param contentType 下游 content-type。
      */
-    private copyResponseHeaders(res: http.ServerResponse, headers: Record<string, string | string[] | undefined>, contentType: string): void {
+    private copyResponseHeaders(ctx: UpstreamRequestContext, headers: Record<string, string | string[] | undefined>, contentType: string): void {
+        const {res}=ctx, secrets=imageSecrets(ctx.parsedBody);
         for (const key of Object.keys(headers)) {
             if (key.toLowerCase() === 'content-length' || key.toLowerCase() === 'content-encoding') continue;
             const value = headers[key];
-            if (value === undefined) continue;
+            if (value === undefined || unsafeResponseHeader(key,value,secrets)) continue;
             try {
                 res.setHeader(key, value);
             } catch {
@@ -549,21 +549,6 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
     }
 
     /**
-     * 写入当前请求最终 Anthropic body，捕获并吞掉所有异常。
-     *
-     * @param bodyText 已注入工具、协议转换前的 Anthropic 请求体文本。
-     */
-    private async safeRecordRequestBody(bodyText: string): Promise<void> {
-        if (!this.recorder) return;
-        try {
-            await this.recorder.recordRequestBody(bodyText);
-        } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            Logger.warn(`请求 body 写入失败：${message}`);
-        }
-    }
-
-    /**
      * 安全记录调试快照。
      *
      * @param ctx 请求上下文。
@@ -607,7 +592,7 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
             endedAt: Date.now(),
             error
         };
-        await this.recorder.recordChatSnapshot(entry);
+        await this.recorder.recordChatSnapshot(exchangeSummary(entry));
     }
 
     /**
@@ -636,8 +621,7 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
     ): Promise<void> {
         void stage;
         void upstreamRequestHeaders;
-        if (!this.recorder) return;
-        await this.recorder.recordChatSnapshot({ requestId: ctx.usageContext?.requestId, sessionId: ctx.usageContext?.sessionId, providerId: ctx.provider.id, modelId: ctx.modelId, upstreamUrl, method: 'POST', requestHeaders, requestBody, responseBody, upstreamRequestBody, upstreamResponseBody, responseStatus, responseHeaders, startedAt, endedAt: Date.now(), error });
+        await this.safeRecord(ctx,startedAt,upstreamUrl,requestHeaders,requestBody,responseBody,upstreamRequestBody,upstreamResponseBody,responseStatus,responseHeaders,error);
     }
 
     /**

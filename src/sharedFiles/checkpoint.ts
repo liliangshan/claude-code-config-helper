@@ -4,14 +4,37 @@ import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
+/** A guarded checkpoint must never publish or clean up an entry substituted by another writer. */
+export class CheckpointChangedError extends Error {
+    constructor() { super('Checkpoint staging file changed'); }
+}
+
 /** Replace one checkpoint using a private, synced temporary file in its own directory. */
-export async function replaceCheckpoint(file: string, body: string): Promise<void> {
+export async function replaceCheckpoint(file: string, body: string, beforePublish?: () => Promise<void>): Promise<void> {
     const tmp = `${file}.${randomUUID()}.tmp`;
     const handle = await fs.open(tmp, 'wx', 0o600);
+    let staged: import('node:fs').BigIntStats | undefined;
+    let published = false;
+    const ownsTemporary = async () => {
+        const entry = await fs.lstat(tmp, {bigint:true}).catch(() => undefined);
+        return !!staged && !!entry && entry.isFile() && entry.nlink === 1n && entry.ino !== 0n
+            && entry.ino === staged.ino && entry.dev === staged.dev;
+    };
     try {
-        try { await handle.writeFile(body); await handle.sync(); } finally { await handle.close(); }
+        try {
+            if (beforePublish) staged = await handle.stat({bigint:true});
+            await handle.writeFile(body);
+            await handle.sync();
+        } finally { await handle.close(); }
+        if (beforePublish) {
+            await beforePublish();
+            if (!await ownsTemporary()) throw new CheckpointChangedError();
+        }
         await fs.rename(tmp, file);
-    } finally { await fs.rm(tmp, {force:true}); }
+        published = true;
+    } finally {
+        if (!published && (!beforePublish || await ownsTemporary())) await fs.rm(tmp, {force:true});
+    }
 }
 
 /** Serialize one read/compare/commit across extension hosts. Never steal an occupied lock, even on timeout. */

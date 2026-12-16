@@ -8,7 +8,7 @@ import {
     LLS_CCAI_TASK_CREATE_TOOL_NAME,
     LLS_CCAI_TASK_TOOL_NAME
 } from './tools';
-import type { LlsTaskStatusUpdate } from './types';
+import type { LlsTaskStatusUpdate, LlsTaskUpdateResult } from './types';
 
 /** 拦截器依赖。 */
 export interface LlsTaskInterceptorDeps {
@@ -28,6 +28,8 @@ export interface InterceptResponseResult {
     sawToolUse: boolean;
     /** 本轮是否命中 LLS CCAI 任务流工具（create/update）。 */
     handledWorkflowTool: boolean;
+    /** At least one local create or update actually changed this workflow. */
+    workflowChanged: boolean;
     /** 本轮是否出现"非本地"工具调用（Claude Code 会触发 tool_result 往返）。 */
     sawNonLocalTool: boolean;
 }
@@ -72,16 +74,8 @@ interface ToolUseAccumulator {
 /**
  * 拦截 Anthropic 非流式或 SSE 响应体中的工具调用。
  *
- * 命中下列任意本地工具会执行本地逻辑，并把 tool_use 改写为 text 块，避免
- * Claude Code 再发起 tool_result 往返：
- *
- * - {@link LLS_CCAI_TASK_TOOL_NAME} / {@link LLS_CCAI_TASK_CREATE_TOOL_NAME}：任务流创建/更新；
- * - {@link LLS_CCAI_GET_DIAGNOSTICS_TOOL_NAME}：本地读取 VS Code 问题面板。
- *
- * 调度副作用：
- * - 命中 workflow 工具 → 按工作流状态调度 `scheduleAfterWorkflowTool` / 取消续推；
- * - 仅命中诊断工具 → 不调度续推（诊断结果已在同一轮以 text 形式返回，模型会自行继续）；
- *   但若任务流处于活跃状态、且本轮没有任何 workflow 工具调用，仍按"缺失"标记并调度续推。
+ * 工作流工具在本地执行后改写为文本，普通工具仍交由 CLI 处理。
+ * 所有响应格式在整轮结束后只结算一次续推，不能按 tool_use 次数重置重试额度。
  *
  * @param body 原始响应体。
  * @param contentType 响应 content-type。
@@ -97,28 +91,33 @@ export function interceptAnthropicResponse(
     const result = typeText.includes('text/event-stream') || body.includes('event:')
         ? interceptSseResponse(body, deps)
         : interceptJsonResponse(body, deps);
+    scheduleWorkflowResponse(result, deps);
+    return result;
+}
+
+/** Settle one JSON or SSE response. A local call without a mutation spends one retry, not one per block. */
+export function scheduleWorkflowResponse(
+    result: Pick<InterceptResponseResult, 'handledWorkflowTool' | 'workflowChanged' | 'sawNonLocalTool'>,
+    { service, autoContinueScheduler: scheduler }: LlsTaskInterceptorDeps
+): void {
     if (result.handledWorkflowTool) {
-        deps.service.clearWorkflowUpdateMissing();
-        if (deps.service.hasActiveWorkflow() && !deps.service.isWorkflowCompleted()) {
-            deps.autoContinueScheduler.scheduleAfterWorkflowTool();
+        if (!service.hasActiveWorkflow() || service.isWorkflowCompleted()) {
+            if (result.workflowChanged) scheduler.resetMissingToolCounter('任务流已完成');
+            scheduler.cancel('任务流工具处理后 workflow 已完成或不存在');
+        } else if (result.workflowChanged) {
+            scheduler.scheduleAfterWorkflowTool();
         } else {
-            deps.autoContinueScheduler.cancel('任务流工具处理后 workflow 已完成或不存在');
+            // The tool ran. Do not mislead the next turn with a "text only" warning.
+            scheduler.schedule();
         }
     } else if (result.sawNonLocalTool) {
-        // 命中真正的非本地工具（Write/Edit 等）说明模型本轮在实际干活，是健康路径：
-        // 重置"连续缺失工具"计数，避免跨工具轮累计的纯文本轮把熔断器过早触发，
-        // 导致任务流后续卡住不再续推。
-        deps.autoContinueScheduler.resetMissingToolCounter('命中非任务流工具，本轮在实际执行');
-        // 不立即续推：本应由 Claude Code 自己发 tool_result 往返继续干活。但部分
-        // 情况下 CLI 这轮结束后不自动续做剩余工作，任务流卡在半截。改用空闲看门狗
-        // 兜底：4 秒内无新请求则判定 CLI 已停，续推一次（详见 armIdleWatchdog）。
-        deps.autoContinueScheduler.cancel('响应包含非任务流工具调用，等待 Claude Code 工具结果');
-        deps.autoContinueScheduler.armIdleWatchdog();
-    } else if (deps.service.hasActiveWorkflow()) {
-        deps.service.markWorkflowUpdateMissing();
-        deps.autoContinueScheduler.schedule();
+        scheduler.resetMissingToolCounter('命中非任务流工具，本轮在实际执行');
+        scheduler.cancel('响应包含非任务流工具调用，等待 Claude Code 工具结果');
+        scheduler.armIdleWatchdog();
+    } else if (service.hasActiveWorkflow()) {
+        service.markWorkflowUpdateMissing();
+        scheduler.schedule();
     }
-    return result;
 }
 
 /**
@@ -134,6 +133,7 @@ function interceptJsonResponse(body: string, deps: LlsTaskInterceptorDeps): Inte
         const content = Array.isArray(json.content) ? json.content : [];
         let sawToolUse = false;
         let handledWorkflowTool = false;
+        let workflowChanged = false;
         let sawNonLocalTool = false;
         const rewritten = content.map((block) => {
             if (block?.type !== 'tool_use') return block;
@@ -141,8 +141,9 @@ function interceptJsonResponse(body: string, deps: LlsTaskInterceptorDeps): Inte
             const name = String(block.name ?? '');
             if (isWorkflowToolName(name)) {
                 handledWorkflowTool = true;
-                const message = executeWorkflowTool(block.input, deps, name);
-                return { type: 'text', text: message };
+                const result = executeWorkflowTool(block.input, deps, name);
+                workflowChanged ||= result.updated > 0;
+                return { type: 'text', text: result.message };
             }
             sawNonLocalTool = true;
             if (isFileOpenToolName(name)) deps.onFileTool?.(name, block.input);
@@ -158,11 +159,12 @@ function interceptJsonResponse(body: string, deps: LlsTaskInterceptorDeps): Inte
             body: handledWorkflowTool ? JSON.stringify(json) : body,
             sawToolUse,
             handledWorkflowTool,
+            workflowChanged,
             sawNonLocalTool
         };
     } catch (err) {
         Logger.warn('[LlsTask][Interceptor] 非流式响应解析失败：' + (err instanceof Error ? err.message : String(err)));
-        return { body, sawToolUse: false, handledWorkflowTool: false, sawNonLocalTool: false };
+        return { body, sawToolUse: false, handledWorkflowTool: false, workflowChanged: false, sawNonLocalTool: false };
     }
 }
 
@@ -179,6 +181,7 @@ function interceptSseResponse(body: string, deps: LlsTaskInterceptorDeps): Inter
     const accumulators = new Map<number, ToolUseAccumulator>();
     let sawToolUse = false;
     let handledWorkflowTool = false;
+    let workflowChanged = false;
     let sawNonLocalTool = false;
 
     for (const record of records) {
@@ -233,7 +236,9 @@ function interceptSseResponse(body: string, deps: LlsTaskInterceptorDeps): Inter
             const index = Number(payload.index ?? 0);
             const acc = accumulators.get(index);
             if (acc?.localKind) {
-                const message = executeLocalToolByKind(acc.localKind, acc.name, parseToolInput(acc.inputJson), deps);
+                const result = executeLocalToolByKind(acc.localKind, acc.name, parseToolInput(acc.inputJson), deps);
+                workflowChanged ||= result.updated > 0;
+                const message = result.message;
                 output.push(formatSseEvent({
                     event: 'content_block_delta',
                     data: JSON.stringify({
@@ -265,7 +270,7 @@ function interceptSseResponse(body: string, deps: LlsTaskInterceptorDeps): Inter
         output.push(formatSseEvent(record));
     }
 
-    return { body: output.join(''), sawToolUse, handledWorkflowTool, sawNonLocalTool };
+    return { body: output.join(''), sawToolUse, handledWorkflowTool, workflowChanged, sawNonLocalTool };
 }
 
 /**
@@ -273,18 +278,19 @@ function interceptSseResponse(body: string, deps: LlsTaskInterceptorDeps): Inter
  *
  * @param input 工具输入。
  * @param deps 拦截器依赖。
- * @returns 可展示给客户端的执行结果文本。
+ * @param name Workflow creation or status update tool.
+ * @returns Structured mutation count for scheduling and a separate client-facing message.
  */
-export function executeWorkflowTool(input: unknown, deps: LlsTaskInterceptorDeps, name?: string): string {
+export function executeWorkflowTool(input: unknown, deps: LlsTaskInterceptorDeps, name?: string): LlsTaskUpdateResult {
     if (name === LLS_CCAI_TASK_CREATE_TOOL_NAME) {
         const normalized = normalizeWorkflowInput(input);
         return deps.service.createWorkflow(
             normalized.workflow,
             normalized.planningDocumentPath,
             normalized.originalUserPrompt
-        ).message;
+        );
     }
-    return deps.service.updateTaskStatuses(normalizeUpdates(input)).message;
+    return deps.service.updateTaskStatuses(normalizeUpdates(input));
 }
 
 /**
@@ -318,16 +324,16 @@ export function classifyLocalToolKind(name: unknown): 'workflow' | undefined {
  * @param name 原始工具名（用于 workflow 区分 create / update）。
  * @param input 工具输入。
  * @param deps 拦截器依赖。
- * @returns 写回响应文本块的内容。
+ * @returns 本地工具结果；只有 message 可以写回响应文本块。
  */
 export function executeLocalToolByKind(
     kind: 'workflow',
     name: string,
     input: unknown,
     deps: LlsTaskInterceptorDeps
-): string {
+): LlsTaskUpdateResult {
     if (kind === 'workflow') return executeWorkflowTool(input, deps, name);
-    return '';
+    throw new Error('Unsupported local tool');
 }
 
 /**

@@ -35,6 +35,7 @@ function checkPage(html:string, policy:string, scripts:number, sheets:number) {
     assert.equal(scriptTags.length,scripts); assert.equal(styleTags.length,sheets);
     const bound = (tag:string) => tag.includes(`nonce="${nonce}"`);
     assert.ok(scriptTags.every(bound),'unbound script');
+    if (policy === chatPolicy) assert.equal(scriptTags.filter(tag => tag.includes('taskHistory.js')).length, 1, 'one local history controller');
     if (/style-src[^;]*'nonce-N'/.test(policy)) assert.ok(styleTags.every(bound),'unbound stylesheet');
     assert.ok(!/\{\{(?:nonce|\w+Uri)\}\}/.test(html),'unresolved template resource');
     return nonce;
@@ -66,16 +67,18 @@ test('L03 real Webview documents keep their exact CSP and mint a fresh nonce on 
         assert.ok(action.endsWith('/create-account-qr')); return {ticket:'a'.repeat(48),image:'iVBOR'+ 'A'.repeat(8),expiresAt:account.expiresAt};
     });
     const cases:RenderCase[] = [
-        {name:'settings',policy:"default-src 'none'; img-src fixture: https: data:; style-src fixture: 'unsafe-inline'; script-src 'nonce-N';",scripts:1,sheets:1,render:()=>{
-            const host=panel();return Object.assign(Object.create(ConfigWebviewController.prototype),{context,host}).renderHtml();}},
+        {name:'settings',policy:"default-src 'none'; img-src fixture: https: data:; style-src fixture: 'unsafe-inline'; script-src 'nonce-N';",scripts:2,sheets:1,render:()=>{
+            const host=panel();const html=Object.assign(Object.create(ConfigWebviewController.prototype),{context,host}).renderHtml();
+            assert.ok(html.includes('cloudStorageSettings.js') && html.indexOf('cloudStorageSettings.js')<html.indexOf('configView.js'));
+            return html;}},
         {name:'shared settings',policy:"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-N';",scripts:1,sheets:1,render:()=>shared.renderHtml()},
-        {name:'right chat',policy:chatPolicy,scripts:9,sheets:5,render:()=>main.buildHtml(panel().webview)},
+        {name:'right chat',policy:chatPolicy,scripts:10,sheets:5,render:()=>main.buildHtml(panel().webview)},
         {name:'right setup placeholder',policy:"default-src 'none'; script-src 'nonce-N'",scripts:1,sheets:0,render:async()=>{
             const view=panel();await main.resolveWebviewView(view);return view.webview.html;}},
-        {name:'editor chat including identity bootstrap',policy:chatPolicy,scripts:10,sheets:5,render:async()=>{
+        {name:'editor chat including identity bootstrap',policy:chatPolicy,scripts:11,sheets:5,render:async()=>{
             const view=panel();await editor.createPanel({conversationId:'fixture',cwd:'/fixture'}, {},view);return view.webview.html;}},
         ...(['chat','list'] as const).map(mode=>({name:`left ${mode}`,policy:mode==='chat'?chatPolicy:"default-src 'none'; style-src fixture:; script-src 'nonce-N'",
-            scripts:mode==='chat'?9:1,sheets:mode==='chat'?5:1,render:async()=>{
+            scripts:mode==='chat'?10:1,sheets:mode==='chat'?5:1,render:async()=>{
                 const view=panel(),left=Object.assign(Object.create(LeftChatView.prototype),{context,manager,view,visible:true,session:{attach:async()=>{},detach(){}}});
                 if(mode==='chat')await left.renderChat(view);else await left.renderList(view);return view.webview.html;}})),
         {name:'setup wizard',policy:"default-src 'none'; script-src 'nonce-N'; style-src fixture:;",scripts:3,sheets:3,render:()=>{

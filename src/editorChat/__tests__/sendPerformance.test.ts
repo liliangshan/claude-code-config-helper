@@ -9,6 +9,7 @@ import { installVscodeStub } from '../../chat/__tests__/testUtils/vscodeStub';
 import { EditorConversationStore, type EditorConversation } from '../store';
 installVscodeStub({ values: {} });
 const { EditorChatRuntime } = require('../runtime') as typeof import('../runtime');
+const { EditorContinuation } = require('../continuation') as typeof import('../continuation');
 const { LeftChatSession } = require('../leftSession') as typeof import('../leftSession');
 
 /** Yield only to queued microtasks and I/O callbacks; no polling of real work or model calls. */
@@ -22,7 +23,7 @@ function fixture() {
     Object.assign(owner, { data, wakeupQueue: [], closed: false, busy: false, restarting: false, sendInProgress: false, sendEpoch: 0,
         generation: 1, draftRevision: 0, settingsQueue: Promise.resolve(), manager: { getResolvedUiLanguage: () => 'en' },
         requestIdentities: new Map(), recovery: { beginTurn: () => ({}), cancelRecovery() {} }, notificationRuns: { begin() {}, unknown() {}, end() {} },
-        relay: { active: false, compactionFailures: { reset() {} } }, continuation: { cancel() {} }, background: new Set(),
+        relay: { active: false, compactionFailures: { reset() {} } }, continuation: new EditorContinuation({} as never), background: new Set(),
         post: (message: unknown) => posts.push(message), ensureCli: async () => {},
         store: { save: () => new Promise<void>(resolve => saves.push(resolve)) },
         adapter: { sendUserMessage: async (prompt: string) => { sent.push(prompt); } },

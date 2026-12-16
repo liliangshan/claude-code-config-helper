@@ -91,7 +91,7 @@ test('repeated updates guide continuation to the next task', () => {
     assert.equal(repeat.updated, 0);
     assert.match(repeat.message, /No task status changed/);
     assert.match(service.buildContinuePrompt(), /Repeated status update detected/);
-    assert.match(service.buildContinuePrompt(), /id=2/);
+    assert.match(service.buildContinuePrompt(), /taskId: "2"/);
     assert.equal(service.updateTaskStatuses([{ taskId: '2', status: 'in_progress' }]).updated, 1);
     assert.doesNotMatch(service.buildContinuePrompt(), /Repeated status update detected/);
     service.updateTaskStatuses([{ taskId: '2', status: 'in_progress' }]);
@@ -99,6 +99,32 @@ test('repeated updates guide continuation to the next task', () => {
     assert.equal(service.updateTaskStatuses([{ taskId: '2', status: 'completed' }]).updated, 1);
     service.createWorkflow(workflow);
     assert.doesNotMatch(service.buildContinuePrompt(), /Repeated status update detected/);
+    service.dispose();
+});
+
+/** Invalid input never mutates the workflow or echoes the original request into a tool reply. */
+test('wrong ordinal, malformed status and net-zero batches preserve the checkpoint', () => {
+    const service = new LlsTaskService(makeConfigManager());
+    service.createWorkflow({ tasks: [{ id: 'step-A', status: 'in_progress' }] }, '', 'fixture-original');
+    const snapshot = service.getSnapshot();
+    let changes = 0;
+    service.onDidChange(() => changes++);
+    const unknown = service.updateTaskStatuses([{ taskId: '1', status: 'completed' }]);
+    assert.equal(unknown.ok, false);
+    assert.match(unknown.message, /Unknown taskId/);
+    assert.doesNotMatch(unknown.message, /fixture-original/);
+    assert.match(service.buildContinuePrompt(), /taskId: "step-A"/);
+    assert.match(service.buildContinuePrompt(), /Unknown taskId/);
+    assert.match(service.updateTaskStatuses([{ taskId: 'step-A', status: 'blocked' }]).message, /Invalid status/);
+    assert.equal(service.updateTaskStatuses([]).ok, false);
+    const netZero = service.updateTaskStatuses([{ taskId: 'step-A', status: 'pending' }, { taskId: 'step-A', status: 'in_progress' }]);
+    assert.equal(netZero.updated, 0);
+    assert.deepEqual(service.getSnapshot(), snapshot);
+    assert.equal(changes, 0);
+    const mixed = service.updateTaskStatuses([{ taskId: '1', status: 'completed' }, { taskId: 'step-A', status: 'completed' }]);
+    assert.equal(mixed.updated, 1);
+    assert.match(mixed.message, /Unknown taskId/);
+    assert.equal(changes, 1);
     service.dispose();
 });
 

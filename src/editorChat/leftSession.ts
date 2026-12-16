@@ -9,7 +9,7 @@ import { ChatCliConfigService } from '../chat/cli/cliConfig';
 import { independentChatDefaults } from './defaults';
 import { leftSessionLabels } from './leftLabels';
 import { EditorChatRuntime, type IndependentChatHost } from './runtime';
-import { EditorConversationStore } from './store';
+import { EditorConversationStore, type EditorConversation } from './store';
 import type { ChatComposerAttachment } from '../chat/protocol';
 import { buildEditorAttachment, isPathInside } from '../chatRuntime/chatMessaging';
 
@@ -102,24 +102,26 @@ export class LeftChatSession {
         if (id && this.runtime?.data.cwd === cwd && this.runtime.data.conversationId === id) { await this.runtime.ready(false,this.viewId); return; }
         if (this.runtime?.isBusy()) throw new Error(leftSessionLabels(this.manager.getResolvedUiLanguage()).switchBusy);
         const store = new EditorConversationStore(cwd, id ?? randomUUID());
-        const data = id ? await store.load() : { version: 1 as const, conversationId: store.id, cwd, title: 'Chat',
-            createdAt: Date.now(), updatedAt: Date.now(), revision: 0, settings: independentChatDefaults(this.context, this.manager),
-            messages: [], lastRunState: 'idle' as const };
-        if (!new ChatCliConfigService(this.manager).getConfig().cliPath || !data.settings.normalModel) {
-            await vscode.commands.executeCommand('claudeRouter.openConfigPanel'); throw new Error('Configure CLI and model first');
-        }
-        const shared=localEditorOwner(cwd,data.conversationId);
-        if (!shared && data.cliSessionId) {
-            const { routes } = await import('../chatRuntime/routeState');
-            if (Object.values(routes).some(route => route.sessionId === data.cliSessionId && route.process?.isRunning())) throw new Error('CLI history is already active in the main chat');
-            await EditorConversationStore.assertSessionAvailable(cwd, data.conversationId, data.cliSessionId);
-        }
-        if(!shared)try { await store.acquire(); }
+        const shared = localEditorOwner(cwd, store.id);
+        if (!shared) try { await store.acquire(); }
         catch (error) {
             if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
             await store.recover(); await store.acquire();
         }
+        let data: EditorConversation;
         try {
+            // A legacy page can still reference byte ranges in meta.json. Pin its writer before reading it.
+            data = shared?.data ?? (id ? await store.load() : { version: 1, conversationId: store.id, cwd, title: 'Chat',
+                createdAt: Date.now(), updatedAt: Date.now(), revision: 0, settings: independentChatDefaults(this.context, this.manager),
+                messages: [], lastRunState: 'idle' });
+            if (!new ChatCliConfigService(this.manager).getConfig().cliPath || !data.settings.normalModel) {
+                await vscode.commands.executeCommand('claudeRouter.openConfigPanel'); throw new Error('Configure CLI and model first');
+            }
+            if (!shared && data.cliSessionId) {
+                const { routes } = await import('../chatRuntime/routeState');
+                if (Object.values(routes).some(route => route.sessionId === data.cliSessionId && route.process?.isRunning())) throw new Error('CLI history is already active in the main chat');
+                await EditorConversationStore.assertSessionAvailable(cwd, data.conversationId, data.cliSessionId);
+            }
             if (this.closing) { await store.release(); return; }
             if (this.runtime?.isBusy()) throw new Error(leftSessionLabels(this.manager.getResolvedUiLanguage()).switchBusy);
             if (!id) await store.save(data);

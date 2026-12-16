@@ -41,7 +41,7 @@
     "configuration.title": "LLS CCAI",
     "configuration.autoReloadWindow.description": "Claude Code 모델을 전환한 뒤 창을 자동으로 다시 로드합니다.",
     "configuration.language.description": "LLS CCAI 설정 언어입니다. 자동은 VS Code 표시 언어를 따릅니다.",
-    "configuration.relay.debugRecord.description": "릴레이 진단 메타데이터(요청 ID, 시간, 크기, 상태)만 .LLSOAI에 저장합니다. 기본값은 꺼짐이며 요청·응답 본문은 저장하지 않습니다.",
+    "configuration.relay.debugRecord.description": "추가 릴레이 진단 정보(요청 ID, 시간, 크기, 상태)를 저장합니다. 기본값은 꺼짐입니다. 기본 및 왼쪽 채팅의 요청 스냅샷이 .LLSOAI/chat/에 자동 저장되는 동작에는 영향을 주지 않습니다.",
     "configuration.taskFlowBypassPermissions.description": "활성화하면 원클릭 설정이 initialPermissionMode=bypassPermissions 및 allowDangerouslySkipPermissions=true를 기록합니다. 신뢰할 수 있는 샌드박스에서만 권장합니다.",
     "configuration.taskFlow.target.description": "externalClaudeCode는 Claude Code로 포커스를 옮기고 수동으로 붙여넣고 보낼 프롬프트를 복사합니다. builtinChat은 연결된 내장 채팅에 바로 보냅니다.",
     "configuration.chat.enabled.description": "내장 채팅 호환성 플래그입니다(기본값: 꺼짐). 채팅 열기는 이 값이 아닌 설치 준비 상태를 따릅니다.",

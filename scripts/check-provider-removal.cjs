@@ -13,7 +13,16 @@ function hostStub() {
     const rows = ['selected','other'].map(id=>({id,name:'Provider '+id,updatedAt:11,enabled:true,hasApiKey:true,autoFetchModels:false,apiType:'anthropic',authMode:'api_key',baseUrl:'https://example.invalid',models:[{modelId:id==='selected'?'long'.repeat(42):'other-only',enabled:true}]}));
     let deletion, writes=0;
     function refresh(){send({type:'state',payload:{providers:structuredClone(rows),currentModel:{providerId:'selected',modelId:rows[0].models[0].modelId},configuredLanguage:'zh-cn',resolvedLanguage:'zh-cn'}});}
-    window.acquireVsCodeApi=()=>({postMessage(m){if(m.type==='ready'){refresh();return;}writes++;if(m.type==='deleteProvider')deletion=m;}});
+    window.acquireVsCodeApi=()=>({postMessage(m){
+        if(m.type==='ready'){refresh();return;}
+        // Opening the full settings view also reads the local cloud catalog. Count
+        // every other operation as before, including any accidental cloud write.
+        if(m.type==='cloudStorage/list'){
+            queueMicrotask(()=>send({type:'cloudStorage/result',requestId:m.requestId,ok:true,state:{revision:0,profiles:[],folders:[],urlFetchEnabled:false}}));
+            return;
+        }
+        writes++;if(m.type==='deleteProvider')deletion=m;
+    }});
     window.testHost={writes:()=>writes,deleted:()=>deletion?.payload,late(){rows[0].models.push({modelId:'late-model'});rows[0].updatedAt++;refresh();},
         finish(ok){if(ok){rows.shift();refresh();}send({type:'config/saveReceipt',submissionId:deletion.submissionId,ok});}};
 }

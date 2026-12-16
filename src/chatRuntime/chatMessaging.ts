@@ -15,12 +15,20 @@ import * as path from 'path';
 import * as os from 'os';
 import { realpath } from 'node:fs/promises';
 
-import type { ChatComposerAttachment, ChatRoute, ChatSegment, WebviewToExtension } from '../chat/protocol';
+import type { ChatComposerAttachment, ChatMessage, ChatRoute, ChatSegment, WebviewToExtension } from '../chat/protocol';
+import { needsReview, recordResend, resendTarget, ResendStage, retireTurn, type ResendStatus } from './resendStage';
+import { cacheAttachmentRow } from '../chatQueue/attachmentProjection';
+import type { MainResend } from '../chatQueue/mainHost';
+import {bindNativeSend} from './nativeHistoryBinding';
+import { getRecoveryAdapterIdentity, requestRecoveryController } from './selfHealing';
 import { Logger } from '../logger';
 import { trackConversationSend } from '../remoteWorkspace/activity';
 import { mainRemoteToken, hasMainRemoteToken, bindMainOutputCommand } from '../remoteWorkspace/mainToken';
 import { readClipboardImage } from './clipboardImages';
+import { bindImageSources, witnessPreview } from '../cloudStorage/sourcePaths';
+import { getCliProcessForRoute } from './routeState';
 import { getChatViewHost } from '../runtime';
+import { AutoContinueScheduler } from '../llsTask/autoContinue';
 import { ensureChatCliStarted, stopMainCliTurn } from './cliLifecycle';
 import { beginRecoveryTurn, bindRecoveryAdapter, getInitialAdapterSession } from './selfHealing';
 import { admitMainSend, type MainLease } from '../chatQueue/mainAdmission';
@@ -37,7 +45,7 @@ import {
     extractPlainTextFromSegments,
     finishActiveAssistantMessage,
     getTokenBudgetServiceRef,
-    pruneChatRequestUsage,
+    truncateMainSession, buildAssistantMessage, flushPersistedChatSession, MAX_HISTORY_BYTES,
     schedulePersistChatSession
 } from './chatSession';
 import { CLAUDE_COMPACT_COMMAND } from '../relay/tokenBudget/service';
@@ -313,11 +321,11 @@ export function buildPromptWithAttachments(text: string, attachments?: ChatCompo
  * @returns 可用于 ChatMessage 的片段列表。
  */
 export async function buildUserDisplaySegments(prompt: string, attachments?: ChatComposerAttachment[], privateCopies = false): Promise<ChatSegment[]> {
-    const segments: ChatSegment[] = [{ kind: 'markdown', text: prompt || (privateCopies && attachments?.length ? '〔附件〕' : '') }];
+    const segments: ChatSegment[] = [{ kind: 'markdown', text: prompt }];
     for (const attachment of attachments ?? []) {
         const image = await buildImageSegmentFromAttachment(attachment, !privateCopies);
         if (image) segments.push(image);
-        else if (privateCopies) segments.push({kind:'fileRef', filePath:attachment.path, text:attachment.name || '附件'});
+        else if (privateCopies) segments.push({kind:'fileRef',text:attachment.name || '附件'});
     }
     return segments;
 }
@@ -339,6 +347,11 @@ export async function buildImageSegmentFromAttachment(attachment: ChatComposerAt
         if (info.size > limit) return exposePath ? { kind: 'fileRef', filePath: attachment.path, text: attachment.name || path.basename(attachment.path) } : undefined;
         const bytes = await vscode.workspace.fs.readFile(uri);
         if (bytes.byteLength > limit) return exposePath ? { kind: 'fileRef', filePath: attachment.path, text: attachment.name || path.basename(attachment.path) } : undefined;
+        if (exposePath && vscode.workspace.isTrusted) {
+            // Queued copies have separate, host-only evidence. Never attribute their private paths.
+            try { witnessPreview(attachment, await realpath(uri.fsPath), bytes); }
+            catch { /* A missing origin must not suppress an otherwise valid preview. */ }
+        }
         return {
             kind: 'image',
             imageUrl: `data:${mediaType};base64,${Buffer.from(bytes).toString('base64')}`,
@@ -583,14 +596,17 @@ async function waitForCompactionBeforeSend(text: string, hidden: boolean, signal
  * @param options 可选路由、恢复身份及自动通知的投递前守卫；守卫失败不创建新回合。
  */
 export async function sendUserMessageToCli(text: string, options: MainSendOptions = {}): Promise<void> {
-    const lease = admitMainSend(options.queueLease, options.queueContinuation, options.recovery);
+    const lease = admitMainSend(options.queueLease, options.queueContinuation, options.recovery, options.resend?.ticket);
     const release = trackConversationSend(mainRemoteToken);
     try { await sendUserMessageToCliOwned(text, options, lease); } finally { release(); }
 }
 
 interface MainSendOptions {
+    userRow?: ChatMessage;
+    resend?: {ticket:symbol; stage:ResendStage; assistant:ChatMessage; verify?:()=>Promise<void>};
     observe?: CliWriteObserver; composerInput?: string; hidden?: boolean; suppressResponse?: boolean; forceRoute?: ChatRoute;
     recovery?: Readonly<RecoveryContext>; signal?: AbortSignal; beforeSend?: () => Promise<void>; isTargetCurrent?: () => boolean;
+    sourceAttachments?: readonly ChatComposerAttachment[];
     remoteCommandId?: string; queueLease?: MainLease; queueContinuation?: boolean;
 }
 
@@ -609,7 +625,7 @@ async function sendUserMessageToCliOwned(text: string, options: MainSendOptions,
     }
     chatCliCancelState.requested = false;
     bindMainOutputCommand(options.remoteCommandId);
-    chatSessionState.activeAssistantMessageId = undefined;
+    if (!options.resend) chatSessionState.activeAssistantMessageId = undefined;
 
     const route = options.forceRoute ?? chatRouteState.active;
     const outgoingText = text;
@@ -625,8 +641,8 @@ async function sendUserMessageToCliOwned(text: string, options: MainSendOptions,
 
     Logger.info(`Chat 输入已准备(${route}, hidden=${hidden})：length=${outgoingText.length}`);
 
-    if (!hidden) {
-        const assistantMessage = await createActiveAssistantMessage(route);
+    const assistantMessage = hidden ? undefined : options.resend?.assistant ?? await createActiveAssistantMessage(route);
+    if (assistantMessage) {
         if (hasMainRemoteToken(options.remoteCommandId)) assistantMessage.remoteCommandId = options.remoteCommandId;
         Logger.info(`Chat 已创建 ${route} assistant 输出区域：id=${assistantMessage.id}`);
     }
@@ -640,30 +656,56 @@ async function sendUserMessageToCliOwned(text: string, options: MainSendOptions,
         options.signal?.throwIfAborted();
         if (options.recovery && getSessionIdForRoute('normal') !== options.recovery.sessionId) throw new Error('Recovery session changed');
         if (options.isTargetCurrent && !options.isTargetCurrent()) throw new Error('Automatic notification target changed');
+        if (options.resend?.verify) await options.resend.verify();
         const start = () => {
             options.signal?.throwIfAborted();
             if (adapter !== getStreamAdapterForRoute(cliRoute) || (options.isTargetCurrent && !options.isTargetCurrent())) throw new Error('发送目标已改变');
-            admitMainSend(lease);
-            if (!options.recovery && (text.trim() !== CLAUDE_COMPACT_COMMAND || options.queueLease)) {
+            admitMainSend(lease, false, undefined, options.resend?.ticket);
+            if (!options.recovery && (text.trim() !== CLAUDE_COMPACT_COMMAND || options.queueLease || options.resend)) {
                 let cliInstanceId = recoveryAdapterIds.get(adapter);
                 if (!cliInstanceId) { cliInstanceId = randomUUID(); recoveryAdapterIds.set(adapter, cliInstanceId); }
                 const identity = beginRecoveryTurn({ sessionId: getInitialAdapterSession(adapter) ?? '', cliInstanceId, route, originalPrompt: outgoingText, deliveryState: 'unknown' });
                 bindRecoveryAdapter(adapter, identity);
+                if (options.resend) {
+                    options.resend.stage.begin(identity);
+                    requestRecoveryController.setBlocked(identity,'resend-write',true);
+                }
                 if (lease) { lease.owner = identity; lease.terminal = undefined; }
             } else if (options.recovery) {
                 bindRecoveryAdapter(adapter, options.recovery);
                 if (lease) { lease.owner = options.recovery; lease.terminal = undefined; }
             }
+            // Only an admitted composer submission gets fresh retries. Workflow continuations,
+            // hidden messages, image notifications and recovery must not refresh their own budget.
+            if (options.composerInput !== undefined && !options.queueContinuation && !options.recovery) AutoContinueScheduler.beginUserTurn();
+            const turn = lease ? Symbol('main CLI turn') : undefined;
+            if (lease && turn) {
+                lease.reply = assistantMessage ? {message:assistantMessage,turn} : undefined;
+                if (assistantMessage) lease.trackAssistant?.(assistantMessage,turn);
+            }
             noteCliTurn(1, options.composerInput);
+            if (lease) lease.runId = mainComposerRunID();
             if (!options.recovery) { mainCompactionFailures.reset(getSessionIdForRoute(cliRoute)); mainCompactionFailures.reset(''); }
-            return adapter.sendUserMessage(outgoingText, options.observe).catch(error => { noteCliTurn(-1, '', false); throw error; });
+            const sourceOwner = getCliProcessForRoute(cliRoute);
+            if (sourceOwner) bindImageSources(sourceOwner, options.sourceAttachments);
+            const user=options.queueLease?.user ?? options.userRow;
+            const owner=getRecoveryAdapterIdentity(adapter);
+            const confirmed=user && assistantMessage && owner && !options.recovery && !options.queueContinuation && !options.resend
+                && chatSessionState.messages.includes(user) && chatSessionState.messages.includes(assistantMessage)
+                ? bindNativeSend(user,assistantMessage,owner.turnId) : undefined;
+            const observe:CliWriteObserver|undefined=confirmed ? phase=>{
+                if(phase==='confirmed')confirmed();
+                options.observe?.(phase);
+            } : options.observe;
+            return adapter.sendUserMessage(outgoingText, observe, turn).catch(error => { noteCliTurn(-1, '', false); throw error; });
         };
         if (options.queueLease) await options.queueLease.write(start); else await start();
     } catch (err) {
         if (suppressResponse) hiddenCliResponseTurnsByRoute[cliRoute] = Math.max(0, hiddenCliResponseTurnsByRoute[cliRoute] - 1);
         const message = err instanceof Error ? err.message : String(err);
-        if (!hidden) {
-            await appendAssistantSegments([{ kind: 'error', text: `\n发送到 CLI 失败：${message}\n` }], true);
+        if (!hidden && !options.resend) {
+            const visible=options.queueLease?.user?.privateAttachmentPrompt ? '附件发送失败，请检查附件和会话。' : `\n发送到 CLI 失败：${message}\n`;
+            await appendAssistantSegments([{ kind: 'error', text:visible }], true);
         }
         throw err;
     }
@@ -690,8 +732,8 @@ export async function appendUserMessageAndSend(
     admitMainSend(undefined, options.queueContinuation);
     await requireDeps().openBuiltInChat();
     if (options.isTargetCurrent && !options.isTargetCurrent()) return;
-    await appendLocalChatMessage('user', text);
-    await sendUserMessageToCli(text, options);
+    const userRow=await appendLocalChatMessage('user', text);
+    await sendUserMessageToCli(text, {...options,userRow});
 }
 /**
  * 向 CLI 发送内部消息，不在内置 Chat 中追加用户气泡。
@@ -726,82 +768,89 @@ export async function handleUpstreamTimeoutAutoContinue(kind: UpstreamTimeoutKin
     Logger.info(`[request-recovery] 上游超时，等待 CLI 原生重试结束：kind=${kind}`);
 }
 
-/**
- * 处理 Webview 的 user/resend 请求。
- *
- * 行为：
- *
- * 1. 在 `chatSessionState.messages` 中按 id 定位目标 user 消息；
- * 2. **连同该消息一起**截断到该索引之前，移除其后所有 assistant / user / tool
- *    上下文；
- * 3. 取消当前正在进行的 CLI 请求与自愈重发，并清理 HTTP 预期；
- * 4. 通过 `session/init` 让 Webview 全量重绘到截断后的状态；
- * 5. 用目标消息保存的原始文本作为新一轮 user 消息重新发送（走标准
- *    {@link appendUserMessageAndSend} 链路）。
- *
- * 若目标消息不存在、不是 user 角色或缺少原始文本，则直接放弃并提示。
- *
- * @param id 待重发的消息 id。
- * @param editedText Webview 重发编辑框提交的覆盖文本；为空时使用原消息文本。
- */
-export async function handleUserResend(id: string, editedText?: string): Promise<void> {
-    const index = chatSessionState.messages.findIndex((item) => item.id === id);
-    if (index < 0) {
-        Logger.warn(`收到 user/resend 但目标消息不存在：id=${id}`);
-        return;
+/** Main-only resend. A confirmed transport write, not stopping the previous run, commits the display cut. */
+export async function handleUserResend(row:ChatMessage, edited:string|undefined, requestId:string, target:string,
+    reservation:MainResend, current:()=>boolean, unavailable?:()=>void):Promise<ResendStatus> {
+    const rows=chatSessionState.messages, index=rows.indexOf(row), host=getChatViewHost();
+    const original=cacheAttachmentRow(row);
+    const text=edited===undefined ? original.text ?? extractPlainTextFromSegments(original.segments) : edited;
+    if (!host || !current() || row.role!=='user' || index<0 || typeof text!=='string' || (!text.trim() && !original.privateAttachmentPrompt)
+        || Buffer.byteLength(text)>MAX_HISTORY_BYTES || needsReview(target)) return 'rejected';
+    const sourceView=host.getRemoteOfficeTarget();
+    const stage=new ResendStage(MAX_HISTORY_BYTES);
+    const assistant=buildAssistantMessage();
+    let journaled=false, attempted=false, confirmed=false, committed=false;
+    const sameSource=()=>rows===chatSessionState.messages && rows[index]===row
+        && target===resendTarget(row.id,chatSessionState.cwd,chatSessionState.sessionId,chatSessionState.remoteTargetEpoch);
+    try {
+        const id=`msg-${randomUUID()}`;
+        const resolve=async()=>{
+            try { return await reservation.attachments(id); }
+            catch(error){if(original.privateAttachmentPrompt && current())unavailable?.();throw error;}
+        };
+        const resolved=await resolve();
+        const attachments=resolved?.files;
+        if(!current() || (original.privateAttachmentPrompt && !attachments?.length))return 'rejected';
+        const prompt=buildPromptWithAttachments(text,attachments,true);
+        const segments=await buildUserDisplaySegments(text,attachments,true);
+        if(!current())return 'rejected';
+        const user:ChatMessage={id,role:'user',text,segments,createdAt:Date.now(),route:chatRouteState.active,
+            ...(resolved?{privateAttachmentPrompt:true as const,attachmentBinding:resolved.binding}:{})};
+        const remote=await import('../remoteWorkspace/mainRuntime');
+        if(!current())return 'rejected';
+        await recordResend(target,requestId,'pending');journaled=true;
+        await reservation.transfer(valid=>stopMainCliTurn(valid,()=>{
+            chatCliCancelState.requested=true;
+            requireDeps().clearHttpExpectation('user_resend');
+            requireDeps().cancelPendingResend('user_resend');
+        },()=>remote.interruptMainRemote('stopped')));
+        if(!reservation.canWrite() || !sameSource())throw Error('STALE_TARGET');
+        retireTurn(reservation.owner);
+        const verify=resolved?async()=>{
+            const checked=await resolve();
+            if(!checked || checked.binding.digest!==resolved.binding.digest || !sameSource() || !reservation.canWrite()) throw Error('RESEND_ATTACHMENT');
+        }:undefined;
+        await sendUserMessageToCli(prompt,{composerInput:text,sourceAttachments:attachments,
+            resend:{ticket:reservation.ticket,stage,assistant,verify},isTargetCurrent:reservation.canWrite,
+            observe:phase=>{
+                if(phase==='attempted'){
+                    if(!reservation.valid() || !sameSource())throw Error('STALE_TARGET');
+                    attempted=true;
+                }else if(phase==='confirmed')confirmed=true;
+            }});
+        if(!confirmed || !attempted || !sameSource())throw Error('RESEND_UNCERTAIN');
+        // Do not yield between retiring the suffix and installing both new rows. No cache
+        // flush, output event or Webview delivery can observe an empty intermediate state.
+        const sameSourceView=()=>host===getChatViewHost() && host.getRemoteOfficeTarget()===sourceView;
+        const sameView=sameSourceView() && current();
+        truncateMainSession(index,{user,assistant});
+        committed=true;
+        const retained=chatSessionState.messages;
+        const stillHere=()=>chatSessionState.messages===retained && retained.includes(assistant);
+        // A replacement renderer needs a fresh projection, not an old-generation truncation.
+        const sent=sameView && await host.postMessage({type:'messages/truncate',fromIndex:index,fromId:row.id,resendRequestId:requestId});
+        if((!sent || !sameSourceView()) && stillHere())await getChatViewHost()?.postMessage({type:'session/init',messages:retained,replace:true,cliPath:''});
+        await stage.drain(stillHere);
+        if(stage.overflow && stillHere())await requireDeps().showChatToast('warn','部分早到输出超出显示上限，请核对会话。');
+        if(stillHere())await flushPersistedChatSession();
+        await recordResend(target,requestId,'confirmed');
+        return 'confirmed';
+    } catch {
+        if(committed){
+            schedulePersistChatSession();
+            await requireDeps().showChatToast('warn','消息已发送，显示或保存未完成，请核对会话，勿重复发送。').catch(()=>{});
+            return 'confirmed';
+        }
+        const status=attempted?'unknown':'rejected';
+        if(stage.started)requireDeps().cancelPendingResend('resend_not_confirmed');
+        if(journaled)await recordResend(target,requestId,status).catch(()=>{});
+        return status;
+    } finally {
+        if(!committed)stage.discard();
+        else {
+            await stage.drain(()=>chatSessionState.messages.includes(assistant)).catch(()=>{});
+            const adapter=getStreamAdapterForRoute('normal'), owner=adapter && getRecoveryAdapterIdentity(adapter);
+            if(owner && stage.matches(owner))requestRecoveryController.setBlocked(owner,'resend-write',false);
+        }
     }
-    const target = chatSessionState.messages[index];
-    if (target.role !== 'user') {
-        Logger.warn(`收到 user/resend 但目标消息不是 user 角色：id=${id}, role=${target.role}`);
-        return;
-    }
-    const promptText = typeof editedText === 'string' && editedText.trim()
-        ? editedText
-        : typeof target.text === 'string'
-            ? target.text
-            : extractPlainTextFromSegments(target.segments);
-    if (!promptText) {
-        Logger.warn(`收到 user/resend 但目标消息缺少原始文本：id=${id}`);
-        await getChatViewHost()?.postMessage({
-            type: 'toast',
-            level: 'warn',
-            text: '无法重发：该消息缺少原始文本'
-        });
-        return;
-    }
-
-    Logger.info(`处理 user/resend：id=${id}, index=${index}, totalBefore=${chatSessionState.messages.length}, promptLength=${promptText.length}`);
-
-    // A signal alone does not make it safe to truncate the old reply or send again.
-    const runId = mainComposerRunID(), epoch = chatSessionState.remoteTargetEpoch;
-    const stillSelected = () => chatSessionState.messages[index] === target && chatSessionState.remoteTargetEpoch === epoch;
-    requireDeps().clearHttpExpectation('user_resend');
-    requireDeps().cancelPendingResend('user_resend');
-    if (runId) {
-        const remote = await import('../remoteWorkspace/mainRuntime');
-        await stopMainCliTurn(() => stillSelected() && mainComposerRunID() === runId,
-            () => { chatCliCancelState.requested = true; }, () => remote.interruptMainRemote(true));
-    }
-    if (!stillSelected() || mainComposerRunID()) throw new Error('会话已改变，本次未重发');
-
-    // 截断：连同目标 user 消息一起删除。
-    chatSessionState.messages = chatSessionState.messages.slice(0, index);
-    pruneChatRequestUsage();
-    chatSessionState.activeAssistantMessageId = undefined;
-    schedulePersistChatSession();
-    // 走"局部截断"通知前端只移除该消息及其之后的 DOM 节点，避免
-    // 走 session/init 全量重绘导致 scrollTop 先归零再被随后的 append 强拉
-    // 到底部，从而产生肉眼可见的"先到顶再到底"闪烁。
-    //
-    // fromIndex 与 webview 在 appendMessage 时写入的 dataset.index 一一对应：
-    // 这里传入的就是被删 user 消息原来的下标，webview 据此找到节点并删除自身
-    // 与之后的所有兄弟节点。
-    await getChatViewHost()?.postMessage({
-        type: 'messages/truncate',
-        fromIndex: index
-    });
-
-    // 重发：等价于用户在输入框里又敲了一遍同样的内容回车。
-    requireDeps().armHttpExpectation(promptText);
-    await appendUserMessageAndSend(promptText);
 }

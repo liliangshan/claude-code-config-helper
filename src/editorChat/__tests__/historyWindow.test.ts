@@ -25,6 +25,42 @@ function data(cwd: string, count = 391): EditorConversation {
         lastRunState: 'idle', messages: messages(count), settings: { normalModel: 'p/m', taskFlowModel: '', compactionModel: '', reasoningEffort: 'auto', permissionMode: 'acceptEdits', subagentsEnabled: false, autoCompactEnabled: false, codePreviewEnabled: false, cacheTtl: 'default' } };
 }
 
+/** A page read can finish after a newer navigation. Only the requested page can update the Webview. */
+test('disk-backed older pages, stale replies, and confirmed resend keep complete message identity', async t => {
+    const cwd=await fs.mkdtemp(path.join(os.tmpdir(),'editor-paged-view-'));
+    const value=data(cwd,240),store=new EditorConversationStore(cwd,value.conversationId);
+    value.messages[0]={id:'m0',role:'user',text:'old synthetic message',segments:[],createdAt:1};
+    await store.acquire();await store.save(value);
+    const posted:any[]=[],sends:string[]=[];
+    const runtime=new EditorChatRuntime(value,store,{webview:{postMessage:async (v:any)=>{posted.push(v.message);return true;}}},
+        {getResolvedUiLanguage:()=> 'en',listProviders:()=>[]} as any,async()=>{},async()=>{});
+    t.after(async()=>{try{await runtime.close();}finally{await fs.rm(cwd,{recursive:true,force:true});}});
+    t.mock.method(ChatCliConfigService.prototype,'getConfig',()=>({cliPath:'/synthetic'}) as any);
+    t.mock.method(runtime,'send',async (text:string)=>{sends.push(text);});
+    await runtime.ready();await runtime.receive({type:'editorHistory/older'});
+    const last=()=>posted.filter(m=>m.type==='session/init').at(-1);
+    assert.equal(last().messages[0].id,'m80');
+    const real=store.page.bind(store);
+    const fault=t.mock.method(store,'page',async()=>{throw Error('fixture page failure');});
+    await assert.rejects(runtime.receive({type:'editorHistory/older'}),/fixture page failure/);fault.mock.restore();
+    let release!:()=>void;const gate=new Promise<void>(r=>{release=r;});
+    const delayed=t.mock.method(store,'page',async (rows:ChatMessage[])=>{await gate;return real(rows);});
+    const slow=runtime.receive({type:'editorHistory/older'});await runtime.receive({type:'editorHistory/latest'});
+    release();await slow;delayed.mock.restore();assert.equal(last().messages[0].id,'m160');
+    await runtime.receive({type:'editorHistory/older'});await runtime.receive({type:'editorHistory/older'});
+    assert.equal(last().messages[0].text,'old synthetic message');assert.deepEqual(sends,[]);
+    const window = require('vscode').window, previous = window.showWarningMessage;
+    try {
+        window.showWarningMessage = async () => undefined;
+        await runtime.receive({type:'user/resend',id:'m0'});assert.deepEqual(sends,[]);
+        window.showWarningMessage = async () => 'Resend';
+        await runtime.receive({type:'user/resend',id:'m0'});assert.deepEqual(sends,['old synthetic message']);
+    } finally {
+        if (previous === undefined) delete window.showWarningMessage;
+        else window.showWarningMessage = previous;
+    }
+});
+
 test('391-message history opens the latest eighty and pages backward without mutating full history', () => {
     const history = messages(391), view = new ConversationWindow();
     assert.equal(view.latest(history)[0].id, 'm311'); assert.equal(view.current(history).length, 80);

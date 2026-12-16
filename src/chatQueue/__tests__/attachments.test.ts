@@ -4,6 +4,8 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { test, type TestContext } from 'node:test';
+import {attachmentRowId, bindAttachments, projectAttachmentRow} from '../attachmentProjection';
+import type {ChatMessage} from '../../chat/protocol';
 import { QueueAttachmentError } from '../attachments';
 import { decodeSnapshot, queueKey } from '../model';
 import { ChatQueue } from '../queue';
@@ -125,6 +127,63 @@ for (const damage of ['missing','same-length rewrite'] as const) {
         assert.equal(s.items[0].failureReason,'attachment-unavailable');
         assert.equal(s.items[0].attachments?.[0].id,head.attachments![0].id);
         assert.equal(await reopened.claim(),undefined);
+    });
+}
+
+test('R08: re-open the exact revision and ordered selections; a new message needs its own binding', async t=>{
+    const f=await fixture(t), q=await f.open();
+    const left=await f.file('a.md','original'),right=await f.file('b.md','another');
+    const grant=(await q.submit('ordered','',false,[{...left,name:'same.md',selectedText:'selection',startLine:2,endLine:3},
+        {...right,name:'same.md'}])).dispatch!;
+    const files=await q.resolveDispatch(grant,true);
+    const id=attachmentRowId(grant), binding=bindAttachments(grant,id);
+    const row:ChatMessage={id,role:'user',createdAt:1,segments:[],privateAttachmentPrompt:true,attachmentBinding:binding,text:''};
+    const send=(queue:ChatQueue,input=row)=>queue.resendAttachments(input,'next',()=>true);
+    await assert.rejects(send(q),QueueAttachmentError);
+    await q.write(grant,()=>({runId:grant.executionId}));await q.finish(grant,'succeeded',grant.executionId);
+    await q.close();await fs.rename(left.path,left.path+'.moved');await fs.unlink(right.path);
+    const owner=await f.open(), version=owner.version;
+    const manifest=owner.snapshot().items[0].historyManifest!;
+    assert.ok(manifest && !JSON.stringify(manifest).includes(f.dir) && !JSON.stringify(manifest).includes('selection'));
+    const next=await send(owner);assert.deepEqual(next.files,files);
+    assert.ok(next.binding.digest!==binding.digest && !projectAttachmentRow(row).attachmentBinding);
+    assert.ok((await fs.readFile(next.files[0].path,'utf8'))==='selection' && (await fs.readFile(next.files[1].path,'utf8'))==='another');
+    await assert.rejects(send(owner,{...row,id:'next'}),QueueAttachmentError);
+    assert.deepEqual((await send(owner,{...row,id:'next',attachmentBinding:next.binding})).files,files);
+    for (const update of [{queueId:'0'.repeat(64)},{revision:2},{itemId:'foreign'},{executionId:'foreign'},
+        bindAttachments({...grant,attachments:grant.attachments!.slice().reverse()},id)]) {
+        await assert.rejects(send(owner,{...row,attachmentBinding:{...binding,...update}}),QueueAttachmentError);
+    }
+    await assert.rejects(owner.resendAttachments(row,'next',()=>false),QueueAttachmentError);
+    assert.equal(owner.version,version);
+    await owner.releaseHistoryAttachments(new Set([manifest.files[0].id]));
+    assert.ok(!owner.snapshot().items[0].historyManifest);await assert.rejects(send(owner),QueueAttachmentError);
+});
+
+for(const fault of ['same-size','link','hardlink','removed','manifest','revision','order'] as const){
+    test(`R08: reject frozen resource or durable proof damage (${fault})`,async t=>{
+        const f=await fixture(t),q=await f.open();
+        const a=await f.file('a.txt','one'),b=await f.file('b.txt','two');
+        const grant=(await q.submit('proof','body',false,[a,b])).dispatch!;
+        const id=attachmentRowId(grant),row:ChatMessage={id,createdAt:1,segments:[],role:'user',privateAttachmentPrompt:true,attachmentBinding:bindAttachments(grant,id)};
+        const [copy]=await q.resolveDispatch(grant,true);
+        await q.write(grant,()=>({runId:grant.executionId}));await q.finish(grant,'succeeded',grant.executionId);
+        const disk=JSON.parse(await fs.readFile(f.checkpoint,'utf8'));
+        if(fault==='same-size')await fs.writeFile(copy.path,'two');
+        else if(fault==='hardlink')await fs.link(copy.path,path.join(f.dir,'second'));
+        else if(fault==='removed'||fault==='link'){
+            await fs.unlink(copy.path);if(fault==='link')await fs.symlink(a.path,copy.path);
+        }else{
+            const item=disk.items[0];
+            if(fault==='manifest')delete item.historyManifest;
+            if(fault==='revision')item.historyManifest.revision++;
+            if(fault==='order')item.historyManifest.files.reverse();
+            assert.equal(decodeSnapshot(JSON.stringify(disk),key).items[0].historyManifest,undefined);
+            await fs.writeFile(f.checkpoint,JSON.stringify(disk));
+        }
+        const before=await fs.readFile(f.checkpoint);
+        await assert.rejects(q.resendAttachments(row,'next',()=>true));
+        assert.ok(before.equals(await fs.readFile(f.checkpoint)));
     });
 }
 

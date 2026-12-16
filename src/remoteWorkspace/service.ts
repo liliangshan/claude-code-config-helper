@@ -8,6 +8,7 @@ import { notifyRemoteChange, onRemoteChange, remoteRuntime, registerQueueDirecto
 import { directoryKey, filesystemFolder, folderRoots, physicalDirectory, owningFolder } from '../sharedFiles/workspaceRoots';
 import { mainRemoteRuntime } from "./mainRuntime";
 import { getLeftChatView } from "../editorChat/entry";
+import { projectAttachmentRow } from '../chatQueue/attachmentProjection';
 import { getChatViewHost } from "../runtime";
 import { ensureChatCliStarted } from "../chatRuntime/cliLifecycle";
 import { bindingScope, type RemoteChatArea } from "./identity";
@@ -135,10 +136,11 @@ export function visibleRecords(
     if (message.role === 'assistant') {
       records.unshift(...assistantTranscript(message, secrets, 20 - records.length, displayedUsage));
     } else if (message.role === 'user' && !message.pending) {
-      const completion = generated.get(message.id) || imageCompletion(message);
-      const text = completion?.text || message.segments
+      const visible = projectAttachmentRow(message);
+      const completion = visible.privateAttachmentPrompt ? undefined : generated.get(message.id) || imageCompletion(message);
+      const text = completion?.text || visible.segments
         .filter(segment => segment.kind === 'markdown' && !segment.thinking && !/^>\s*💭/.test(segment.text || ''))
-        .map(segment => segment.text || '').join('\n') || (message.privateAttachmentPrompt ? '' : message.text) || '';
+        .map(segment => segment.text || '').join('\n') || (visible.privateAttachmentPrompt ? '〔附件〕' : visible.text) || '';
       if (text) records.unshift({ id: message.id, role: 'user', ...publicProse(text, secrets, completion ? 2000 : 16000), createdAt: message.createdAt,
         ...(completion ? { images: completion.images.filter(image => !image.src.startsWith('data:')) } : {}),
         ...(message.remoteCommandId ? { commandId: message.remoteCommandId } : {}) });
@@ -176,6 +178,9 @@ export class RemoteWorkspaceService {
     async () => { if (!this.account) throw Error('QUEUE_OFFLINE'); return this.projectionSecrets(this.account); }
   );
   private modelServer = false;
+  private flowServer = false;
+  private resultsServer = false;
+  private recentResultsServer = false;
   private queueConnection = '';
   private queueRequests: Promise<void> = Promise.resolve();
   private readonly queueEdits = new Map<string,{prefix:string; detach:()=>Promise<void>; timer:NodeJS.Timeout}>();
@@ -954,6 +959,9 @@ export class RemoteWorkspaceService {
         this.queueAuthority.reset();
         this.unifiedQueue = this.queueServer && frame.unifiedQueueV1===true;
         this.modelServer = this.queueServer && frame.remoteModelsV1 === true;
+        this.flowServer = this.queueServer && frame.remoteTaskFlowV1 === true;
+        this.resultsServer = this.unifiedQueue && frame.remoteResultsV1 === true;
+        this.recentResultsServer = this.resultsServer && frame.recentResultsV1 === true;
         this.queueConnection = this.queueServer ? frame.connectionId : '';
         diagnostics.hello(frame.connectionId);
         this.epoch = String(frame.epoch);
@@ -1054,7 +1062,7 @@ export class RemoteWorkspaceService {
       this.queueAuthority.reset();this.unifiedQueue=false;
       this.queueConnection = '';
       this.queueServer = false;
-      this.modelServer = false;
+      this.modelServer = false; this.flowServer = false; this.resultsServer = false; this.recentResultsServer = false;
       this.releaseQueueEdits();
       this.socket = undefined;
       this.scheduleReconnect(() => this.connect());
@@ -1297,6 +1305,8 @@ export class RemoteWorkspaceService {
             ready,
             remoteQueueV1: this.queueServer && !!binding.queueGrant && !!same && vscode.workspace.isTrusted && !!runtime.remoteQueueReady?.(),
             queueVersion: this.queueServer && binding.queueGrant && same && vscode.workspace.isTrusted ? runtime.remoteQueueVersion?.() : undefined,
+            taskFlowVersion: this.flowServer && this.queueServer && same && binding.directoryBinding && binding.queueGrant
+              && this.directoryQueueBinding(runtime) === this.queueBinding(a, binding) ? runtime.remoteTaskFlow?.()?.version : undefined,
             canRestartCli: !!same && vscode.workspace.isTrusted && !!runtime.restartRemote && !running && !runtime.remotePreparing?.() && !runtime.remoteWaitingApproval() && !this.restarting.has(runtime),
           });
           if (conflict) {
@@ -1573,7 +1583,11 @@ export class RemoteWorkspaceService {
             ()=>this.directoryQueueBinding(runtime)===grant && !this.stopping.has(runtime) && !this.restarting.has(runtime)
               && !runtime.remoteBusy() && !runtime.remotePreparing?.() && !runtime.remoteWaitingApproval()) : undefined;
       result = await runtime.receiveRemoteQueue(intent,{
+        recentResults:this.recentResultsServer,
+        resultsAllowed:()=>this.resultsServer && current() && this.directoryQueueBinding(runtime)===grant,
         models,unified:this.unifiedQueue,
+        taskFlow:this.flowServer && binding?.directoryBinding === true ? () =>
+          this.directoryQueueBinding(runtime) === grant ? runtime.remoteTaskFlow?.() : undefined : undefined,
         account:hash(JSON.stringify([account.base,account.userId])),
         binding:grant,
         desktopSecrets:binding?.directoryBinding === true ? () => this.projectionSecrets(account) : undefined,
@@ -1817,7 +1831,7 @@ export class RemoteWorkspaceService {
     this.queueAuthority.reset();this.unifiedQueue=false;
     this.artifactServer=false;
     this.queueServer = false;
-    this.modelServer = false;
+    this.modelServer = false; this.flowServer = false; this.resultsServer = false; this.recentResultsServer = false;
     this.queueConnection = '';
     this.generation++;
     this.epoch = "";

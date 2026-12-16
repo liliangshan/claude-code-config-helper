@@ -14,6 +14,8 @@ export interface RemoteRuntime {
   boundQueue?():Promise<import('../chatQueue/queue').ChatQueue>;
   /** Current queue change marker, with no item data or stable storage identifier. */
   remoteQueueVersion?(): number | undefined;
+  /** Only the workflow of this exact runtime; callers must project it before transport. */
+  remoteTaskFlow?(): import('./taskFlow').LiveTaskFlow | undefined;
   receiveRemoteQueue?(intent: import('../chatQueue/remote').RemoteQueueInput, context: import('../chatQueue/remote').RemoteQueueContext): Promise<Record<string,unknown>>;
   /** Read the normal model of the bound area, never an active editor or usage record. */
   remoteChatModel?(): import('../types').CurrentModelSelection | null;

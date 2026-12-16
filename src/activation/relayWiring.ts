@@ -16,7 +16,8 @@ import { createBrowserToolRelayHandler } from '../browserTools/httpBridge';
 import { BrowserSessionStore } from '../browserTools/sessionStore';
 import { handleUpstreamTimeoutAutoContinue, sendHiddenUserMessageToCli } from '../chatRuntime/chatMessaging';
 import { setTokenBudgetServiceRef } from '../chatRuntime/chatSession';
-import { setRelayRouteBusy, getSessionIdForRoute } from '../chatRuntime/routeState';
+import { routes, setRelayRouteBusy, getSessionIdForRoute } from '../chatRuntime/routeState';
+import { captureRequestArchive } from '../relay/requestArchive';
 import { restoreMainModelAfterTaskFlow } from '../chatRuntime/modelSelection';
 import { applyPendingNativeCompactionPolicy } from '../chatRuntime/cliLifecycle';
 import { captureRecoveryStart, observeRecoveryRequestOutcome } from '../chatRuntime/selfHealing';
@@ -29,6 +30,7 @@ import { DebugRecorder } from '../relay/debugRecorder';
 import { OpenAIChatProxyAdapter } from '../relay/openaiChatProxy';
 import { OpenAIResponsesProxyAdapter } from '../relay/openaiResponsesProxy';
 import { createRelayRouter } from '../relay/router';
+import { captureCloudAdmission } from '../cloudStorage/entry';
 import { mainCompactionFailures } from '../relay/compactionFailure';
 import { TokenBudgetService, type CompactionState } from '../relay/tokenBudget/service';
 import { recordChatRequestUsage, chatSessionState } from '../chatRuntime/chatSession';
@@ -189,6 +191,18 @@ export function setupRelayPipeline(
 
     const chatRelayHandler = createRelayRouter({
         debugRecorder,
+        captureCloud: req => {
+            const cli=routes.normal.process;
+            const current=cli?.captureMainRelay?.(req.headers);
+            if (!cli || !current) return;
+            return captureCloudAdmission(cli.getCwd(),()=>routes.normal.process===cli && current(),cli);
+        },
+        captureArchiveTarget: () => {
+            const cli = routes.normal.process;
+            if (!cli?.isRunning()) return undefined;
+            const owner = getSessionIdForRoute('normal') || chatSessionState.sessionId || `main:${chatSessionState.remoteTargetEpoch ?? 'initial'}`;
+            return captureRequestArchive(cli.getCwd(), 'main', owner);
+        },
         compactionFailures: mainCompactionFailures,
         configManager,
         llsTaskService,

@@ -83,6 +83,29 @@ async function fixture() {
     return { runtime, owned, data, store, state, button, queueControls, posted, begin, feed, result, snapshot, update, close };
 }
 
+/** Cancelling a process retires every unfinished tool owned by it, not just the last assistant bubble. */
+test('cancel patches interrupted tools and preserves confirmed history on disk', async () => {
+    const f = await fixture();
+    try {
+        const first = f.data.messages[0];
+        first.pending = false;
+        first.segments.push({ id: 'early', kind: 'tool', tool: { name: 'Read', status: 'running' } });
+        f.begin();
+        const last = f.data.messages[1];
+        last.segments.push({ id: 'done', kind: 'tool', tool: { name: 'Read', status: 'success' } },
+            { id: 'live', kind: 'tool', tool: { name: 'Bash', status: 'pending' } });
+        await f.runtime.cancel(true);
+        const saved = await f.store.load();
+        assert.equal(saved.lastRunState, 'interrupted');
+        assert.equal(saved.messages[1].pending, false);
+        assert.deepEqual(saved.messages.flatMap(row => row.segments.map(s => s.tool?.status)), ['interrupted', 'success', 'interrupted']);
+        const patches = f.posted.filter(message => message.type === 'message/patch');
+        assert.deepEqual(patches.map(message => message.id), [first.id, last.id]);
+        assert.deepEqual(patches.flatMap(message => message.segments.map((s: any) => s.id)), ['early', 'live']);
+        assert.ok(patches.every(message => message.pending === false && message.append === true));
+    } finally { await f.close(); }
+});
+
 /** Both checkpoint failures must be reported without retaining the stopped runtime's exclusive lock. */
 for (const stage of ['persist', 'wakeup'] as const) test(`close releases history ownership after ${stage} fails`, async t => {
     const f = await fixture();

@@ -45,9 +45,13 @@ document first, then let the task-flow model drive that plan to completion step 
 | Progress / task list | Click the progress text in the status bar to open the QuickPick panel. |
 | VS Code restarted mid-workflow | The next time Chat is ready, a resume dialog appears: **Continue**, **Clear**, or **Later**. |
 
-Automatic continuation runs by default; if the model keeps replying with plain
-text without calling any tool, a circuit breaker pauses it and asks you to review
-the workflow, so it never spams the CLI indefinitely.
+The continuation prompt includes the current step’s exact `taskId`. The number
+shown in the list is its position, not necessarily its ID. Text-only replies,
+invalid updates and unchanged statuses share a limit of three automatic retries.
+If the next response still makes no progress, automatic continuation pauses and
+the unfinished steps are kept. Review the current step, then choose **Continue**
+and send the draft. If the queue also paused, check the waiting order before
+resuming it. The queue does not automatically retry the failed request.
 
 ## Configuring the Task Flow Model
 

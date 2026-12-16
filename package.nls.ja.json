@@ -41,7 +41,7 @@
     "configuration.title": "LLS CCAI",
     "configuration.autoReloadWindow.description": "Claude Code のモデル切替後にウィンドウを自動で再読み込みします。",
     "configuration.language.description": "LLS CCAI 設定画面の言語。自動では VS Code の表示言語に従います。",
-    "configuration.relay.debugRecord.description": "リレーのメタデータ（リクエスト ID、時間、サイズ、状態）のみ .LLSOAI に保存します。既定はオフ。リクエスト・応答の本文は保存しません。",
+    "configuration.relay.debugRecord.description": "リレーの追加診断情報（リクエスト ID、時間、サイズ、状態）を保存します。既定はオフ。メインおよび左側のチャットで .LLSOAI/chat/ に自動保存されるリクエストのスナップショットには影響しません。",
     "configuration.taskFlowBypassPermissions.description": "有効時は一括設定で initialPermissionMode=bypassPermissions と allowDangerouslySkipPermissions=true を書き込みます。信頼できるサンドボックスでのみ使用してください。",
     "configuration.taskFlow.target.description": "externalClaudeCode は Claude Code にフォーカスし、手動で貼り付けて送信するプロンプトをコピーします。builtinChat は紐付いた内蔵チャットに直接送ります。",
     "configuration.chat.enabled.description": "内蔵チャットの互換用フラグ（既定はオフ）。チャットを開けるかどうかは、この値ではなくセットアップの状態で決まります。",

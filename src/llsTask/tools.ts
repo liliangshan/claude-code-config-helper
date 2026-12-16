@@ -40,7 +40,7 @@ export function buildUpdateLlsCcaiTaskWorkflowTool(): AnthropicToolDefinition {
                         type: 'object',
                         additionalProperties: false,
                         properties: {
-                            taskId: { type: 'string' },
+                            taskId: { type: 'string', description: 'Use the exact taskId from the continuation prompt, not the displayed step number. Do the work before reporting a changed status.' },
                             status: {
                                 type: 'string',
                                 enum: ['pending', 'in_progress', 'completed']

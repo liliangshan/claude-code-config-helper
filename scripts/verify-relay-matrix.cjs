@@ -87,10 +87,12 @@ async function measure(protocol,scenario){
         const check=(ok,label)=>{if(!ok)row.failures.push(label);};
         check(!deadline && closed && upClosed,'close');check(!handlerThrew,'handler');check(!counts.malformed,'wire-format');
         check(starts===1 && ends===1 && hits===1,'single-request');check(usage.length===1 && outcomes.length===1 && !!usage[0].id && usage[0].id===outcomes[0].context?.requestId,'single-settlement');
-        check(!row.wireLeak && !logLeak && logCalls>0,'redaction');
+        check(!row.wireLeak && !logLeak,'redaction');
         if(scenario==='late-usage'){
+            check(logCalls===0,'silent-success');
             check(ended && counts.stops===1 && counts.errors===0 && usage[0]?.status==='completed' && usage[0]?.output===7 && outcomes[0]?.status==='completed' && lateAttempts===1,'success-with-usage');
         }else{
+            check(logCalls>0,'failure-diagnostics');
             check(counts.stops===0 && counts.errors<=1 && outcomes[0]?.status!=='completed','no-false-success');
             if(scenario==='client-first')check(acted && closed && !ended && lateAttempts===1 && usage[0]?.status==='aborted' && usage[0]?.output!==7 && outcomes[0]?.status==='aborted','cancel');
             else {

@@ -38,6 +38,22 @@ function start(sid:string, compact=false) {
     return usage;
 }
 
+test('normal recovery and relay transitions update state without routine INFO logs', async t=>{
+    const {Logger}=require('../../logger') as typeof import('../../logger');
+    const f=await fixture(t);
+    const info=t.mock.method(Logger,'info',()=>{});
+    const own=start('native');f.init('native');
+    assert.equal(controller.getSnapshot()?.state,'running');
+    for(const name of ['normal','taskFlow'] as const){
+        assert.ok(route.setRelayRouteBusy(name,true,'fixture'));
+        assert.equal(route.routes[name].busy,true);
+        assert.ok(route.setRelayRouteBusy(name,false,'fixture'));
+        assert.equal(route.routes[name].busy,false);
+    }
+    healing.observeRecoveryRequestOutcome({context:own,status:'completed'});
+    assert.equal(info.mock.callCount(),0);
+});
+
 test('R05 HTTP before init becomes accepted only after matching SID and keeps recovery behind the live request', async t=>{
     const f=await fixture(t); const other=start('other'), own=start('native');
     assert.equal(controller.getSnapshot()?.deliveryState,'unknown');

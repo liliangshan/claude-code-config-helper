@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {test,type TestContext} from 'node:test';
 import {mkdir,mkdtemp,rm,unlink,writeFile} from 'node:fs/promises';
 import type {ChatComposerAttachment} from '../../chat/protocol';
-import {controlledCli} from '../../chatQueue/__tests__/controlledCli';
+import {controlledCli,writeBarrier} from '../../chatQueue/__tests__/controlledCli';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -12,7 +12,7 @@ import {installVscodeStub} from '../../chat/__tests__/testUtils/vscodeStub';
 import {EditorConversationStore,type EditorConversation} from '../store';
 import type {QueueView} from '../../chatQueue/protocol';
 import {localEditorOwner,retainEditorOwner} from '../localOwners';
-installVscodeStub({values:{}});
+const workspaceStub = installVscodeStub({values:{}});
 const {EditorChatRuntime}=require('../runtime') as typeof import('../runtime');
 const extension=require('../../runtime') as typeof import('../../runtime');
 const config=require('../../chat/cli/cliConfig') as typeof import('../../chat/cli/cliConfig');
@@ -30,20 +30,305 @@ async function independentFixture(t:TestContext) {
     t.mock.method(config.ChatCliConfigService.prototype,'getConfig',()=>({cliPath:'offline'} as any));
     const manager={getResolvedUiLanguage:()=>'en',listProviders:()=>[]} as any;
     /** Acquire actual conversation and queue locks while replacing only the CLI transport. */
-    async function create(id:string){
+    async function create(id:string, readQueue=true){
         const store=new EditorConversationStore(dir,id);await store.acquire();
         const data:EditorConversation=await EditorConversationStore.exists(dir,id)?await store.load():{version:1,cwd:dir,conversationId:id,title:'offline',revision:0,createdAt:1,updatedAt:1,lastRunState:'idle',messages:[],settings:{normalModel:'p/m',taskFlowModel:'',compactionModel:'',reasoningEffort:'auto',permissionMode:'acceptEdits',cacheTtl:'default',codePreviewEnabled:false,autoCompactEnabled:false,subagentsEnabled:false}};
         if(data.revision===0)await store.save(data);const v=view();const r=new EditorChatRuntime(data,store,v,manager,async()=>{},async()=>{}); const owned=r as any;
-        const {adapter,writes,inputs}=controlledCli(StreamJsonCliAdapter);
+        const cli=controlledCli(StreamJsonCliAdapter),{adapter,writes,inputs}=cli;
         t.mock.method(owned,'ensureCli',async()=>{owned.adapter=adapter;});
         const release=retainEditorOwner(r,'left:fixture',v);clean.push(release);
-        await r.receive({type:'queue/read'},'left:fixture');
+        if (readQueue) await r.receive({type:'queue/read'},'left:fixture');
         const send=(id:string,text:string,who='left:fixture',attachments?:ChatComposerAttachment[])=>r.receive({type:'queue/submit',queueId:v.state().queueId,submissionId:id,text,draftRevision:1,attachments},who);
         const finish=()=>owned.onEvent({type:'done',turnFinished:true,turnResult:{isError:false}});
-        return {store,v,r,owned,writes,inputs,release,send,finish};
+        return {store,v,r,owned,writes,inputs,release,send,finish,cli};
     }
     return {dir,create,clean};
 }
+
+for (const mode of ['missing','reload','busy'] as const) test(`R03 independent: ${mode} keeps the original queue`,{timeout:12000},async t=>{
+    const {dir,create}=await independentFixture(t),x=await create(randomUUID());
+    const sid=randomUUID();x.r.data.cliSessionId=sid;x.r.data.cliConfigDir=join(dir,'native');
+    const history=(require('../nativeHistory') as typeof import('../nativeHistory')).editorProjectHistory(dir,x.r.data.cliConfigDir);
+    await mkdir(history,{recursive:true});await writeFile(join(history,sid+'.jsonl'),JSON.stringify({type:'user',sessionId:sid,uuid:randomUUID(),message:{content:'sample'}})+'\n');
+    await x.send('first','sample');if(mode!=='busy')await x.finish();
+    const before=x.v.state();assert.equal(before.paused,null);assert.equal(x.writes.length,1);
+    const attempt=x.r.receive({type:'session/resume',sessionId:mode==='missing'?randomUUID():sid},'left:fixture');
+    if(mode==='reload')await attempt;
+    else if(mode==='missing')await assert.rejects(attempt,{code:'ENOENT'});
+    else await assert.rejects(attempt,/Stop the current task/);
+    const after=x.v.state();
+    t.diagnostic(`R03 independent ${mode} ${JSON.stringify({from:before.version,to:after.version,paused:after.paused,stdin:x.writes.length})}`);
+    assert.deepEqual(after,before);assert.equal(x.writes.length,1);
+    if(mode==='busy')await x.finish();
+    await x.send('next','sample');assert.equal(x.writes.length,2);await x.finish();
+    assert.equal(x.v.state().paused,null);
+});
+
+for(const who of ['left:fixture','editor:fixture'])test(`R06 ${who}: scoped read, completed, removed and remounted submissions`,{timeout:12000},async t=>{
+    const {create,clean}=await independentFixture(t), x=await create(randomUUID());
+    const other=view();clean.push(retainEditorOwner(x.r,'editor:fixture',other));
+    const pane=who==='left:fixture'?x.v:other, sibling=who==='left:fixture'?other:x.v;
+    await x.r.receive({type:'queue/read'},who);
+    const generation=()=>pane.messages.filter(m=>m.type==='queue/snapshot').at(-1).viewGeneration;
+    const target={queueId:pane.state().queueId,submissionId:randomUUID(),draftRevision:3,receiptKey:randomUUID(),viewGeneration:generation()};
+    const submit={type:'queue/submit',...target,text:'sample'};
+    const query={type:'queue/submissionStatus',...target,requestId:randomUUID()};
+    await x.r.receive(submit,who);await x.finish();assert.equal(x.writes.length,1);
+    const q=await x.r.boundQueue(), before=q.snapshot();
+    const count=()=>pane.messages.filter(m=>m.type==='queue/submissionState').length;
+    const wake=t.mock.method(x.owned.taskQueue,'wake'),open=t.mock.method(x.owned.taskQueue,'open');
+    await x.r.receive(query,who);assert.equal(pane.messages.at(-1).state,'saved');assert.equal(count(),1);
+    const wrong=who==='left:fixture'?'editor:fixture':'left:fixture';
+    await x.r.receive({...query,viewGeneration:sibling.messages.filter(m=>m.type==='queue/snapshot').at(-1).viewGeneration},wrong);
+    assert.equal(sibling.messages.filter(m=>m.type==='queue/submissionState').length,0);
+    for(const patch of [{receiptKey:randomUUID()},{queueId:randomUUID()},{draftRevision:5},{text:'invalid'},{viewGeneration:randomUUID()}])await x.r.receive({...query,...patch},who);
+    assert.equal(count(),1);assert.deepEqual(q.snapshot(),before);assert.equal(wake.mock.callCount()+open.mock.callCount(),0);
+    await x.r.receive(submit,who);await x.r.receive({...submit,text:'different'},who);assert.equal(x.writes.length,1);
+    const gate=writeBarrier(),read=q.readSubmission.bind(q);
+    const hold=t.mock.method(q,'readSubmission',async(...args:Parameters<typeof read>)=>{const value=await read(...args);await gate.hold();return value;});
+    const reading=x.r.receive(query,who);await gate.entered;
+    try{await x.r.detachQueueEditor(who);}finally{gate.release();await reading;hold.mock.restore();}
+    assert.equal(count(),1);await x.r.receive(query,who);assert.equal(count(),1);
+    await x.r.receive({...query,viewGeneration:generation(),requestId:randomUUID()},who);
+    assert.equal(pane.messages.at(-1).state,'saved');assert.equal(count(),2);
+    await q.pause();const held={...target,submissionId:randomUUID(),receiptKey:randomUUID(),viewGeneration:generation()};
+    await x.r.receive({...held,type:'queue/submit',text:'sample'},who);
+    const item=pane.state().items[0];await q.edit('remove',item.itemId,item.revision,who);
+    await x.r.receive({...held,type:'queue/submissionStatus',requestId:randomUUID()},who);
+    assert.equal(pane.messages.at(-1).state,'saved');assert.equal(x.writes.length,1);
+});
+
+for(const who of ['left:fixture','editor:fixture'])for(const outcome of ['confirm','callbackError','reject'] as const){
+    test(`R06 ${who}: direct ${outcome} needs pipe confirmation`,{timeout:10000},async t=>{
+        const {create,clean}=await independentFixture(t),x=await create(randomUUID());
+        const pane=who==='left:fixture'?x.v:view();if(pane!==x.v)clean.push(retainEditorOwner(x.r,who,pane));
+        await x.r.receive({type:'queue/read'},who);
+        const target={queueId:pane.state().queueId,submissionId:randomUUID(),draftRevision:1,receiptKey:randomUUID(),
+            viewGeneration:pane.messages.filter(m=>m.type==='queue/snapshot').at(-1).viewGeneration};
+        const send={...target,type:'queue/submit',text:'/compact'};
+        const query=async()=>{await x.r.receive({...target,type:'queue/submissionStatus',requestId:randomUUID()},who);
+            const reply=pane.messages.at(-1);assert.equal(reply.type,'queue/submissionState');return reply.state;};
+        const barrier=writeBarrier();x.cli.plan({outcome,...(outcome==='reject'?{before:barrier}:{callback:barrier})});
+        const work=x.r.receive(send,who);
+        try{await Promise.race([barrier.entered,work.then(()=>assert.fail('missing pipe barrier'))]);assert.equal(await query(),'processing');}
+        finally{barrier.release();await work;}
+        const expected=outcome==='confirm'?'written':outcome==='reject'?'rejected':'unknown';
+        assert.equal(await query(),expected);await x.r.receive(send,who);assert.equal(await query(),expected);
+        assert.equal(x.inputs.length,Number(outcome!=='reject'));assert.equal(x.cli.counts().confirmed,Number(outcome==='confirm'));
+        if(outcome==='confirm')await x.finish();
+    });
+}
+
+/** Detail lookup is not queue/read: no opening a writer, acquiring a grant, or calling wake. */
+test('T08: a result request on an unattached queue is read-only, including malformed and broadcast requests',async t=>{
+    const {create}=await independentFixture(t);
+    const x=await create(randomUUID(),false);
+    const queue=x.owned.taskQueue;
+    const open=t.mock.method(queue,'open');
+    const wake=t.mock.method(queue,'wake');
+    const publish=t.mock.method(queue,'publish');
+    const target={requestId:randomUUID(),queueId:'0'.repeat(64),batchId:randomUUID(),itemId:randomUUID()};
+    const request={type:'queue/result' as const,...target};
+    const before=x.v.messages.length;
+    assert.equal(queue.version,undefined);
+    await x.r.receive(request,'left:fixture');
+    assert.deepEqual(x.v.messages.slice(before),[{type:'queue/resultDetail',...target,detail:null}]);
+    // Untrusted renderer input can include extra fields even though the typed protocol cannot.
+    const forged={...request,executionId:randomUUID()};
+    await x.r.receive(forged,'left:fixture');
+    await x.r.receive({...request,requestId:''},'left:fixture');
+    await x.r.receive(request,'not-attached');
+    await queue.receive(request,'*',()=>true);
+    assert.equal(x.v.messages.length,before+1);
+    assert.equal(queue.version,undefined);
+    assert.deepEqual([open.mock.callCount(),wake.mock.callCount(),publish.mock.callCount()],[0,0,0]);
+    assert.deepEqual(x.writes,[]);
+});
+
+test('T07: left and editor share the batch, not result replies or edit ownership',async t=>{
+    const {dir,create,clean}=await independentFixture(t);
+    const workspace=require('vscode').workspace;
+    workspaceStub.workspaceFolderFsPath=dir;workspace.isTrusted=true;
+    t.after(()=>{delete workspace.isTrusted;workspaceStub.workspaceFolderFsPath=undefined;});
+    const x=await create(randomUUID()), other=await create(randomUUID());
+    const editor=view();clean.push(retainEditorOwner(x.r,'editor:fixture',editor));
+    await x.send('a','first task');await x.send('b','second task','editor:fixture');
+    const {queueId,items:[a,b]}=x.v.state();
+    await x.r.receive({type:'queue/edit',action:'begin',queueId,itemId:b.itemId,revision:b.revision},'editor:fixture');
+    const result='final reply '.repeat(20).trim();
+    await x.owned.onEvent({type:'segments',segments:[{kind:'markdown',text:result}],done:false});
+    await x.finish();
+    const state=x.v.state(), batch=state.batch!;
+    assert.deepEqual(batch,editor.state().batch);
+    assert.deepEqual(batch.rows.map(row=>[row.itemId,row.number,row.state]),[[a.itemId,1,'succeeded'],[b.itemId,2,'editing']]);
+    assert.deepEqual([batch.completed,batch.total,batch.currentItemId],[1,2,b.itemId]);
+    assert.deepEqual(state.items.map(row=>[row.itemId,row.sequence,row.editableHere]),[[b.itemId,1,false]]);
+    assert.equal(editor.state().items[0].editableHere,true);
+    assert.ok(batch.rows[0].previewTruncated && batch.rows[0].canReadDetail);
+    assert.ok(!JSON.stringify(state).includes(result));
+    assert.doesNotMatch(JSON.stringify(batch),/detailRef|rootKey|executionId|completedAt|editableHere/);
+    const target={requestId:randomUUID(),queueId,batchId:batch.id,itemId:a.itemId};
+    const request={type:'queue/result' as const,...target};
+    const expected={type:'queue/resultDetail',...target,detail:{task:'first task',result,truncated:false}};
+    const wake=t.mock.method(x.owned.taskQueue,'wake');
+    const publish=t.mock.method(x.owned.taskQueue,'publish');
+    const open=t.mock.method(x.owned.taskQueue,'open');
+    const delivered=(v:ReturnType<typeof view>)=>v.messages.filter(m=>m.type==='queue/resultDetail');
+    await x.r.receive(request,'editor:fixture');
+    assert.deepEqual(delivered(editor),[expected]);assert.deepEqual(delivered(x.v),[]);
+    // Request IDs are scoped to the requesting view; a sibling may use the same one.
+    await x.r.receive(request,'left:fixture');
+    assert.deepEqual(delivered(x.v),[expected]);assert.deepEqual(delivered(editor),[expected]);
+    await other.r.receive(request,'left:fixture');
+    assert.deepEqual(delivered(other.v),[{...expected,detail:null}]);
+    for (const patch of [{batchId:randomUUID()},{itemId:b.itemId},{queueId:other.v.state().queueId}]) {
+        await x.r.receive({...request,...patch},'editor:fixture');
+        assert.deepEqual(delivered(editor).at(-1),{...expected,...patch,detail:null});
+    }
+    assert.equal(delivered(x.v).length,1);
+    assert.equal(x.owned.taskQueue.version,state.version);
+    assert.deepEqual([open.mock.callCount(),wake.mock.callCount(),publish.mock.callCount()],[0,0,0]);
+    assert.deepEqual(x.writes,['first task']);assert.deepEqual(other.writes,[]);
+    open.mock.restore();wake.mock.restore();publish.mock.restore();
+});
+
+test('T07: a pending detail cannot follow a remounted view or a replacement batch', {timeout:15000},async t=>{
+    const {dir,create,clean}=await independentFixture(t);
+    const workspace=require('vscode').workspace;
+    workspaceStub.workspaceFolderFsPath=dir;workspace.isTrusted=true;
+    t.after(()=>{delete workspace.isTrusted;workspaceStub.workspaceFolderFsPath=undefined;});
+    const x=await create(randomUUID()), editor=view();
+    const editorId='editor:remount';
+    const detach=retainEditorOwner(x.r,editorId,editor);
+    clean.push(detach);
+    await x.send('original','original task');
+    await x.owned.onEvent({type:'segments',segments:[{kind:'markdown',text:'original answer'}],done:false});
+    await x.finish();
+    const {queueId,batch}=x.v.state();assert.ok(batch?.rows[0].canReadDetail);
+    const target={type:'queue/result' as const,queueId,batchId:batch.id,itemId:batch.rows[0].itemId};
+    const files=require('../../chatQueue/history') as typeof import('../../chatQueue/history');
+    const read=files.readHistoryItem;
+    const duringRead=async (viewId:string, change:()=>Promise<void>)=>{
+        const requestId=randomUUID();
+        let entered!:()=>void, release!:()=>void;
+        const started=new Promise<void>(resolve=>{entered=resolve;});
+        const gate=new Promise<void>(resolve=>{release=resolve;});
+        const held=t.mock.method(files,'readHistoryItem',async (...args:Parameters<typeof read>)=>{
+            const detail=await read(...args);
+            entered();await gate;return detail;
+        });
+        const pending=x.r.receive({...target,requestId},viewId);
+        try {
+            await started;
+            await change();
+        } finally {release();held.mock.restore();await pending;}
+        for (const page of [x.v,editor]) {
+            assert.ok(!page.messages.some(m=>m.type==='queue/resultDetail' && m.requestId===requestId));
+        }
+    };
+    await duringRead('left:fixture',()=>x.r.detachQueueEditor('left:fixture'));
+    await duringRead(editorId,async()=>{
+        await detach();
+        // Even the same view ID and host object must not revive an older read.
+        clean.push(retainEditorOwner(x.r,editorId,editor));
+    });
+    await x.r.receive({...target,requestId:'fresh'},editorId);
+    assert.equal(editor.messages.at(-1).detail?.result,'original answer');
+    await duringRead(editorId,()=>x.send('replace','replacement task'));
+    assert.notEqual(editor.state().batch?.id,batch.id);
+    assert.deepEqual(x.writes,['original task','replacement task']);
+    await x.finish();
+});
+
+/** A second conversation in the same trusted workspace can read a result but cannot dispatch it. */
+test('left task history is shared across conversations, not across workspaces or presentations',async t=>{
+    const {dir,create}=await independentFixture(t);
+    const workspace=require('vscode').workspace;
+    workspaceStub.workspaceFolderFsPath=dir;
+    workspace.isTrusted=true;
+    t.after(()=>{delete workspace.isTrusted;workspaceStub.workspaceFolderFsPath=undefined;});
+    const a=await create(randomUUID()), b=await create(randomUUID());
+    await a.send('submit-history','original task');
+    await a.owned.onEvent({type:'segments',segments:[
+        {kind:'markdown',text:'not final'},
+        {kind:'tool',id:'call',tool:{name:'Read',status:'success'}},
+        {kind:'markdown',text:'not visible',thinking:{text:'not visible',complete:true}},
+        {kind:'markdown',text:'final visible answer'}
+    ],done:false});
+    await a.finish();
+    const query=async()=>{
+        const requestId=randomUUID();
+        await b.r.receive({type:'queue/history',requestId},'left:fixture');
+        return b.v.messages.find(m=>m.type==='queue/historyPage'&&m.requestId===requestId)?.page;
+    };
+    const page=await query();
+    assert.deepEqual(page.items.map((i:any)=>[i.task,i.result,i.area,i.status]),[['original task','final visible answer','parallel','succeeded']]);
+    assert.deepEqual(page.items[0].replies,['not final']);
+    assert.doesNotMatch(JSON.stringify(page),/not visible/);
+    assert.ok(!a.v.messages.some(m=>m.type==='queue/historyPage'));
+    workspace.isTrusted=false;
+    assert.equal(await query(),null);
+    workspace.isTrusted=true;
+    const sibling=join(dir,'other');await mkdir(sibling);
+    workspaceStub.workspaceFolderFsPath=sibling;
+    assert.equal(await query(),null);
+    assert.deepEqual(b.writes,[]);
+});
+
+/** Flow continuations create a new user/assistant pair, but never a second queue item. */
+test('left history folds an automatic turn into one task with a separate final reply',async t=>{
+    const {dir,create}=await independentFixture(t);
+    const workspace=require('vscode').workspace;
+    workspaceStub.workspaceFolderFsPath=dir; workspace.isTrusted=true;
+    t.after(()=>{delete workspace.isTrusted;workspaceStub.workspaceFolderFsPath=undefined;});
+    const x=await create(randomUUID());
+    await x.send('flow','one task');
+    x.owned.service.createWorkflow({tasks:[{id:'one',status:'in_progress'}]});
+    await x.owned.onEvent({type:'segments',segments:[{kind:'markdown',text:'before tool'},{kind:'tool',id:'run',tool:{name:'Read',status:'success'}},{kind:'markdown',text:'turn one'}]});
+    x.owned.continuation.scheduleAfterWorkflowTool();
+    await x.finish();
+    await until(()=>x.writes.length===2);
+    x.owned.service.updateTaskStatuses([{taskId:'one',status:'completed'}]);
+    await x.owned.onEvent({type:'segments',segments:[{kind:'markdown',text:'turn two'}]});
+    await x.finish();
+    await x.r.receive({type:'queue/history',requestId:'continued'},'left:fixture');
+    const items=x.v.messages.find(m=>m.type==='queue/historyPage'&&m.requestId==='continued').page.items;
+    assert.deepEqual(items.map((r:any)=>[r.task,r.replies,r.result]),[['one task',['before tool','turn one'],'turn two']]);
+});
+
+/** A local workflow pause must keep the checkpoint, stop the logical run and hold its successor. */
+test('left: unchanged workflow updates do not release queued work or trigger transport recovery', async t => {
+    const { create } = await independentFixture(t);
+    const x = await create(randomUUID());
+    await x.send('a', 'A');
+    await x.send('b', 'B');
+    const { service, continuation } = x.owned;
+    service.createWorkflow({ tasks: [{ id: 'step-14', status: 'in_progress' }] });
+    const { interceptAnthropicResponse } = require('../../llsTask/interceptor') as typeof import('../../llsTask/interceptor');
+    const body = JSON.stringify({ content: [{ type: 'tool_use', name: 'update_llsccai_task_workflow',
+        input: { updates: [{ taskId: '14', status: 'completed' }] } }], stop_reason: 'tool_use' });
+    for (let i = 0; i < 4; i++) {
+        continuation.notifyRequestStarted();
+        interceptAnthropicResponse(body, 'application/json', { service, autoContinueScheduler: continuation });
+        await x.finish();
+        if (i < 3) await until(() => x.writes.length === i + 2);
+    }
+    await until(() => x.v.state().paused === 'failed');
+    assert.equal(x.writes.length, 4);
+    assert.ok(x.writes.slice(1).every(text => text.includes('taskId: "step-14"')));
+    assert.equal(x.owned.continuationTimer, undefined);
+    assert.equal(x.owned.recovery.hasPendingRecovery(), false);
+    assert.equal(x.owned.flowPaused, true);
+    assert.equal(service.getSnapshot().workflow.tasks[0].status, 'in_progress');
+    assert.equal(x.v.messages.filter(m => m.type === 'toast' && m.text === service.getTexts().missingToolCircuitBreaker).length, 1);
+    assert.deepEqual(x.v.state().items.map(i => i.state), ['waiting', 'failed']);
+    await x.r.receive({ type: 'queue/resume', queueId: x.v.state().queueId, version: x.v.state().version }, 'left:fixture');
+    await until(() => x.writes.length === 5);
+    assert.equal(x.writes.at(-1), 'B');
+    assert.equal(continuation.pausedForNoProgress, false);
+    service.updateTaskStatuses([{ taskId: 'step-14', status: 'completed' }]);
+    await x.finish();
+});
 
 test('left and editor share one writer: edit owner destruction pauses, sibling runs independently, late completion cannot advance the next run',async t=>{
     const {dir,create,clean}=await independentFixture(t);
@@ -357,4 +642,70 @@ for (const area of ['left','editor']) test(`${area}: A → edited B → attachme
     assert.deepEqual(x.inputs[2].files,[Buffer.from('old image').toString('base64')]);
     await x.finish(); await until(()=>recipient.state().items.length===0);
     assert.equal(x.inputs.length,3);
+    const finished=recipient.state().batch!;
+    assert.deepEqual([finished.phase,finished.completed,finished.total],['complete',3,3]);
+    assert.deepEqual(finished.rows.map(row=>[row.number,row.attachmentCount,row.state]),
+        [[1,1,'succeeded'],[2,2,'succeeded'],[3,1,'succeeded']]);
+    assert.equal(finished.rows[1].title,'B′');
+    assert.ok(!JSON.stringify(finished).includes(dir));
+    t.diagnostic(`Q06 ${area} attachmentStdin=${x.inputs.length} files=${x.inputs.map(i=>i.files.length).join(',')}`);
+});
+
+/** Same input on two views must not imply the same execution. Reopen without starting a new turn. */
+for (const area of ['left','editor'] as const) test(`T01/T03/T06/T10 ${area}: idle results, reopen and one successful replacement`,async t=>{
+    const {dir,create,clean}=await independentFixture(t);
+    const workspace=require('vscode').workspace;
+    workspaceStub.workspaceFolderFsPath=dir;workspace.isTrusted=true;
+    t.after(()=>{delete workspace.isTrusted;workspaceStub.workspaceFolderFsPath=undefined;});
+    const id=randomUUID(),who=`${area}:fixture`;
+    const open=async()=>{
+        const x=await create(id),pane=area==='left'?x.v:view();
+        const detach=area==='editor'?retainEditorOwner(x.r,who,pane):undefined;
+        if(detach)clean.push(detach);
+        await x.r.receive({type:'queue/read'},who);
+        return {x,pane,detach};
+    };
+    const {x,pane,detach}=await open();
+    const prompts=['A','B','C'], answers=prompts.map(key=>`${key} ${'fixture '.repeat(30)}${key}-end`);
+    for(const prompt of prompts)await x.send(prompt,prompt,who);
+    assert.deepEqual(x.writes,['A']);
+    const batch=pane.state().batch!;
+    for(let i=0;i<3;i++) {
+        await until(()=>x.writes.length===i+1 && pane.state().items[0]?.state==='running');
+        const running=pane.state();
+        assert.equal(running.items[0].sequence,1);
+        assert.equal(running.items[0].itemId,batch.rows[i].itemId);
+        assert.deepEqual(running.batch?.rows.map(r=>r.number),[1,2,3]);
+        assert.equal(running.batch?.completed,i);
+        await x.owned.onEvent({type:'segments',segments:[{kind:'markdown',text:answers[i]}],done:false});
+        await x.finish();
+    }
+    await until(()=>!pane.state().items.length);
+    const idle=pane.state();
+    assert.equal(idle.batch?.completed,3);assert.equal(idle.batch?.phase,'complete');
+    assert.equal(x.owned.taskQueue.hasPending(),false);
+    assert.ok(idle.batch.rows.every(r=>r.canReadDetail && r.previewTruncated));
+    assert.ok(!answers.some(answer=>JSON.stringify(idle).includes(answer)));
+    assert.deepEqual(x.writes,prompts);
+    await detach?.(); await x.release();
+    const {x:y,pane:restored}=await open();
+    assert.deepEqual(restored.state().batch,idle.batch);assert.equal(y.inputs.length,0);
+    const version=restored.state().version;
+    for(const i of [1,2,0]) {
+        const request={type:'queue/result' as const,requestId:randomUUID(),queueId:idle.queueId,batchId:batch.id,itemId:batch.rows[i].itemId};
+        await y.r.receive(request,who);
+        const reply=restored.messages.at(-1);
+        assert.ok(reply.type==='queue/resultDetail' && reply.requestId===request.requestId && reply.detail?.result===answers[i]);
+    }
+    assert.equal(restored.state().version,version);
+    await y.send('D','D',who,[{path:join(dir,'missing.txt')}]);
+    assert.ok(restored.messages.some(m=>m.type==='queue/receipt' && m.submissionId==='D' && !m.accepted));
+    assert.deepEqual(restored.state().batch,idle.batch);assert.equal(y.inputs.length,0);
+    await y.send('D','D',who);await y.send('D','D',who);
+    const replacement=restored.state().batch!;
+    assert.notEqual(replacement.id,batch.id);
+    assert.deepEqual([replacement.completed,replacement.total,replacement.rows[0].number],[0,1,1]);
+    await y.finish();assert.equal(restored.state().batch?.completed,1);
+    assert.deepEqual([...x.writes,...y.writes],['A','B','C','D']);
+    t.diagnostic(`Q06 ${area} batchStdin=${x.inputs.length+y.inputs.length} reopen=0 detail=0 refused=0 duplicate=0`);
 });

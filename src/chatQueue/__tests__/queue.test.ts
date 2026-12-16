@@ -8,6 +8,9 @@ import { spawnSync } from 'node:child_process';
 import { ChatQueue, LegacyTurn } from '../queue';
 import { Dispatch, QueueIdentity, queueKey } from '../model';
 import { QueueStore } from '../store';
+import { DesktopSubmissions, observeSubmission } from '../submissions';
+import { desktopQueueView, type QueueMessage } from '../protocol';
+import { randomUUID } from 'node:crypto';
 
 const main: QueueIdentity = {workspaceId:'workspace-1', conversationId:'main', generation:'context-1'};
 /** Each test owns a private directory and its own fake run recorder; cleanup never touches workspace data. */
@@ -24,6 +27,92 @@ async function fixture(t: TestContext) {
     const stdin = (d: Dispatch) => { writes.push(d.text); return {runId:d.executionId}; };
     return {dir, open, stdin, writes, current:(v: boolean) => {current = v;}, ready:(v: boolean) => {writable = v;}};
 }
+
+test('R06: cold lookup requires original correlation; a durable direct invocation is not a pipe receipt',async t=>{
+    const f=await fixture(t),q=await f.open(),journal=new DesktopSubmissions();
+    const commit=async(direct:boolean)=>{
+        const target={queueId:q.id,submissionId:randomUUID(),receiptKey:randomUUID(),draftRevision:1,viewGeneration:randomUUID()};
+        const send={type:'queue/submit' as const,...target,text:direct?'/compact':'sample'};
+        const {entry}=journal.begin(send,'main','original')!;
+        const granted=await q.submit(target.submissionId,send.text,direct,[],undefined,()=>true,entry.owner);
+        const grant=granted.dispatch!;assert.ok(grant);
+        assert.ok(await q.write(grant,f.stdin));
+        if(direct){const observe=observeSubmission(entry);observe('attempted');observe('confirmed');journal.finishDirect(entry,true);}
+        else journal.settle(entry,'saved');
+        assert.ok(await q.finish(grant,'succeeded',grant.executionId));
+        assert.equal(journal.begin({...send,text:'changed'},'main','original'),undefined);
+        return {type:'queue/submissionStatus' as const,...target,requestId:randomUUID()};
+    };
+    const regular=await commit(false),direct=await commit(true);
+    const raw=await fs.readFile(path.join(f.dir,'chat-queues',q.id+'.json'),'utf8');
+    assert.ok(!raw.includes(regular.receiptKey) && !JSON.stringify(desktopQueueView(q.snapshot())).includes('desktopReceipt'));
+    await q.close();const next=await f.open(),cold=new DesktopSubmissions(),before=next.snapshot();
+    const lookup=async(m:typeof regular,area='main',ledger=cold)=>{
+        const replies:Extract<QueueMessage,{type:'queue/submissionState'}>[]=[];
+        await ledger.lookup({...m,viewGeneration:randomUUID()},area,'replacement',next,()=>true,()=>true,r=>replies.push(r));
+        assert.ok(replies.length<=1);return replies[0];
+    };
+    assert.equal((await lookup(regular)).state,'saved');
+    assert.equal((await lookup(direct,'main',journal)).state,'written');
+    const ambiguous=await lookup(direct);assert.ok(ambiguous.state==='unknown' && ambiguous.canStartNew);
+    assert.equal(await lookup({...regular,draftRevision:2}),undefined);
+    assert.equal(await lookup({...regular,receiptKey:randomUUID()}),undefined);assert.equal(await lookup(regular,'left'),undefined);
+    await assert.rejects(next.submit(regular.submissionId,'changed',false,[],undefined,undefined,'0'.repeat(64)),/SUBMISSION_CONFLICT/);
+    const lock=t.mock.method(QueueStore.prototype,'check',async()=>{throw Error('unavailable');});
+    const unavailable=await lookup(regular);assert.equal(unavailable.state,'unknown');assert.ok(!unavailable.canStartNew);lock.mock.restore();
+    assert.deepEqual(next.snapshot(),before);assert.equal(f.writes.length,2);
+    await next.pause();assert.ok(!(await lookup(direct)).canStartNew);
+});
+
+test('R06: an ambiguous post-rename failure cannot become rejection on a faulted writer',async t=>{
+    const f=await fixture(t),q=await f.open(),journal=new DesktopSubmissions();
+    const target={queueId:q.id,submissionId:randomUUID(),receiptKey:randomUUID(),draftRevision:1};
+    const {entry}=journal.begin({type:'queue/submit',...target,text:'sample'},'editor','view')!;
+    const save=QueueStore.prototype.save;
+    const sync=t.mock.method(QueueStore.prototype,'save',async function(this:QueueStore,s:Parameters<typeof save>[0]){
+        await save.call(this,s);throw Error('sync failed');
+    });
+    await assert.rejects(q.submit(target.submissionId,'sample',false,[],undefined,()=>true,entry.owner),/sync failed/);
+    sync.mock.restore();await journal.failed(entry,q,target.submissionId,()=>true);assert.equal(entry.state,'unknown');
+    const states:string[]=[];
+    const read=(owner:ChatQueue)=>journal.lookup({type:'queue/submissionStatus',...target,requestId:randomUUID()},'editor','view',owner,
+        ()=>true,()=>true,r=>{states.push(r.state);assert.ok(!r.canStartNew);});
+    await read(q);await q.close();const recovered=await f.open();await read(recovered);
+    assert.deepEqual(states,['unknown','saved']);assert.equal(recovered.snapshot().pausedReason,'unknown');assert.equal(f.writes.length,0);
+});
+
+test('R03: admission fence permits terminal commits and cannot turn a disconnected head into a manual pause',{timeout:6000},async t=>{
+    const root=await fs.mkdtemp(path.join(os.tmpdir(),'queue-admission-'));
+    let blocked=false,online=true;
+    const q=await ChatQueue.open(root,main,{isCurrent:()=>true,admissionBlocked:()=>blocked,canWrite:()=>true,canDispatchRemote:()=>online});
+    t.after(async()=>{await q.close();await fs.rm(root,{recursive:true,force:true});});
+    const first=(await q.submit('a','sample')).dispatch!;
+    const owner={account:'a'.repeat(64),binding:'b'.repeat(64),fingerprint:'c'.repeat(64)};
+    await q.submit('b','sample',false,[],{owner,current:()=>true});
+    let writes=0;
+    blocked=true;
+    assert.ok(await q.write(first,g=>{writes++;return {runId:g.executionId};}));
+    assert.ok(await q.finish(first,'succeeded',first.executionId));
+    const saved=q.snapshot();online=false;
+    await assert.rejects(q.submit('c','sample'),/STALE_TARGET/);
+    assert.equal(await q.claim(),undefined);assert.deepEqual(q.snapshot(),saved);
+    blocked=false;assert.equal(await q.claim(),undefined);
+    const offline=q.snapshot();assert.equal(offline.pausedReason,'remote-unavailable');
+    await q.holdForSwitch(false);await q.holdForSwitch();assert.deepEqual(q.snapshot(),offline);assert.equal(writes,1);
+    t.diagnostic(`R03 queue offline ${JSON.stringify({from:offline.queueVersion,to:q.version,paused:q.snapshot().pausedReason,stdin:writes})}`);
+});
+
+test('R03: validated switch withdraws only unwritten claims and does not rewrite idle or held checkpoints',{timeout:5000},async t=>{
+    const f=await fixture(t),q=await f.open();await q.holdForSwitch();assert.equal(q.version,0);
+    const first=(await q.submit('a','sample')).dispatch!;assert.ok(q.ownsClaim(first));
+    await q.holdForSwitch();const saved=q.snapshot();assert.equal(saved.pausedReason,'stopped');
+    assert.equal(saved.items[0].state,'waiting');assert.ok(!q.ownsClaim(first));
+    await q.holdForSwitch();assert.deepEqual(q.snapshot(),saved);
+    assert.equal(await q.write(first,f.stdin),false);assert.equal(f.writes.length,0);
+    await q.resume(q.version);const next=(await q.claim())!;assert.notEqual(next.executionId,first.executionId);
+    assert.ok(await q.write(next,f.stdin));await q.finish(next,'succeeded',next.executionId);
+    const done=q.snapshot();await q.holdForSwitch();assert.deepEqual(q.snapshot(),done);assert.equal(f.writes.length,1);
+});
 
 /** A model save holds off direct sends and dispatch, but cannot release paused work or a missing receipt. */
 test('model choice and queue sends serialize without resuming paused or unknown work',async t=>{

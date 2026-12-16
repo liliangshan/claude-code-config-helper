@@ -208,7 +208,7 @@ test('R02 Responses proxy waits for explicit completion and never replays an unc
     const adapter = new OpenAIResponsesProxyAdapter(undefined, {
         configManager:{getChatCacheTtl:()=> 'default',getResolvedUiLanguage:()=> 'en',getSharedSystemPrompt:()=>''},
         llsTaskService:{hasActiveWorkflow:()=>true,hasPendingWorkflowCreation:()=>false,isWorkflowCompleted:()=>false,
-            updateTaskStatuses:()=>{ executions++; return {message:'fixture'}; }, clearWorkflowUpdateMissing(){},markWorkflowUpdateMissing(){}},
+            updateTaskStatuses:()=>{ executions++; return {ok:true,updated:1,message:'fixture'}; }, clearWorkflowUpdateMissing(){},markWorkflowUpdateMissing(){}},
         autoContinueScheduler:{cancel(){},schedule:()=>{scheduled++;},scheduleAfterWorkflowTool:()=>{scheduled++;}}
     } as never, r=>usage.push(r.summary!.status));
     const upstream=http.createServer((req,res)=>{requests++;req.resume();res.writeHead(200,{'content-type':'text/event-stream'});if(holdOpen)res.write(body);else res.end(body);});

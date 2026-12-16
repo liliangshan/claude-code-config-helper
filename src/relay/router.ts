@@ -12,6 +12,10 @@
  */
 
 import type { DebugRecorder } from './debugRecorder';
+import type { CloudAdmission } from '../cloudStorage/types';
+import type { UsageSink } from './usageReporter';
+import { authorizedAdapter } from '../cloudStorage/relayAdmission';
+import { archiveRequest, type RequestArchiveTarget } from './requestArchive';
 import * as http from 'http';
 
 import type { ChatRoute } from '../chat/protocol';
@@ -40,7 +44,7 @@ import type { UpstreamTimeoutKind } from './upstreamTimeouts';
 const RELAY_PATH = '/v1/messages';
 
 import { RequestOutcomeReporter, type RelayRequestOutcome } from './requestOutcome';
-import { relayDiagnosticSecrets, safeRelayDiagnostic } from './failureDiagnostics';
+import { relayDiagnosticSecrets } from './failureDiagnostics';
 
 /**
  * 上游适配器拿到的上下文。
@@ -49,6 +53,12 @@ import { relayDiagnosticSecrets, safeRelayDiagnostic } from './failureDiagnostic
  * 自行负责对上游发起请求并把响应写回到 res。
  */
 export interface UpstreamRequestContext {
+    /** Host-only final guard, shared across conversion and archive I/O. Never put it in a wire body. */
+    assertImagesReady?: () => Promise<void>;
+    /** Dedicated compaction buffers its response; cancellation belongs to the original socket. */
+    clientResponse?: http.ServerResponse;
+    /** Trusted workspace and area captured at admission, not at response completion. */
+    archiveTarget?: RequestArchiveTarget;
     /** 请求入口实时读取的工作区思考等级；auto 时不覆盖客户端参数。 */
     reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh';
     /** 三种协议共享的独立故障证据收集器。 */
@@ -90,6 +100,8 @@ export interface UpstreamRequestContext {
  * 任务 18 中会基于该接口扩展 openai-compatible / v1-response 等适配器。
  */
 export interface UpstreamAdapter {
+    /** Local validation may finish before handle() gets a chance to register usage. */
+    readonly usageSink?: UsageSink;
     /** 该适配器对应的 apiType。 */
     readonly apiType: ApiType;
     /**
@@ -135,6 +147,10 @@ export function parseLocalCliPath(path: string): ParsedLocalCliPath | undefined 
 
 /** 创建路由器所需的依赖。 */
 export interface RelayRouterDeps {
+    /** Only the host owning the current CLI may create a cloud storage admission. */
+    captureCloud?: (req: http.IncomingMessage) => CloudAdmission | undefined;
+    /** Freeze the actual main CLI's workspace before awaiting request bytes or provider lookup. */
+    captureArchiveTarget?: () => RequestArchiveTarget | undefined;
     /** Only the main relay is wired to the opt-in metadata recorder. */
     debugRecorder?: DebugRecorder;
     /** 配置管理器，提供 provider/currentModel 读取能力。 */
@@ -351,6 +367,8 @@ export function createRelayRouter(deps: RelayRouterDeps): RelayRequestHandler {
             return;
         }
         const route = parsedPath.route;
+        const target = deps.captureArchiveTarget?.();
+        const cloud = deps.captureCloud?.(req);
         const usageGeneration = requestUsageRegistry.generationToken();
         const observeRecovery = deps.captureRecoveryStart?.();
 
@@ -467,22 +485,23 @@ export function createRelayRouter(deps: RelayRouterDeps): RelayRequestHandler {
         }
 
         const usageContext = createRequestUsageContext(parsedBody, route, providerId, modelId, compactCommandTriggered, provider.apiType);
+        const isChat = compactCommandTriggered || !isClaudeCodeSideTrackRequest(parsedBody as Record<string, unknown>);
+        const archiveTarget = isChat ? target : undefined;
         if (compactCommandTriggered) {
             void deps.debugRecorder?.recordCompactRequest(route, provider.apiType, usageContext.requestId);
             const localTaskFlowSummary = buildTaskFlowCompactSummary(llsTaskService);
             if (localTaskFlowSummary) {
                 Logger.info('[compact] 任务流本地压缩：直接返回任务流摘要 SSE，不请求上游模型');
+                // No wire conversion occurs on this path; preserve the CLI's compaction input separately.
+                await archiveRequest({ archiveTarget, usageContext, provider, req }, rawBody, true);
                 writeLocalCompactStream(res, modelId, localTaskFlowSummary);
                 return;
             }
         }
 
-        Logger.info(
-            `Relay 转发：${providerId}/${modelId} -> ${safeRelayDiagnostic(provider.baseUrl, relayDiagnosticSecrets({ provider, req }))}（apiType=${provider.apiType}）`
-        );
         const requestInfo = { route, providerId, modelId, usageContext };
         // A title/structured side request is activity, not proof of delivery of a main-chat prompt.
-        if (observeRecovery && (compactCommandTriggered || !isClaudeCodeSideTrackRequest(parsedBody as Record<string, unknown>))) observeRecovery(requestInfo);
+        if (isChat) observeRecovery?.(requestInfo);
         onUpstreamRequestStart?.(requestInfo);
         // Summary traffic counts as busy, but is not a normal tool-result round that disarms the idle watchdog.
         if (!compactCommandTriggered && route === 'normal') deps.autoContinueScheduler?.notifyRequestStarted();
@@ -492,9 +511,11 @@ export function createRelayRouter(deps: RelayRouterDeps): RelayRequestHandler {
         try {
             const refreshedBody = compactCommandTriggered ? parsedBody : await refreshImageToolsForRequest(parsedBody);
             if (refreshedBody !== parsedBody) { parsedBody = refreshedBody; rawBody = JSON.stringify(refreshedBody); }
-            const context = { req, res, provider, modelId, rawBody, parsedBody, reasoningEffort, usageContext, usageGeneration, outcome, llsTaskCreateTriggered, compactCommandTriggered, onUpstreamTimeout: compactCommandTriggered ? undefined : onUpstreamTimeout };
-            if (compactionModel) await compactionFailures.forward(compactionSessionId, res, outcome, () => forwardDedicatedCompaction(adapter, context));
-            else await adapter.handle(context);
+            const context = { req, res, provider, modelId, rawBody, parsedBody, reasoningEffort, usageContext, usageGeneration, outcome, archiveTarget,
+                llsTaskCreateTriggered, compactCommandTriggered, onUpstreamTimeout: compactCommandTriggered ? undefined : onUpstreamTimeout };
+            const dispatch = authorizedAdapter(adapter, isChat ? cloud : undefined, deps.autoContinueScheduler);
+            if (compactionModel) await compactionFailures.forward(compactionSessionId, res, outcome, () => forwardDedicatedCompaction(dispatch, context));
+            else await dispatch.handle(context);
         } catch (error) {
             outcome.fail('upstream_connect', error && typeof error === 'object' && 'code' in error ? String(error.code) : undefined, false, error instanceof Error ? error.message : undefined);
             throw error;

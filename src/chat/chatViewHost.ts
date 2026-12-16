@@ -14,15 +14,15 @@ import { imageResultMessage, imageResultPrompt } from '../imageTools/results';
 import { ImageResultReceipts } from '../imageTools/delivery';
 import { sendUserMessageToCli } from '../chatRuntime/chatMessaging';
 import { requestRecoveryController } from '../chatRuntime/selfHealing';
-import { getTokenBudgetServiceRef } from '../chatRuntime/chatSession';
+import { chatSessionState, flushPersistedChatSession, getTokenBudgetServiceRef, pushLiveChatMessage } from '../chatRuntime/chatSession';
+import { hideManagedPaths, projectAttachmentFrame } from '../chatQueue/attachmentProjection';
+import { MainHistoryWindow } from '../chatRuntime/mainHistoryWindow';
 import { isCliUpdateInProgress } from '../setup/gate';
-import { flushPersistedChatSession, trimInMemoryChatMessages } from '../chatRuntime/chatSession';
-import { getConfigManager } from '../runtime';
+import { getChatViewHost, getConfigManager } from '../runtime';
 import type { ImageScope, ImageTask } from '../imageTools/types';
 import { getChatCliConfigService } from '../chatRuntime/cliLifecycle';
-import { chatSessionState } from '../chatRuntime/chatSession';
 import { routes, isAnyRouteBusy, pendingAskUserRequests } from '../chatRuntime/routeState';
-import type { ChatMessage, ExtensionToWebview, WebviewToExtension } from './protocol';
+import type { ChatMessage, ExtensionToWebview, MainHistoryRequest, MainHistoryViewport, WebviewToExtension } from './protocol';
 
 /** 内置 Chat WebviewPanel 的 viewType，保留给旧会话或调试兜底使用。 */
 export const CHAT_WEBVIEW_VIEW_TYPE = 'claudeRouter.chatPanel';
@@ -48,6 +48,10 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
     private pendingSetupVisibility?: vscode.Disposable;
     /** 当前已解析的 Chat Webview 宿主。 */
     private target: ChatWebviewTarget | undefined;
+    private history?: MainHistoryWindow;
+    private readyView?: vscode.Webview;
+    /** Fence only the retiring generation. A just-restored window may page while CLI startup finishes. */
+    private readonly historySwitches = new Map<MainHistoryWindow, number>();
 
     /** 最近一次用于初始化 Webview 的消息列表。 */
     private initialMessages: ChatMessage[] = [];
@@ -62,7 +66,7 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
     private lastTaskFlowStatus: Extract<ExtensionToWebview, { type: 'taskFlow/status' }> | undefined;
 
     /** 按消息 ID 合并的流式 patch 队列。 */
-    private readonly patchQueue = new Map<string, Extract<ExtensionToWebview, { type: 'message/patch' }>>();
+    private readonly patchQueue = new Map<string, {message: Extract<ExtensionToWebview, { type: 'message/patch' }>; owner?:ChatMessage}>();
 
     /** Destination captured at enqueue, so a delayed patch cannot follow a recreated Webview. */
     private patchTarget?: vscode.Webview;
@@ -125,7 +129,9 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
                 vscode.Uri.joinPath(this.context.extensionUri, 'media')
             ]
         };
-        this.target = { view: webviewView, webview: webviewView.webview };
+        this.history = undefined;
+        this.readyView = undefined;
+        const target = this.target = { view: webviewView, webview: webviewView.webview };
         this.imageSubscription?.dispose();
         this.imageSubscription = attachImageView('main', {
             scope: () => imageScope(getChatCliConfigService()?.getConfig().cwd ?? '', 'main', routes.normal.sessionId || chatSessionState.sessionId, this.sessionTitle.title || 'Chat'),
@@ -135,13 +141,21 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
             complete: (scope, task) => this.appendImageResult(scope, task)
         });
         this.updateNativeTitle();
-        webviewView.webview.html = await this.buildHtml(webviewView.webview);
+        const html = await this.buildHtml(webviewView.webview);
+        if (this.target !== target) return;
         webviewView.webview.onDidReceiveMessage((message: WebviewToExtension | Record<string, unknown>) => {
+            // A disposed renderer may still have a queued event. Never redirect it to a replacement.
+            if (this.target !== target) return;
             if (message.type === 'topAd/load') {
                 if (this.target?.view === webviewView) postChatAd(webviewView.webview);
                 return;
             }
-            if (message.type === 'webview/ready' && this.target?.view === webviewView) {
+            if (message.type === 'webview/ready') {
+                if (this.readyView !== target.webview) {
+                    // The first delivery before JS registered its listener may have been lost.
+                    this.history = undefined;
+                    this.readyView = target.webview;
+                }
                 this.releaseOfficeGuide?.();
                 this.releaseOfficeGuide = watchOfficeGuide(update => { void this.postMessage(update); });
             }
@@ -157,16 +171,18 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
             this.messageEmitter.fire(message as WebviewToExtension);
         });
         webviewView.onDidDispose(() => {
-            if (this.target?.view === webviewView) {
+            if (this.target === target) {
                 cancelOfficeDialog('main');
                 void import('../chatQueue/mainHost').then(m=>m.detachMainQueueEditor()).catch(()=>{});
                 this.releaseOfficeGuide?.(); this.releaseOfficeGuide = undefined;
                 this.imageSubscription?.dispose(); this.imageSubscription = undefined;
                 this.target = undefined;
+                this.history = undefined;
+                this.readyView = undefined;
             }
         });
-        // React 前端期望消息以 {type: "from-extension", message: ...} 格式接收，
-        // 因此初始化消息也需要包装
+        webviewView.webview.html = html;
+        // Keep the early delivery for clients that resolved before the ready subscription was installed.
         await this.postMessage({ type: 'session/init', messages: this.initialMessages, cliPath: this.cliPath });
         await this.postLastTaskFlowStatus();
     }
@@ -233,9 +249,11 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
                 const owner = await imageScope(getChatCliConfigService()?.getConfig().cwd ?? '', 'main', routes.normal.sessionId || chatSessionState.sessionId, this.sessionTitle.title || 'Chat');
                 if (owner.id !== scope.id || owner.cwd !== scope.cwd || this.imageDeliveryBusy()) throw new Error('IMAGE_RESULT_DELIVERY_CHANGED');
                 const index = chatSessionState.messages.findIndex(message => message.id === result.id);
-                if (index >= 0) chatSessionState.messages.splice(index, 1);
-                chatSessionState.messages.push(result); trimInMemoryChatMessages();
-                await this.postMessage({ type: 'message/append', message: result }); await flushPersistedChatSession();
+                if (index < 0) {
+                    pushLiveChatMessage(result);
+                    await this.postMessage({ type: 'message/append', message: result });
+                }
+                await flushPersistedChatSession();
                 if (!isTargetCurrent() || this.imageDeliveryBusy()) throw new Error('IMAGE_RESULT_DELIVERY_CHANGED');
             } });
             return true;
@@ -284,6 +302,60 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
         return !!this.target;
     }
 
+    /** Paging is not an execution action. Pin every delivery to the renderer that requested it. */
+    private createHistory(rows: ChatMessage[], webview: vscode.Webview): MainHistoryWindow {
+        const target = this.target;
+        const owner = getChatViewHost();
+        const current = (): boolean => !this.disposed && target === this.target && this.history === history
+            && (!owner || owner === getChatViewHost());
+        const history: MainHistoryWindow = new MainHistoryWindow(rows, current, async message => {
+            if (!current()) return false;
+            this.flushPatchQueue();
+            return this.deliver(webview, message);
+        });
+        this.history = history;
+        return history;
+    }
+
+    /** Fence pending page reads before an ordered switch starts, even if it ultimately fails. */
+    public beginHistorySwitch(): () => void {
+        const history = this.history;
+        if (!history) return () => {};
+        this.historySwitches.set(history, (this.historySwitches.get(history) ?? 0) + 1);
+        history.cancelRead();
+        return () => {
+            const remaining = (this.historySwitches.get(history) ?? 1) - 1;
+            if (remaining) this.historySwitches.set(history, remaining);
+            else this.historySwitches.delete(history);
+        };
+    }
+
+    public async receiveMainHistory(request: MainHistoryRequest | MainHistoryViewport): Promise<void> {
+        const history = this.history;
+        if (history && !this.historySwitches.has(history)) await history.receive(request);
+    }
+
+    /** Copy only identity witnesses before the live array drops its oldest objects. */
+    public retainHistoryRows(rows:ChatMessage[]):void {
+        if(this.history?.owns(chatSessionState.messages))this.history.retain(rows);
+    }
+    /** Do not delay turn settlement on an optional display read. */
+    public refreshNativeHistory():void {
+        if(this.history && !this.historySwitches.has(this.history))this.history.refresh();
+    }
+
+    public get mainHistoryReadOnly():boolean {return this.history?.readOnly===true;}
+    public get mainHistoryGeneration(): string | undefined { return this.history?.generation; }
+    public canResend(id: string, generation?: string): boolean {
+        return this.history?.canResend(id, generation) === true;
+    }
+
+    /** The first CLI init can bind a formerly anonymous live array to a native file. */
+    public async bindMainHistory(): Promise<void> {
+        if (!this.history || this.history.matches(chatSessionState.messages)) return;
+        await this.postMessage({ type: 'session/init', messages: chatSessionState.messages, cliPath: this.cliPath });
+    }
+
     /**
      * 向当前 Webview 发送消息。
      *
@@ -299,7 +371,7 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
             this.cliPath = message.cliPath;
         }
         if (message.type === 'session/title') {
-            this.sessionTitle = { title: message.title, sessionId: message.sessionId };
+            this.sessionTitle = { title: hideManagedPaths(message.title), sessionId: message.sessionId };
             this.updateNativeTitle();
         }
         if (message.type === 'taskFlow/status') {
@@ -307,20 +379,67 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
         }
         const webview = this.target?.webview;
         if (!webview) return false;
+        if (message.type === 'session/init') {
+            if (!message.replace && this.history?.matches(message.messages)) return true;
+            this.flushPatchQueue();
+            const history = this.createHistory(message.messages, webview);
+            const posted = await history.initialize(message);
+            if (!posted && this.history === history) this.history = undefined;
+            return posted;
+        }
+        const history = this.history;
+        let patchOwner: ChatMessage | undefined;
+        if (message.type === 'messages/truncate' && history) {
+            // The array was sliced before this event. Flush only patches whose original objects survived.
+            this.flushPatchQueue(true);
+            this.initialMessages = chatSessionState.messages;
+            message = this.createHistory(this.initialMessages, webview).truncate(history, message);
+        } else if (history && (message.type === 'messages/dropHead' || message.type === 'message/append' || message.type === 'message/patch')) {
+            if (!history.owns(chatSessionState.messages)) return false;
+            if (message.type === 'messages/dropHead') {
+                // The live array was already shifted. Advance its start before checking queued patch owners.
+                message = history.dropped(message.ids ?? []);
+                this.flushPatchQueue();
+            } else if (message.type === 'message/append') {
+                this.flushPatchQueue();
+                const update = history.append(message.message);
+                if (!update) return true;
+                message = update;
+            } else {
+                const observed = history.observePatch(message);
+                if (!observed) return true;
+                patchOwner = observed.owner;
+                if (!history.includes(message.id)) {
+                    const notice = history.outside(observed.contentRevision);
+                    return notice ? this.deliver(webview, notice) : true;
+                }
+                const active = chatSessionState.activeAssistantMessageId;
+                message = { ...message, generation: history.generation, contentRevision:observed.contentRevision,
+                    nativeTodo:observed.nativeTodo,
+                    ...(history.browsing || (active && active !== message.id) ? { historyOnly: true } : {}) };
+            }
+        }
         if (message.type === 'message/patch') {
             // Recreating the view does not transfer the previous renderer's incremental patches.
             if (this.patchTarget !== webview) this.patchQueue.clear();
             this.patchTarget = webview;
-            this.enqueuePatchMessage(message);
+            this.enqueuePatchMessage(message,patchOwner);
             return true;
         }
         // Preserve the last patch before a boundary. In particular, truncation may retain some of the patched rows.
-        if (message.type === 'session/init' || message.type === 'messages/truncate' || message.type === 'message/append'
+        if (message.type === 'messages/truncate' || message.type === 'message/append'
             || (message.type === 'chat/running' && !message.running)) this.flushPatchQueue();
+        const posted = await this.deliver(webview, message);
+        if (!posted && message.type === 'message/append') history?.undelivered(message.nextRevision);
+        return posted;
+    }
+
+    private async deliver(webview: vscode.Webview, message: ExtensionToWebview): Promise<boolean> {
         try {
             // React 前端监听 message 事件并仅处理 type === "from-extension" 的消息
             // 参考实现：window.addEventListener("message", (G) => { if (G.data.type === "from-extension") ... })
-            const wrappedMessage = { type: 'from-extension', message };
+            const wrappedMessage = { type: 'from-extension', message: message.type.startsWith('queue/') && this.history
+                ? {...message,viewGeneration:this.history.generation} : projectAttachmentFrame(message) };
             return await webview.postMessage(wrappedMessage);
         } catch (err) {
             Logger.error('Chat Webview postMessage 失败', err);
@@ -346,6 +465,8 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
         if (this.patchFlushTimer) clearTimeout(this.patchFlushTimer);
         this.patchFlushTimer = undefined;
         this.target = undefined;
+        this.history = undefined;
+        this.readyView = undefined;
         this.messageEmitter.dispose();
     }
 
@@ -375,19 +496,23 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
      *
      * @param message 待合并的 patch 消息。
      */
-    private enqueuePatchMessage(message: Extract<ExtensionToWebview, { type: 'message/patch' }>): void {
-        const existing = this.patchQueue.get(message.id);
+    private enqueuePatchMessage(message: Extract<ExtensionToWebview, { type: 'message/patch' }>, owner?: ChatMessage): void {
+        const batch = this.patchQueue.get(message.id);
+        const existing = batch && batch.owner === owner && batch.message.generation === message.generation ? batch.message : undefined;
         if (existing) {
             for (const segment of message.segments) {
                 const index = segment.id
-                    ? existing.segments.findIndex((item) => item.id === segment.id)
+                    ? existing.segments.findIndex((item) => item.id === segment.id && item.requestId === segment.requestId)
                     : -1;
                 if (index >= 0) existing.segments[index] = segment;
                 else existing.segments.push(segment);
             }
-            existing.pending = message.pending;
+            existing.pending = message.pending ?? existing.pending;
+            existing.contentRevision = message.contentRevision ?? existing.contentRevision;
+            existing.nativeTodo = message.nativeTodo ?? existing.nativeTodo;
+            existing.historyOnly = message.historyOnly;
         } else {
-            this.patchQueue.set(message.id, { ...message, segments: [...message.segments] });
+            this.patchQueue.set(message.id, {owner, message:{ ...message, segments: [...message.segments] }});
         }
         if (!this.patchFlushTimer) {
             this.patchFlushTimer = setTimeout(() => this.flushPatchQueue(), ChatViewHost.PATCH_FLUSH_WINDOW_MS);
@@ -399,7 +524,7 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
      *
      * 消息需要包装为 React 前端可识别的格式：{type: "from-extension", message: original}。
      */
-    private flushPatchQueue(): void {
+    private flushPatchQueue(retainPrefix = false): void {
         if (this.patchFlushTimer) clearTimeout(this.patchFlushTimer);
         this.patchFlushTimer = undefined;
         const webview = this.patchTarget;
@@ -410,7 +535,19 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
         }
         const pendingMessages = Array.from(this.patchQueue.values());
         this.patchQueue.clear();
-        for (const message of pendingMessages) {
+        for (const {message,owner} of pendingMessages) {
+            if (message.generation) {
+                const history = this.history;
+                if (!history || message.generation !== history.generation || !owner ||
+                    (!retainPrefix && !history.owns(chatSessionState.messages))) continue;
+                const current = chatSessionState.messages.find(row => row.id === message.id);
+                if (current && current !== owner) continue;
+                if (!retainPrefix) {
+                    const notice = history.flushPatch(message);
+                    if (notice) void this.deliver(webview,notice);
+                }
+                if (!history.includes(message.id,retainPrefix ? chatSessionState.messages : undefined)) continue;
+            }
             void webview.postMessage({ type: 'from-extension', message }).then(undefined, (err: unknown) => {
                 Logger.error('Chat Webview 合并 patch 发送失败', err);
             });
@@ -451,6 +588,7 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
             .replace(/{{clipboardUri}}/g, String(clipboardUri))
             .replace(/{{markdownLinksUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'markdownLinks.js'))))
             .replace(/{{taskQueueScriptUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'taskQueue.js'))))
+            .replace(/{{taskHistoryScriptUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'taskHistory.js'))))
             .replace(/{{scriptUri}}/g, String(scriptUri));
     }
 }

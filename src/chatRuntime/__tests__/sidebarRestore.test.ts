@@ -5,6 +5,8 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { projectAttachmentFrame, projectAttachmentRow } from '../../chatQueue/attachmentProjection';
+import type { ChatMessage, ExtensionToWebview } from '../../chat/protocol';
 import { installVscodeStub } from '../../chat/__tests__/testUtils/vscodeStub';
 const vscodeStub = installVscodeStub({ values: {} });
 const runtime = require('../../runtime') as typeof import('../../runtime');
@@ -14,6 +16,88 @@ const messages = require('../webviewMessages') as typeof import('../webviewMessa
 const { ChatCliSessionStore } = require('../../chat/cli/sessionStore') as typeof import('../../chat/cli/sessionStore');
 const { ChatViewHost } = require('../../chat/chatViewHost') as typeof import('../../chat/chatViewHost');
 const { routes } = require('../routeState') as typeof import('../routeState');
+
+test('R08: safe cache, replacement, paging, native titles and remote records use the same body', async t=>{
+    const cwd=await fs.mkdtemp(path.join(os.tmpdir(),'cache-projection-'));
+    const privatePath=path.join(cwd,'chat-queues','c'.repeat(64)+'.attachments',randomUUID()+'.txt');
+    const body='@user /project/input.txt', dispatch='@'+JSON.stringify(privatePath)+'\n\n'+body;
+    const polluted={filePath:privatePath,sourceText:dispatch,title:privatePath,tooltip:privatePath};
+    const legacy:ChatMessage={id:randomUUID(),role:'user',createdAt:1,text:dispatch,segments:[
+        {kind:'markdown',text:body,...polluted},{kind:'fileRef',text:'notes.md',...polluted},
+        {kind:'image',imageUrl:'data:image/png;base64,AQID',alt:privatePath,...polluted}]};
+    const binding={queueId:'c'.repeat(64),itemId:randomUUID(),executionId:randomUUID(),revision:1,digest:'b'.repeat(64)};
+    const marked:ChatMessage={...legacy,id:randomUUID(),privateAttachmentPrompt:true,attachmentBinding:binding};
+    const cache={version:1,messages:[...Array.from({length:80},(_,i)=>({id:String(i),role:'system',segments:[]})),legacy,marked]};
+    let saved:any=cache;const original=structuredClone(cache);
+    runtime.setExtensionContext({storageUri:{fsPath:cwd},workspaceState:{get:()=>saved,update:async(_k:string,v:any)=>{saved=v;}}} as never);
+    t.after(async()=>{runtime.setExtensionContext(undefined);sessions.restorePersistedChatSession();await fs.rm(cwd,{recursive:true,force:true});});
+    const safe=(v:unknown)=>!JSON.stringify(v).includes(privatePath) && !JSON.stringify(v).includes('.attachments');
+    sessions.restorePersistedChatSession();const restored=sessions.chatSessionState.messages;
+    assert.equal(restored.length,80);assert.ok(safe(restored));assert.deepEqual(cache,original);
+    assert.ok(restored[78].privateAttachmentPrompt && restored[78].attachmentUnavailable && !restored[78].attachmentBinding);
+    assert.ok(restored[79].privateAttachmentPrompt && !restored[79].attachmentUnavailable);assert.deepEqual(restored[79].attachmentBinding,binding);
+    await sessions.flushPersistedChatSession();assert.ok(safe(saved));assert.deepEqual(cache,original);
+    for(const message of [legacy,marked,...restored.slice(-2)]){
+        const visible=projectAttachmentRow(message);
+        assert.ok(visible.text===body && visible.segments[2].imageUrl && !visible.segments[1].filePath && !visible.attachmentBinding);
+        for(const frame of [{type:'session/init',messages:[message]},{type:'mainHistory/page',messages:[message]},
+            {type:'message/append',message},{type:'messages/truncate',replacement:[message]},{type:'session/title',title:dispatch}]){
+            const projected=projectAttachmentFrame(frame as ExtensionToWebview);
+            assert.ok(safe(projected) && !JSON.stringify(projected).includes('attachmentBinding'));
+        }
+    }
+    const host=new ChatViewHost({} as never);
+    try{
+        await host.postMessage({type:'session/title',title:dispatch,sessionId:randomUUID()});
+        assert.ok(safe(host.getSessionTitle()));
+    }finally{host.dispose();}
+    const {visibleRecords}=require('../../remoteWorkspace/service') as typeof import('../../remoteWorkspace/service');
+    const records=visibleRecords([marked,legacy]);assert.ok(records.length===2 && safe(records) && records.every(r=>r.text===body));
+    const file=path.join(cwd,randomUUID()+'.jsonl');
+    const bytes=[dispatch,'@'+privatePath,body].map(text=>JSON.stringify({type:'user',uuid:randomUUID(),message:{role:'user',content:[{type:'text',text}]}}));
+    bytes.push(JSON.stringify({type:'last-prompt',lastPrompt:dispatch}));await fs.writeFile(file,bytes.join('\n'));
+    const page=await sessions.parseSessionJsonl(file);
+    assert.ok(safe(page) && page[0].text===body && page[1].text==='' && page[1].attachmentUnavailable && !page[2].privateAttachmentPrompt);
+    const fh=await fs.open(file,'r');try{assert.ok(safe(await sessions.readSessionTitle(fh,(await fh.stat()).size)));}finally{await fh.close();}
+    assert.ok((await fs.readFile(file,'utf8'))===bytes.join('\n'));
+    for (const text of ['@user',body,'@/project/other.attachments/a.txt','@'+privatePath.replace(cwd,cwd+'-other')]){
+        const plain:ChatMessage={id:'normal',role:'user',createdAt:1,text,segments:[{kind:'fileRef',filePath:'/project/input.txt',text}]};
+        assert.equal(projectAttachmentRow(plain),plain);
+    }
+});
+
+test('R04: cache bindings never reattach after a persisted local cut, including an empty display',async t=>{
+    const cwd=await fs.mkdtemp(path.join(os.tmpdir(),'cache-cut-')),sid=randomUUID();
+    const state=new Map<string,any>();const dir=sessions.resolveClaudeProjectDir(cwd,cwd);
+    await fs.mkdir(dir,{recursive:true});const file=path.join(dir,sid+'.jsonl');
+    await fs.writeFile(file,JSON.stringify({type:'user',uuid:randomUUID(),sessionId:sid,message:{content:'sample'}}));
+    const store=new ChatCliSessionStore();await store.writeSessionId(cwd,sid);
+    runtime.setExtensionContext({workspaceState:{get:(k:string)=>state.get(k),update:async(k:string,v:any)=>{state.set(k,structuredClone(v));}}} as never);
+    t.mock.method(lifecycle,'getChatCliConfigService',()=>({getConfig:()=>({cwd,cliEnv:{CLAUDE_CONFIG_DIR:cwd}})} as never));
+    t.mock.method(lifecycle,'getChatCliSessionStore',()=>store);
+    try{
+        const rows=await sessions.parseSessionJsonl(file);Object.assign(sessions.chatSessionState,{messages:rows,cwd,sessionId:sid});
+        await sessions.flushPersistedChatSession();const cache=()=>state.get('claudeRouter.chat.session.v1');
+        assert.ok(cache().nativeBindings.rows[0].span);sessions.truncateMainSession(0);await sessions.flushPersistedChatSession();
+        assert.ok(cache().localCut && !cache().nativeBindings);sessions.restorePersistedChatSession();await sessions.ensureSidebarHistoryRestored();
+        assert.equal(sessions.chatSessionState.messages.length,0);assert.equal(sessions.mainHistoryFile(sessions.chatSessionState.messages),undefined);
+        assert.equal(await store.readSessionId(cwd),sid);
+    }finally{runtime.setExtensionContext(undefined);sessions.restorePersistedChatSession();await fs.rm(cwd,{recursive:true,force:true});}
+});
+
+/** A cached tool cannot still be executing in the new host, and recovery must not rewrite the original cache. */
+test('cached sidebar tools without a final result stop spinning on restore', () => {
+    const message = { id: 'before', role: 'assistant', createdAt: 1, pending: true,
+        segments: ['running', 'pending', 'success', 'failed'].map(status => ({kind: 'tool', tool: {name:'Read',status}})) };
+    runtime.setExtensionContext({workspaceState:{get:()=>({version:1,messages:[message]})}} as any);
+    try {
+        sessions.restorePersistedChatSession();
+        const restored = sessions.chatSessionState.messages[0];
+        assert.equal(restored.pending, false);
+        assert.deepEqual(restored.segments.map(segment => segment.tool?.status), ['interrupted','interrupted','success','failed']);
+        assert.equal(message.segments[0].tool.status,'running');
+    } finally { runtime.setExtensionContext(undefined); sessions.restorePersistedChatSession(); }
+});
 
 test('a refused sidebar send reports only its own draft receipt without appending or writing to a CLI', async () => {
     const gate = require('../../setup/gate') as typeof import('../../setup/gate');

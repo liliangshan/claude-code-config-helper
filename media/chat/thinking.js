@@ -30,7 +30,17 @@
             return unquoted.trim() ? { text: unquoted, complete: false } : null;
         }
 
-        /** Create one disclosure per assistant reply; anchors keep each request's usage at its original position. */
+        /** A CLI turn may contain several model requests. Keep each disclosure at its own first anchor. */
+        function disclosureKey(segment, replyId) {
+            const request = segment.requestId || segment.requestUsage?.context?.requestId;
+            if (request) return JSON.stringify([replyId, 'request', request]);
+            if (segment.responseMessageId) return JSON.stringify([replyId, 'response', segment.responseMessageId]);
+            // Older CLI segments still encode the message ordinal before the final block index.
+            const ordinal = /^thinking:(.+):\d+$/.exec(segment.id || '');
+            return ordinal ? JSON.stringify([replyId, 'message', ordinal[1]]) : null;
+        }
+
+        /** The key also scopes manual open/close choices across language changes and history redraws. */
         function createGroup(container, key) {
             let registry = groups.get(container);
             if (!registry) { registry = new Map(); groups.set(container, registry); }
@@ -63,10 +73,17 @@
             }
         }
 
-        /** Render exact visible text in ordered blocks, reusing only a member still owned by this reply. */
-        function render(container, segment, key) {
+        /** Keep block updates in place, with independent disclosure state per request and reply. */
+        function render(container, segment, replyId) {
             const value = visible(segment);
             if (!value) return null;
+            const identity = disclosureKey(segment, replyId);
+            // Without request metadata, only consecutive legacy thinking may share a panel.
+            // A tool or text node between blocks starts a new panel at the current position.
+            const previous = !identity && entries.get(container.lastElementChild);
+            const key = identity || (previous && previous.legacyReply === replyId
+                ? previous.group.root.dataset.thinkingKey
+                : JSON.stringify([replyId, 'legacy', segment.id || container.childElementCount]));
             const group = createGroup(container, key);
             reconcile(container, group);
             const memberKey = JSON.stringify([segment.requestId || '', segment.id || 'legacy-' + (++group.sequence)]);
@@ -77,14 +94,14 @@
             if (group.members.size === 0) anchor.appendChild(group.root);
             const block = document.createElement('div'); block.className = 'thinking-disclosure__block';
             group.body.appendChild(block);
-            const entry = { anchor, block, group, complete: value.complete };
+            const entry = { anchor, block, group, complete: value.complete, legacyReply: identity ? null : replyId };
             group.members.set(memberKey, entry); entries.set(anchor, entry);
             container.appendChild(anchor);
             update(anchor, segment, false);
             return anchor;
         }
 
-        /** Refresh one reply's aggregate state without inventing summaries, durations or cross-request usage. */
+        /** Only this request's own unfinished blocks can activate its disclosure. */
         function refresh(group, pending) {
             const complete = Array.from(group.members.values()).every(entry => entry.complete);
             const active = !!pending && !complete;

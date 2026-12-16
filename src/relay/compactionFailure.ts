@@ -95,10 +95,16 @@ export async function forwardDedicatedCompaction(adapter: UpstreamAdapter, conte
     outcome.expectSummary(adapter.apiType);
     const onClose = () => response.emit('close'); context.res.once('close', onClose);
     try {
-        try { await adapter.handle({ ...context, res: response, outcome, onUpstreamTimeout: undefined }); }
+        try { await adapter.handle({ ...context, clientResponse: context.res, res: response, outcome, onUpstreamTimeout: undefined }); }
         catch (error) {
             outcome?.fail('upstream_connect', (error as NodeJS.ErrnoException)?.code);
             response.failure = error instanceof Error ? error.message : 'Compaction request failed';
+        }
+        // A disconnected CLI does not own a failed summary. Do not turn its
+        // cancellation into a permanent session latch or emit to a closed socket.
+        if (context.res.destroyed || context.res.writableEnded || context.req.socket?.destroyed) {
+            if (outcome.snapshot().status==='unknown') outcome.fail(undefined,'client_aborted',true);
+            return;
         }
         const body = response.body(), contentType = String(response.getHeader('content-type') ?? '');
         if (response.statusCode >= 400) response.failure ||= extractUpstreamErrorMessage(body.toString('utf8')) || `HTTP ${response.statusCode}`;

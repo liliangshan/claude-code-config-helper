@@ -25,7 +25,7 @@ export { applyAuthHeaders, applyCustomHeaders, applyCliAnthropicBeta } from './a
 import { interceptAnthropicResponse } from '../llsTask/interceptor';
 import { LlsTaskStreamingInterceptor } from '../llsTask/streamingInterceptor';
 import type { ApiType } from '../types';
-import type { DebugRecorder } from './debugRecorder';
+import { exchangeSummary, type DebugRecordEntry, type DebugRecorder } from './debugRecorder';
 import { redactHeaders } from './forwardHeadersCommon';
 import type { UpstreamAdapter, UpstreamRequestContext } from './router';
 import { injectLlsTaskRequestBody, type LlsTaskRequestInjectionDeps } from './taskRequestInjection';
@@ -34,7 +34,10 @@ import { bindClientAbortToUpstream } from './upstreamAbort';
 import { UPSTREAM_FIRST_BYTE_TIMEOUT_MS, UPSTREAM_STREAM_IDLE_TIMEOUT_MS } from './upstreamTimeouts';
 import { joinUpstreamUrl } from './upstreamUrl';
 import { publicUpstreamHttpFailure } from './converters/openAIErrorToAnthropic';
+import { archiveBeforeSend } from './requestArchive';
 import { relayDiagnosticSecrets, safeRelayDiagnostic } from './failureDiagnostics';
+import { CloudEchoStream, cleanResponseJson, unsafeResponseHeader } from './cloudEcho';
+import { imageSecrets } from '../cloudStorage/redaction';
 import { readRequestSessionId } from './requestUsage';
 import { getRequestUsageReporter, type UsageSink } from './usageReporter';
 
@@ -166,7 +169,7 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
     public constructor(
         private readonly recorder?: DebugRecorder,
         private readonly taskDeps?: AnthropicProxyTaskDeps,
-        private readonly usageSink?: UsageSink,
+        public readonly usageSink?: UsageSink,
         private readonly tokenBudget?: TokenBudgetService,
         private readonly fileOpenObserver?: (toolName: string, input: unknown) => void
     ) {}
@@ -240,13 +243,9 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
         } catch (err) {
             Logger.warn(`[tokenBudget] beforeSend 调用异常：${err instanceof Error ? err.message : String(err)}`);
         }
-        await this.safeRecordRequestBody(bodyText);
+        if (!await archiveBeforeSend(ctx, bodyText)) return;
         const bodyBuffer = Buffer.from(bodyText, 'utf-8');
         headers['content-length'] = String(bodyBuffer.byteLength);
-
-        Logger.info(
-            `Anthropic 透传：${safeRelayDiagnostic(upstreamUrl.toString(), relayDiagnosticSecrets(ctx))} model=${modelId} requestId=${ctx.usageContext?.requestId || 'unavailable'} headers=${safeRelayDiagnostic(JSON.stringify(redactHeaders(headers)), relayDiagnosticSecrets(ctx), 2000)}`
-        );
 
         const transport = upstreamUrl.protocol === 'http:' ? http : https;
         const options: http.RequestOptions = {
@@ -343,6 +342,8 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
                     finish(); upstreamRes.destroy();
                 });
                 const streamDecoder = new StringDecoder('utf8');
+                const echo = new CloudEchoStream(ctx);
+                const imageKeys = imageSecrets(ctx.parsedBody);
                 const streamInterceptor = isStream && !ctx.compactCommandTriggered && this.taskDeps
                     ? new LlsTaskStreamingInterceptor({
                         service: this.taskDeps.llsTaskService,
@@ -356,7 +357,7 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
                     if (httpFailed && !(key === 'retry-after' && /^\d{1,8}$/.test(String(upstreamRes.headers[key])))) continue;
                     if (isStream && key.toLowerCase() === 'content-length') continue;
                     const value = upstreamRes.headers[key];
-                    if (value === undefined) continue;
+                    if (value === undefined || unsafeResponseHeader(key,value,imageKeys)) continue;
                     try {
                         res.setHeader(key, value as string | string[]);
                     } catch {
@@ -366,12 +367,13 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
                 // 聚合响应体，便于任务流拦截器在完整响应上执行本地伪工具。
                 upstreamRes.on('data', (chunk: Buffer | string) => {
                     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
-                    responseChunks.push(buf);
+                    if (!isStream) responseChunks.push(buf);
                     if (isStream) {
                         const text = streamDecoder.write(buf);
                         ctx.outcome?.feed(text);
                         if (!res.writableEnded) {
-                            const out = usageReporter.forwardStream(streamInterceptor ? streamInterceptor.feed(text) : text);
+                            const safe = echo.feed(text);
+                            const out = usageReporter.forwardStream(streamInterceptor ? streamInterceptor.feed(safe) : safe);
                             if (out) {
                                 streamedOutputChunks.push(out);
                                 res.write(out);
@@ -394,7 +396,7 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
                         const rawResponseBody = Buffer.concat(responseChunks).toString('utf-8');
                         // Record opt-in status and byte counts, not the request or upstream error body.
                         if (typeof responseStatus === 'number' && responseStatus >= 400 && this.recorder) {
-                            void this.recorder.recordUpstreamError(responseStatus, bodyText, rawResponseBody);
+                            void this.recorder.recordUpstreamError(responseStatus,bodyBuffer.length,Buffer.byteLength(rawResponseBody));
                         }
                         if (httpFailed) {
                             try { ctx.outcome?.json(JSON.parse(rawResponseBody)); } catch { /* HTTP status remains authoritative. */ }
@@ -406,7 +408,9 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
                         if (isStream) {
                             const decodedTail = streamDecoder.end();
                             if (decodedTail) ctx.outcome?.feed(decodedTail);
-                            const tail = usageReporter.forwardStream(streamInterceptor ? streamInterceptor.feed(decodedTail) + streamInterceptor.end() : decodedTail) + usageReporter.finishStream();
+                            const safeTail = echo.feed(decodedTail) + echo.end();
+                            const frames = streamInterceptor ? streamInterceptor.feed(safeTail) + (echo.failed ? '' : streamInterceptor.end()) : safeTail;
+                            const tail = usageReporter.forwardStream(frames) + usageReporter.finishStream();
                             if (tail) {
                                 streamedOutputChunks.push(tail);
                                 res.write(tail);
@@ -416,14 +420,15 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
                             finish();
                             return;
                         }
-                        try { ctx.outcome?.json(JSON.parse(rawResponseBody)); } catch { ctx.outcome?.fail('upstream_inline_error', 'invalid_json'); }
+                        const safeBody=cleanResponseJson(rawResponseBody,ctx);
+                        try { ctx.outcome?.json(JSON.parse(safeBody)); } catch { ctx.outcome?.fail('upstream_inline_error', 'invalid_json'); }
                         const finalBody = usageReporter.forwardJson(!ctx.compactCommandTriggered && this.taskDeps
-                            ? interceptAnthropicResponse(rawResponseBody, upstreamRes.headers['content-type'], {
+                            ? interceptAnthropicResponse(safeBody, upstreamRes.headers['content-type'], {
                                 service: this.taskDeps.llsTaskService,
                                 autoContinueScheduler: this.taskDeps.autoContinueScheduler,
                                 onFileTool: this.fileOpenObserver
                             }).body
-                            : rawResponseBody);
+                            : safeBody);
                         try {
                             res.removeHeader('transfer-encoding');
                             res.setHeader('content-length', String(Buffer.byteLength(finalBody, 'utf-8')));
@@ -485,32 +490,16 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
     }
 
     /**
-     * 写入当前请求最终 body，捕获并吞掉所有异常。
-     *
-     * @param bodyText 已注入工具、即将发送到上游的请求体文本。
-     */
-    private async safeRecordRequestBody(bodyText: string): Promise<void> {
-        if (!this.recorder) return;
-        try {
-            await this.recorder.recordRequestBody(bodyText);
-        } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            Logger.warn(`请求 body 写入失败：${message}`);
-        }
-    }
-
-    /**
      * 调用 recorder 写入调试快照，捕获并吞掉所有异常。
      *
      * @param entry 待落盘的快照数据。
      */
-    private async safeRecord(entry: Parameters<DebugRecorder['recordChatSnapshot']>[0]): Promise<void> {
+    private async safeRecord(entry: DebugRecordEntry): Promise<void> {
         if (!this.recorder) return;
         try {
-            await this.recorder.recordChatSnapshot(entry);
-        } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            Logger.warn(`调试快照写入失败：${message}`);
+            await this.recorder.recordChatSnapshot(exchangeSummary(entry));
+        } catch {
+            Logger.warn('调试快照写入失败');
         }
     }
 

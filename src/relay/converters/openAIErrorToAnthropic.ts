@@ -6,6 +6,7 @@
  */
 
 import { safeRelayDiagnostic } from '../failureDiagnostics';
+import { redactCloudText } from '../../cloudStorage/redaction';
 
 /** Anthropic 风格错误响应。 */
 export interface AnthropicErrorResponse {
@@ -102,7 +103,7 @@ export function extractUpstreamErrorMessage(body: string): string {
     } catch {
         // 非 JSON 错误体按纯文本处理。
     }
-    return trimmed.slice(0, 4000);
+    return redactCloudText(trimmed).slice(0, 4000);
 }
 
 /**
@@ -112,7 +113,7 @@ export function extractUpstreamErrorMessage(body: string): string {
  * @returns 已脱敏错误消息。
  */
 export function sanitizeErrorMessage(message: string): string {
-    return message
+    return redactCloudText(message)
         .replace(/(https?:\/\/[^\s?]+)\?[^\s)\]}"']+/gi, '$1?[redacted]')
         .replace(/\bBearer\s+[A-Za-z0-9._~+\-/=]+/gi, 'Bearer ***')
         .replace(/(Authorization\s*[:=]\s*)[^\s,;]+/gi, '$1***')
