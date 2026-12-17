@@ -612,6 +612,42 @@ async function roundTrip(f,p){
     return {switches:2,restored:true,epochRotated:true,viewRotated:true,oldRequestIgnored:true,oldSnapshotIgnored:true,
         completed:a.batch.completed,extraStdin:f.cli.inputs.length-writes};
 }
+/** Reject an early retry without disabling the only button. A later, explicit retry is admitted exactly once. */
+async function compactRetry(f,p){
+    const {cli,healing,events,frames,handle,messaging}=f;
+    const {mainCompactionFailures:guard}=require('../out/relay/compactionFailure');
+    const {createRequestUsageContext}=require('../out/relay/requestUsage');
+    const controller=healing.requestRecoveryController;
+    healing.configureRecoveryRuntime({submit:messaging.submitRecoveryMessage,recoverCli:async()=>assert.fail('unexpected restart')});
+    let cursor=0;
+    const drain=async()=>{
+        while(cursor<frames.length){const batch=frames.slice(cursor);cursor+=batch.length;await p.ev(`(${JSON.stringify(batch)}).forEach(h.send);h.paint()`);}
+    };
+    await f.start();await drain();
+    await f.submit('合成压缩检查');await drain();assert.equal(cli.inputs.length,1);
+    const owner=healing.bindFirstRecoverySession(cli.adapter,healing.getRecoveryAdapterIdentity(cli.adapter),f.sid);
+    assert.ok(owner);await input(p,composer,'未发送草稿');
+    const usage=createRequestUsageContext({metadata:{session_id:f.sid}},'normal','p','summary',true,'anthropic');
+    healing.captureRecoveryStart()({route:'normal',providerId:'p',modelId:'summary',usageContext:usage});
+    guard.fail(f.sid);healing.observeRecoveryRequestOutcome({context:usage,status:'error',retryable:false,upstreamStatus:503});
+    await drain();const button='#requestRecoveryStatus button';
+    await p.point(button,false);await p.shot('C07-retry');await p.point(button);
+    const retry=await p.ev(`h.last('request/retry')`);assert.equal(retry.identity.generation,owner.generation);
+    await handle(retry);await drain();assert.equal(cli.inputs.length,1);assert.ok(guard.hasFailed(f.sid));
+    assert.equal(controller.getSnapshot().generation,owner.generation);
+    await p.verify(`!!h.$('${button}') && !h.$('${button}').disabled && h.$('[data-role=chat-toast]').classList.contains('chat-toast--visible')`,'busy retry feedback');
+    await p.shot('C07-busy');
+    await f.finish(true);await drain();assert.equal(f.snapshot().paused,'failed');
+    await p.point(button);const second=await p.ev(`h.last('request/retry')`);await handle(second);await handle(second);
+    const until=Date.now()+3000;
+    while(cli.inputs.length<2 && Date.now()<until)await new Promise(resolve=>setTimeout(resolve,10));
+    await drain();assert.equal(cli.inputs.length,2);assert.ok(!guard.hasFailed(f.sid));
+    assert.notEqual(cli.inputs[0].prompt,cli.inputs[1].prompt);assert.equal(f.snapshot().paused,'failed');
+    await p.verify(`h.$('${composer}').value==='未发送草稿' && !h.$('${button}') && h.stats().fits`,'no duplicate, unchanged draft');
+    await events.handleParsedCliEvent({type:'done',turnFinished:true,turnResult:{isError:false}},'normal',healing.getRecoveryAdapterIdentity(cli.adapter));
+    assert.equal(controller.getSnapshot().state,'succeeded');return {rejectedEarly:true,retryWrites:1,duplicateWrites:0};
+}
+
 /** First send: the receipt's latest page contains an empty assistant before the CLI names the session. */
 async function firstBoundReply(f,p){
     const {live,route,host,frames,cli,healing,events}=f;
@@ -686,7 +722,10 @@ const integrityCases=Object.fromEntries(['main','left','editor'].flatMap(area=>[
     `R11-${area}-${width}`,f=>require('./check-result-integrity.cjs').run(f,area,width)])));
 const crossCases=Object.fromEntries(['C01-queue','C01-resend','C02','C04','C05'].flatMap(mode=>[320,760].map(width=>[
     `${mode}-${width}`,(f,p)=>require('./check-queue-cross.cjs').run(f,p,mode,width)])));
-for(const width of [320,760])crossCases[`C06-${width}`]=firstBoundReply;
+for(const width of [320,760]){
+    crossCases[`C06-${width}`]=firstBoundReply;
+    crossCases[`C07-${width}`]=compactRetry;
+}
 const cases={...crossCases,...integrityCases,...attachmentCases,...replyCases,...recoveryCases,...resendCases,R05:f=>longLive(f,undefined,true),'R04-320':bindingCase,'R04-760':bindingCase,'R02-320':roundTrip,'R02-760':roundTrip,legacy,P01:(f,p)=>composerCase(f,p,true),P02:switchBack,P03:missing,P04:localCache,P05:longLive,
     P06:(f,p)=>composerCase(f,p,false),P07:progress,P08:attachment,P09:(f,p)=>historyCase(f.tmp,p,false),
     P10:(f,p)=>historyCase(f.tmp,p,true),P11:detail};

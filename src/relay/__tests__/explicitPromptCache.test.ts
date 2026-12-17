@@ -153,6 +153,131 @@ test('Responses 显式缓存强制 instructions 并保留流式开关与工具�
     assert.ok(warnings.some((warning) => warning.code === 'unsupported_cache_control'));
 });
 
+/** 与 CLI 首轮结构一致的合成文本；不读取实际项目、工具或历史记录。 */
+const startup = [
+    '# Environment', 'You have been invoked in the following environment: ',
+    ' - Primary working directory: /fixture', ' - Platform: test', ' - OS Version: fixture', '',
+    'The following deferred tools are now available via ToolSearch. Test catalog:', 'Example', '',
+    "Today's date is 2026-12-17."
+].join('\n');
+const explicit = { explicitCache: true, cacheSessionId: 'session-r' };
+const block = (text: string) => ({ type: 'text', text });
+const inputText = (text: string) => ({ type: 'input_text', text });
+const initial = {
+    model: 'gpt-6.3-astra', system: [block('first'), block('second')],
+    messages: [{ role: 'user', content: [block('question')] }, { role: 'system', content: [block(startup)] }],
+    tools: [{ name: 'ToolSearch', input_schema: { type: 'object' } }, { name: 'Read', input_schema: { type: 'object' } }]
+};
+
+for (const model of ['gpt-6.3-astra', 'gpt-astra-last']) for (const stream of [false, true]) {
+    test(`Responses cache prefix: ${model} stream=${stream} preserves the complete prefix through tool rounds`, () => {
+        const first = { ...initial, model, stream };
+        const later = { ...first, messages: [...first.messages,
+            { role: 'assistant', content: [{ type: 'tool_use', id: 'call1', name: 'Read', input: { file_path: 'fixture.md' } }] },
+            { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call1', content: 'fixture result' }] },
+            { role: 'system', content: [block('later reminder')] }, { role: 'user', content: [block('next')] }
+        ] };
+        const original = JSON.stringify(later);
+        const a = convertAnthropicToOpenAIResponses(first, explicit).body;
+        const b = convertAnthropicToOpenAIResponses(later, explicit).body;
+        assert.ok(a.instructions?.trim() && a.instructions.length < 100);
+        assert.deepEqual(a.input, [
+            { role: 'developer', content: [inputText('first\nsecond')] },
+            { role: 'developer', content: [inputText(startup)] },
+            { role: 'user', content: [inputText('question')] }
+        ]);
+        assert.equal(b.instructions, a.instructions);
+        assert.deepEqual(b.input.slice(0, a.input.length), a.input);
+        assert.deepEqual(b.input.slice(a.input.length), convertAnthropicToOpenAIResponses(later).body.input.slice(2));
+        assert.deepEqual(b.tools, convertAnthropicToOpenAIResponses(first).body.tools);
+        assert.equal(b.prompt_cache_key, 'session-r');
+        assert.deepEqual(b.prompt_cache_options, { mode: 'explicit', ttl: '30m' });
+        assert.equal(b.stream, stream);
+        assert.equal(JSON.stringify(later), original);
+        assert.deepEqual(convertAnthropicToOpenAIResponses(later, explicit).body, b);
+        assert.equal(JSON.stringify(b).includes('prompt_cache_breakpoint'), false);
+    });
+}
+
+test('Responses cache prefix: never promote user content, tool results or a later system reminder', () => {
+    const user = { role: 'user', content: [block(startup)] };
+    const reminder = { role: 'system', content: [block('dynamic reminder')] };
+    for (const messages of [
+        [user, reminder, ...initial.messages],
+        [user, { role: 'system', content: [block(startup), block('extra')] }],
+        [user, { role: 'system', content: [block(startup + '\n<task-notification>')] }],
+        [user, { role: 'system', content: [block('The following deferred tools are now available via ToolSearch.')] }],
+        [user, { role: 'assistant', content: [block('response')] }, ...initial.messages],
+        [user, { role: 'assistant', content: [{ type: 'tool_use', id: 'a', name: 'Read', input: {} }] },
+            { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'a', content: startup }] }]
+    ]) {
+        const source = { ...initial, messages };
+        const ordinary = convertAnthropicToOpenAIResponses(source).body;
+        const cached = convertAnthropicToOpenAIResponses(source, explicit).body;
+        assert.deepEqual(cached.input[0], { role: 'developer', content: [inputText('first\nsecond')] });
+        assert.deepEqual(cached.input.slice(1), ordinary.input);
+    }
+});
+
+test('Responses cache prefix: an omitted assistant turn must not move a later environment across the user', () => {
+    const source = { ...initial, messages: [initial.messages[0],
+        { role: 'assistant', content: [{ type: 'thinking', thinking: 'internal' }] },
+        initial.messages[1], { role: 'user', content: 'next' }
+    ] };
+    const plain = convertAnthropicToOpenAIResponses(source).body;
+    const cached = convertAnthropicToOpenAIResponses(source, explicit).body;
+    assert.deepEqual(cached.input.slice(1), plain.input);
+});
+
+test('Responses cache prefix: keep user images, tool images, call IDs and later reminders in place', () => {
+    const picture = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AQID' } };
+    const source = { ...initial, messages: [
+        { role: 'user', content: [picture, block('fixture')] }, initial.messages[1],
+        { role: 'assistant', content: [{ type: 'tool_use', id: 'image', name: 'Read', input: {} }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'image', content: [picture, block(startup)] }] },
+        initial.messages[1]
+    ] };
+    const plain = convertAnthropicToOpenAIResponses(source).body;
+    const cached = convertAnthropicToOpenAIResponses(source, explicit).body;
+    assert.deepEqual(cached.input[2], plain.input[0]);
+    assert.deepEqual(cached.input.slice(3), plain.input.slice(2));
+    assert.equal(cached.input.filter(v => 'role' in v && v.role === 'developer').length, 2);
+    assert.equal(cached.input.filter(v => 'role' in v && v.role === 'system').length, 1);
+});
+
+test('Responses cache prefix: disabled, unsupported and incomplete cases preserve the original layout', () => {
+    const plain = convertAnthropicToOpenAIResponses(initial).body;
+    const disabled = convertAnthropicToOpenAIResponses(initial, { ...explicit, explicitCache: false }).body;
+    assert.deepEqual(disabled, plain);
+    const missing = convertAnthropicToOpenAIResponses(initial, { ...explicit, cacheSessionId: ' ' });
+    assert.deepEqual(missing.body, plain);
+    assert.ok(missing.warnings.some(w => w.code === 'explicit_cache_not_applied'));
+    const blank = convertAnthropicToOpenAIResponses({ ...initial, system: ' ' }, explicit).body;
+    assert.equal(blank.prompt_cache_key, undefined);
+    assert.deepEqual(blank.input, plain.input);
+    for (const source of [{ ...initial, model: 'another-model' }, { ...initial, tools: [{ type: 'web_search_20250305', name: 'web_search' }] }]) {
+        const oldLayout = convertAnthropicToOpenAIResponses(source, explicit).body;
+        assert.equal(oldLayout.instructions, plain.instructions);
+        assert.deepEqual(oldLayout.input, plain.input);
+        assert.equal(oldLayout.prompt_cache_key, 'session-r');
+    }
+    const internal = convertAnthropicToOpenAIResponses(initial, { ...explicit, preserveInstructionLayout: true }).body;
+    assert.deepEqual(internal.input, plain.input);
+    assert.equal(internal.instructions, plain.instructions);
+});
+
+test('Responses cache prefix: repeated application does not duplicate content or mutate shared input', () => {
+    const ordinary = convertAnthropicToOpenAIResponses(initial).body;
+    const body = { ...ordinary };
+    const before = JSON.stringify(ordinary);
+    assert.ok(applyResponsesExplicitPromptCache(body, 'session-r', 'cli-startup').applied);
+    assert.deepEqual(body, convertAnthropicToOpenAIResponses(initial, explicit).body);
+    const once = JSON.stringify(body);
+    assert.ok(applyResponsesExplicitPromptCache(body, 'session-r', 'cli-startup').applied);
+    assert.equal(JSON.stringify(body), once);
+    assert.equal(JSON.stringify(ordinary), before);
+});
+
 test('Responses 非流式显式缓存关闭时保持 passthrough 原行为', () => {
     const { body } = convertAnthropicToOpenAIResponses({
         model: 'm',

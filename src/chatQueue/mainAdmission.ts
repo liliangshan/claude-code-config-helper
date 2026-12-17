@@ -21,6 +21,8 @@ export interface MainLease {
     runId?:string;
     /** Only an explicitly stopped CLI generation can advance on a cancelled receipt. */
     terminal?:Completion;
+    /** Fence recovery and continuations while this owner is being terminated. */
+    stopping?:boolean;
 }
 let held:MainLease|undefined;
 /** A handoff is not a queue execution. Keep the old lease intact while fencing all other writers. */
@@ -54,6 +56,7 @@ export function releaseMain(lease:MainLease):void { if (held === lease) held = u
 /** Refuse unrelated stdin callers. Only the active task's bound recovery or explicitly identified continuation may inherit it. */
 export function admitMainSend(own?:MainLease, continuation?:boolean, recovery?:RecoveryIdentity, ticket?:symbol):MainLease|undefined {
     if (ticket !== handoff || (ticket && held)) throw Error('RESEND_BUSY');
+    if (held?.stopping) throw Error('STALE_TARGET');
     if (own && own !== held) throw new Error('主聊天区的发送目标已改变');
     if (!held || own === held) return held;
     if (held.owner && (continuation || (recovery && held.owner.turnId === recovery.turnId && held.owner.generation === recovery.generation))) return held;

@@ -248,6 +248,8 @@ async function applyParsedEvent(event: ParsedCliEvent, source: ChatRoute, recove
         if ((event.type === 'segments' || event.type === 'done') && event.turnFinished) {
             const result = event.turnResult;
             if (identity && (!result?.sessionId || result.sessionId === identity.sessionId)) {
+                // A terminal CLI result also ends a missing compact/status pair, not other tool or HTTP blockers.
+                recovery?.setBlocked(identity,'compaction',false);
                 recovery?.onCliTurnFinished(identity, result?.isError);
             }
             noteCliTurn(-1);

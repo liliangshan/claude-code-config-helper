@@ -2239,8 +2239,16 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
         const isError = block.is_error === true;
         const paired = toolUseId ? this.toolSegment(toolUseId) : undefined;
         const actual = paired?.tool?.name;
-        if (!isError && paired?.id && toolUseId && this.toolSegmentById.has(toolUseId) && actual && (actual === 'Write' || actual === 'Edit' || actual === 'mcp__llsccaiBrowser__browser_screenshot')) {
-            this.onArtifact?.({call:paired.id,name:actual,input:paired.tool?.input,content:actual.endsWith('browser_screenshot')?block.content:undefined});
+        if (!isError && paired?.id && toolUseId && this.toolSegmentById.has(toolUseId) && actual) {
+            if (actual === 'Read') {
+                // Index only the path, never a Read excerpt. The bound artifact index checks the actual file.
+                const file = this.asRecord(paired.tool?.input)?.file_path;
+                if (typeof file === 'string' && /\.md$/i.test(file)) {
+                    this.onArtifact?.({call:paired.id,name:actual,input:{file_path:file},content:undefined});
+                }
+            } else if (actual === 'Write' || actual === 'Edit' || actual === 'mcp__llsccaiBrowser__browser_screenshot') {
+                this.onArtifact?.({call:paired.id,name:actual,input:paired.tool?.input,content:actual.endsWith('browser_screenshot')?block.content:undefined});
+            }
         }
         const resultText = actual === 'mcp__llsccaiBrowser__browser_screenshot' && !isError && Array.isArray(block.content) && block.content.some(v=>v?.type==='image') ? '[screenshot]' : this.stringifyToolResultContent(block.content);
         const isPermissionDenied = isError && this.isPermissionDeniedMessage(resultText);

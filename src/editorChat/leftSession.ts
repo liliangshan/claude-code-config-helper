@@ -103,11 +103,7 @@ export class LeftChatSession {
         if (this.runtime?.isBusy()) throw new Error(leftSessionLabels(this.manager.getResolvedUiLanguage()).switchBusy);
         const store = new EditorConversationStore(cwd, id ?? randomUUID());
         const shared = localEditorOwner(cwd, store.id);
-        if (!shared) try { await store.acquire(); }
-        catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-            await store.recover(); await store.acquire();
-        }
+        if (!shared) await store.acquireOrRecover();
         let data: EditorConversation;
         try {
             // A legacy page can still reference byte ranges in meta.json. Pin its writer before reading it.

@@ -30,6 +30,7 @@ type Gate = {
     /** A live stop blocks physical sends without turning newly submitted work into an orphan. */
     stopping?: () => boolean;
     canReview?: () => boolean; desktopBinding?: () => string | undefined;
+    recovery?: () => import('../chatRuntime/requestRecovery').RequestRecoveryController;
     canDispatchRemote?: (owner: Pick<RemoteQueueOwner,'binding'>) => boolean;
     confirmRemote?:(binding:string)=>Promise<void>;
     committed?:(queue:ChatQueue,event:Omit<QueueEvent,'binding'>)=>void;
@@ -49,7 +50,7 @@ type RemoteEdit = RemoteImages & {
     beginDesktop?: (text: string) => Promise<void>;
 };
 type Submission = { receipt: SubmissionReceipt; dispatch?: Dispatch };
-type Change<T> = { changed: boolean; value: T; collect?: boolean; internal?:boolean };
+type Change<T> = { changed: boolean; value: T; collect?: boolean; internal?:boolean; retryEnd?:(saved:boolean)=>void };
 
 /** Pass a detached input manifest; runtime callers cannot modify the committed revision. */
 function frozenDispatch(s: QueueSnapshot, item: QueueItem): Dispatch {
@@ -347,8 +348,11 @@ export class ChatQueue {
                     } catch { /* Optional display text must not block the terminal commit. */ }
                 }
                 // A failed sync can follow a successful rename. Do not collect against either version until reopened.
-                try { await this.store.save(next); } catch (error) { this.faulted = true; throw error; }
+                try { await this.store.save(next); }
+                catch (error) { this.faulted = true; result.retryEnd?.(false); throw error; }
                 this.state = next;
+                // Never release a retry on failed I/O or before the corresponding queue decision is durable.
+                result.retryEnd?.(true);
                 if(event) {
                     try {this.gate.committed?.(this,event);} catch { /* Durable evidence remains pending. */ }
                 }
@@ -665,7 +669,9 @@ export class ChatQueue {
             if (outcome !== 'failed' || i.directOnly) { delete i.text; delete i.attachments; }
         }
         // Never call resume here: manual pause, lost edit ownership and other holds must survive a stop.
-        if (completion !== 'stopped' && outcome !== 'succeeded') s.pausedReason = outcome;
+        // A stop-retry decision may release the failure hold, never a previous manual pause.
+        const manualRetryHold = outcome==='failed' && s.pausedReason==='manual' && i.execution && this.gate.recovery?.().failedAttempt(i.execution.id);
+        if (completion !== 'stopped' && outcome !== 'succeeded' && !manualRetryHold) s.pausedReason = outcome;
         // A late verified success has no unknown row left to review. Keep the hold, but allow ordinary resume.
         else if (s.pausedReason === 'unknown') s.pausedReason = 'manual';
         else if (hold) s.pausedReason ??= 'stopped';
@@ -699,6 +705,10 @@ export class ChatQueue {
             if (i.revision !== revision) throw new Error('QUEUE_CONFLICT');
             const owned = i.state === 'editing' && i.editor === editor;
             const previous = i.attachments;
+            // A removed failure must not leave an invisible retry holding the queue. Discard
+            // only that execution's terminal retry after save, without lifting the pause.
+            const removed = action==='remove' && i.state==='failed' ? i.execution : undefined;
+            const attempt = removed && this.failedAttempt(i);
             if (action === 'begin' && i.state === 'waiting') {
                 if (desktopEdit) {
                     await desktopEdit.beginDesktop!(i.text ?? '');
@@ -735,7 +745,8 @@ export class ChatQueue {
             }
             else throw new Error('QUEUE_CONFLICT');
             if (action === 'save' || action === 'remove') updateBatchRow(s, i);
-            return {changed:true, value:++i.revision, collect:!!previous && previous !== i.attachments};
+            return {changed:true, value:++i.revision, collect:!!previous && previous !== i.attachments,
+                retryEnd:removed && attempt ? this.gate.recovery!().reserveRetryEnd(removed.id,attempt) : undefined};
         });
     }
 
@@ -823,6 +834,31 @@ export class ChatQueue {
         });
     }
 
+    /** Return only an in-memory terminal retry for this writer. A failed receipt on disk by itself grants nothing. */
+    public failedAttempt(item:QueueItem):string|undefined {
+        if (this.closing || this.faulted || !this.gate.isCurrent() || this.state.activeItemId || !this.state.pausedReason ||
+            item.state!=='failed' || item.execution?.stage!=='written' || item.execution.id!==this.invoked ||
+            item.execution.runId!==item.execution.id || this.gate.canReview?.()===false) return;
+        return this.gate.recovery?.().failedAttempt(item.execution.id);
+    }
+
+    /** End only the failed attempt the viewer selected. Preserve its receipt and any unrelated hold. */
+    public async endFailedRetry(itemId:string, revision:number, version:number, binding:string, current:()=>boolean):Promise<void> {
+        if (current() && this.state.pausedReason==='failed' && this.controls(this.state,binding)) await this.confirmHead(version);
+        return this.change(s=>{
+            if (!current() || !this.gate.isCurrent() || s.queueVersion!==version) throw Error('STALE_TARGET');
+            const row=s.items.find(i=>i.itemId===itemId);
+            if (!row || row.revision!==revision || !this.manageable(row,binding)) throw Error('NOT_FOUND');
+            const attempt=this.failedAttempt(row);
+            if (!attempt || !row.execution) throw Error('QUEUE_CONFLICT');
+            if (s.pausedReason==='failed') {
+                if (this.controls(s,binding)) this.resumeRemaining(s);
+                else s.pausedReason='stopped';
+            }
+            return {changed:true,value:undefined,retryEnd:this.gate.recovery!().reserveRetryEnd(row.execution.id,attempt)};
+        });
+    }
+
     /** Release the pause only for the original authorized queue head, after the review check has succeeded. */
     private resumeRemaining(s: QueueSnapshot): Change<void> {
         const head = s.items.find(v => v.state === 'waiting' || v.state === 'editing');
@@ -848,7 +884,13 @@ export class ChatQueue {
                 if (remoteCurrent || i.execution!.id !== acknowledgeUnknown || !this.canReview()) throw new Error('REVIEW_REQUIRED');
                 s.activeItemId = null;
             } else if (acknowledgeUnknown !== undefined) throw new Error('Unknown execution changed');
-            return this.resumeRemaining(s);
+            // Continuing skips a failed turn; do not leave its in-memory retry blocking the writer.
+            const failed=!i && s.pausedReason && this.invoked ? s.items.find(row=>row.state==='failed' && row.execution?.id===this.invoked) : undefined;
+            const attempt=failed && this.failedAttempt(failed);
+            if (failed && attempt && binding && !this.manageable(failed,binding)) throw Error('QUEUE_TARGET_CHANGED');
+            const result=this.resumeRemaining(s);
+            if (failed && attempt && result.changed) result.retryEnd=this.gate.recovery!().reserveRetryEnd(failed.execution!.id,attempt);
+            return result;
         });
     }
 

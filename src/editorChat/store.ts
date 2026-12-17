@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { planHistory, readConversation, readPage, writeHistoryArchive } from './pagedHistory';
 import { replaceCheckpoint } from '../sharedFiles/checkpoint';
+import { assertExited, compareStamp, lockHost, stamp } from '../sharedFiles/lockHost';
 import type { ChatMessage, ChatComposerAttachment } from '../chat/protocol';
 import type { ChatCliPermissionMode } from '../chat/cli/types';
 
@@ -85,6 +86,7 @@ export class EditorConversationStore {
     public async acquire(): Promise<void> {
         if (this.owner || this.releasing) throw new Error('Conversation ownership is not yet released');
         const directory = await this.resolveDirectory();
+        const host = await lockHost(true);
         if (EditorConversationStore.localOwners.has(directory)) {
             throw Object.assign(new Error('EEXIST: conversation has an unreleased local owner'), { code: 'EEXIST' });
         }
@@ -93,7 +95,10 @@ export class EditorConversationStore {
         catch (error) { EditorConversationStore.localOwners.delete(directory); throw error; }
         this.ownerToken = randomUUID();
         try {
-            await this.owner.writeFile(JSON.stringify({ ownerToken: this.ownerToken, pid: process.pid, createdAt: Date.now() }));
+            const createdAt = Date.now();
+            const identity = stamp(host, `${this.id}:${this.ownerToken}:${process.pid}:${createdAt}`);
+            await this.owner.writeFile(JSON.stringify({ ownerToken: this.ownerToken, pid: process.pid, createdAt,
+                ...(identity ? {version:2,identity} : {}) }));
         } catch (error) {
             // No CLI was admitted. Close the descriptor but leave incomplete identity evidence for inspection.
             await this.owner.close(); this.owner = undefined;
@@ -101,6 +106,15 @@ export class EditorConversationStore {
             throw error;
         }
         this.heartbeat = setInterval(() => { if (this.owner) void this.owner.utimes(new Date(), new Date()).catch(() => {}); }, 10000);
+    }
+    /** Session list snapshots are hints. Revalidate any collision on the exact open path. */
+    public async acquireOrRecover():Promise<void> {
+        try { await this.acquire(); }
+        catch (error) {
+            if ((error as NodeJS.ErrnoException).code!=='EEXIST') throw error;
+            await this.recover();
+            await this.acquire();
+        }
     }
     /** Read the selected history or only its list metadata. Never write during enumeration. */
     public async load(metadataOnly = false): Promise<EditorConversation> {
@@ -191,29 +205,40 @@ export class EditorConversationStore {
             if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
         }
     }
-    /** Reclaim an unchanged, identified dead-host lock. A live/unknown PID, bad record or competing recovery never authorizes unlink. */
+    /** Only a verified previous boot of this host can override a reused PID. */
+    private static async checkDeadOwner(raw:string,id:string):Promise<string> {
+        let owner;
+        try { owner=JSON.parse(raw); } catch { throw new Error('Invalid session lock'); }
+        if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid<=0 || owner.pid>0x7fffffff
+            || !Number.isSafeInteger(owner.createdAt) || owner.createdAt<=0 || typeof owner.ownerToken!=='string'
+            || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(owner.ownerToken)) throw new Error('Invalid session lock');
+        if ('version' in owner || 'identity' in owner) {
+            const state=compareStamp(await lockHost(true),owner.identity,`${id}:${owner.ownerToken}:${owner.pid}:${owner.createdAt}`);
+            if (owner.version!==2 || state==='unknown') throw new Error('Cannot verify session owner');
+            if (state==='previous') return owner.ownerToken;
+        }
+        assertExited(owner.pid);
+        return owner.ownerToken;
+    }
+    /** Reclaim only a verified orphan. Re-check the pinned identity before unlinking. */
     public async recover(): Promise<void> {
         const directory = await this.resolveDirectory(), file = path.join(directory, 'runtime.lock');
         if (EditorConversationStore.localOwners.has(directory)) throw new Error('Conversation still has a local owner');
         const before = await fs.lstat(file, {bigint:true});
-        if (!before.isFile()) throw new Error('Invalid session lock file');
+        if (!before.isFile() || before.ino===0n || before.size>2048n) throw new Error('Invalid session lock file');
         const raw = await fs.readFile(file, 'utf8');
-        let owner;
-        try { owner = JSON.parse(raw); } catch { throw new Error('Invalid session lock'); }
-        if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 || !Number.isSafeInteger(owner.createdAt)
-            || typeof owner.ownerToken !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(owner.ownerToken)) throw new Error('Invalid session lock');
-        try { process.kill(owner.pid, 0); throw new Error('Session owner is still running'); }
-        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
+        const ownerToken = await EditorConversationStore.checkDeadOwner(raw,this.id);
         // Two recovering windows must not both pass a read/compare and then unlink a newly acquired lock.
         // Pin the inspected inode with an exclusive per-owner hard link; if unsupported or already claimed, fail closed.
-        const claim = path.join(directory, `.recover-${owner.ownerToken}`);
+        const claim = path.join(directory, `.recover-${ownerToken}`);
         await fs.link(file, claim);
         try {
             const pinned = await fs.lstat(claim, {bigint:true});
-            if (!pinned.isFile() || pinned.dev !== before.dev || pinned.ino !== before.ino
+            if (!pinned.isFile() || pinned.nlink!==2n || pinned.dev !== before.dev || pinned.ino !== before.ino
                 || await fs.readFile(claim, 'utf8') !== raw) throw new Error('Session owner changed');
             const current = await fs.lstat(file, {bigint:true});
-            if (current.dev !== pinned.dev || current.ino !== pinned.ino) throw new Error('Session owner changed');
+            if (EditorConversationStore.localOwners.has(directory) || current.dev !== pinned.dev || current.ino !== pinned.ino
+                || current.nlink!==2n || current.ctimeNs!==pinned.ctimeNs) throw new Error('Session owner changed');
             await fs.unlink(file);
         } finally { await fs.unlink(claim); }
     }
@@ -229,14 +254,29 @@ export class EditorConversationStore {
             return true;
         } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
     }
+    /** Read-only listing and SID duplicate checks should not count a proven orphan as a live editor.
+     * Never reclaim or create files until the user opens that exact conversation. */
+    private static async occupied(directory:string,id:string):Promise<boolean> {
+        const dir=path.join(directory,id), file=path.join(dir,'runtime.lock');
+        if (this.localOwners.has(dir)) return true;
+        try {
+            const parent=await fs.lstat(dir);
+            if (!parent.isDirectory()) return true;
+            const before=await fs.lstat(file,{bigint:true});
+            if (!before.isFile() || before.ino===0n || before.size>2048n || before.nlink!==1n) return true;
+            const raw=await fs.readFile(file,'utf8');
+            await this.checkDeadOwner(raw,id);
+            const after=await fs.lstat(file,{bigint:true});
+            return this.localOwners.has(dir) || before.dev!==after.dev || before.ino!==after.ino || before.ctimeNs!==after.ctimeNs;
+        } catch(error) { return (error as NodeJS.ErrnoException).code!=='ENOENT'; }
+    }
     /** Inspect only other locked conversations for a duplicate CLI owner; never reload the selected history. */
     public static async assertSessionAvailable(cwd: string, id: string, sessionId: string): Promise<void> {
         const directory = path.join(await fs.realpath(cwd), '.LLSOAI', 'editor-sessions');
         if ((await fs.lstat(directory)).isSymbolicLink()) throw new Error('Session list directory symlink rejected');
         for (const name of await fs.readdir(directory)) {
             if (name === id || !/^[0-9a-f-]{36}$/i.test(name)) continue;
-            try { await fs.lstat(path.join(directory, name, 'runtime.lock')); }
-            catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; }
+            if (!await this.occupied(directory,name)) continue;
             const other = await new EditorConversationStore(cwd, name).load(true);
             if (other.cliSessionId === sessionId) throw new Error('CLI history is already active in another conversation');
         }
@@ -250,8 +290,7 @@ export class EditorConversationStore {
         const entries: EditorHistoryEntry[] = [];
         // Do not parse every large conversation concurrently just to display its title.
         for (const id of names.filter(name => /^[0-9a-f-]{36}$/i.test(name))) {
-            let occupied = false;
-            try { await fs.lstat(path.join(directory, id, 'runtime.lock')); occupied = true; } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+            const occupied = await this.occupied(directory,id);
             try { entries.push({ id, occupied, conversation: await new EditorConversationStore(cwd, id).load(true) }); }
             catch (error) { entries.push({ id, occupied, error: String(error) }); }
         }

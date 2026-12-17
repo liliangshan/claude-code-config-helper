@@ -124,8 +124,8 @@ function writeJson(res: http.ServerResponse, statusCode: number, body: unknown):
 }
 
 /** Stop waiting on disconnect or deadline, even for hosts which cannot cancel their operation. Never replay it. */
-async function runWhileConnected<T>(res: http.ServerResponse, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
-    const controller = new AbortController();
+export async function runWhileConnected<T>(res: http.ServerResponse, run: (signal: AbortSignal) => Promise<T>,
+    controller = new AbortController()): Promise<T> {
     const closed = () => controller.abort(new Error('MCP response disconnected'));
     const timer = setTimeout(() => controller.abort(new Error('MCP host timeout')), BRIDGE_TIMEOUT_MS);
     let interrupted!: () => void;

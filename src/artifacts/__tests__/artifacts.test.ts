@@ -95,6 +95,45 @@ test('R20 alias and canonical root share one artifact index without expanding it
   await assert.rejects(fs.stat(path.join(other,'.LLSOAI')),{code:'ENOENT'});
 });
 
+/** Successful Read events share the Write/Edit row, without storing excerpts or indexing failed calls. */
+test('Read Markdown: pair once, move to front and preview the current file within the grant', async t => {
+  const { StreamJsonCliAdapter } = require('../../chat/cli/cliAdapter') as typeof import('../../chat/cli/cliAdapter');
+  const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'read-md-')));
+  t.after(() => fs.rm(base, {recursive:true,force:true}));
+  const root = path.join(base, 'project'), relative = path.join('docs', '方案 01.MD'), file = path.join(root, relative);
+  await fs.mkdir(path.dirname(file), {recursive:true});
+  await fs.writeFile(file, 'initial');
+  await fs.writeFile(path.join(root, 'other.md'), 'second');
+  const index = new ArtifactIndex(root, 'scope', 'fixture', () => {});
+  const events: ArtifactEvent[] = [];
+  const adapter = new StreamJsonCliAdapter({onChunk:()=>({dispose(){}}),onExit:()=>({dispose(){}})} as never,
+    undefined, event=>events.push(event));
+  t.after(()=>adapter.dispose());
+  const feed = (type:string, block:unknown) => adapter.parseOutput({source:'stdout',receivedAt:1,
+    text:JSON.stringify({type,message:{content:[block]}})+'\n'});
+  const use = (id:string, file_path:string) => feed('assistant',{type:'tool_use',id,name:'Read',input:{file_path,offset:1,limit:1}});
+  const result = (id:string, is_error=false) => feed('user',{type:'tool_result',tool_use_id:id,is_error,content:'fixture-excerpt'});
+  result('orphan');use('failed',file);result('failed',true);use('code','source.ts');result('code');
+  use('first',file);assert.equal(events.length,0);
+  result('first');result('first');assert.equal(events.length,1);
+  assert.equal(events[0].name,'Read');assert.equal(events[0].content,undefined);
+  const id = await index.capture(events[0]);assert.ok(id);
+  const other = await index.capture({name:'Write',call:'other',input:{file_path:'other.md'},content:null});
+  assert.equal((await index.list(0)).items[0].id,other);
+  use('repeat',relative);result('repeat');assert.equal(await index.capture(events[1]),id);
+  assert.deepEqual((await index.list(0)).items.map(r=>[r.id,r.name]),[[id,relative],[other,'other.md']]);
+  await fs.writeFile(file,'updated');assert.equal((await index.read(id,'md')).bytes.toString(),'updated');
+  const raw = await fs.readFile(path.join(root,'.LLSOAI','artifacts',createHash('sha256').update('scope').digest('hex'),'index.json'),'utf8');
+  assert.ok(!raw.includes('fixture-excerpt') && !raw.includes('initial') && !raw.includes(root));
+  await fs.writeFile(path.join(base,'outside.md'),'fixture');
+  await fs.mkdir(path.join(root,'.private'));await fs.writeFile(path.join(root,'.private','note.md'),'fixture');
+  await fs.symlink(base,path.join(root,'link'),'junction');
+  for(const file_path of ['../outside.md','.private/note.md','link/outside.md','missing.md']) {
+    await assert.rejects(index.capture({name:'Read',call:'blocked',input:{file_path},content:null}));
+  }
+  assert.equal((await index.list(0)).items.length,2);
+});
+
 /** Feed the actual CLI event parser used by both desktop runtimes; reject unpaired and failed results. */
 test("artifact observer gets original screenshot only on a matching successful tool result", () => {
   const { StreamJsonCliAdapter } =

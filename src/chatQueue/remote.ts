@@ -10,7 +10,7 @@ import { projectTaskFlow, type LiveTaskFlow, type TaskFlowView } from '../remote
 
 export type RemoteQueueImage = {ref:string} | {resourceId:string};
 
-export type RemoteQueueOperation = 'read'|'results'|'resultDetail'|'recentResults'|'recentDetail'|'models'|'setModel'|'submit'|'lookup'|'begin'|'save'|'cancel'|'remove'|'pause'|'resume'|'stop'|'stopItem'|'reviewStop'|'reviewResume'|'preview';
+export type RemoteQueueOperation = 'read'|'results'|'resultDetail'|'recentResults'|'recentDetail'|'models'|'setModel'|'submit'|'lookup'|'begin'|'save'|'cancel'|'remove'|'pause'|'resume'|'stop'|'stopItem'|'forceNext'|'reviewStop'|'reviewResume'|'preview';
 export function isResultRead(op:RemoteQueueOperation):op is 'results'|'resultDetail'|'recentResults'|'recentDetail' {
     return op==='results' || op==='resultDetail' || op==='recentResults' || op==='recentDetail';
 }
@@ -19,7 +19,7 @@ function reviewing(op:RemoteQueueOperation): boolean { return op === 'reviewStop
 export interface RemoteQueueInput {
     op: RemoteQueueOperation; queueId?: string; submissionId?: string; draftRevision?: number;
     itemId?: string; itemRevision?: number; queueVersion?: number; prompt?: string; runId?: string;
-    resourceId?:string; images?: RemoteQueueImage[]; reviewId?: string; modelKey?:string;
+    resourceId?:string; images?: RemoteQueueImage[]; reviewId?: string; forceId?:string; modelKey?:string;
 }
 export interface RemoteQueueContext {
     /** Present only for a negotiated, trusted directory. Model lists are fetched explicitly, not broadcast. */
@@ -37,6 +37,8 @@ export interface RemoteQueueContext {
     /** Negotiated by the controller, restricted to the current directory grant. */
     resultsAllowed?():boolean;
     recentResults?:boolean;
+    /** Negotiated only for a current directory binding, not a legacy queue. */
+    forceAllowed?():boolean;
     /** Host-owned input for desktop redaction, never accepted from a client or persisted in the queue. */
     desktopSecrets?(): Promise<string[]>;
     sendPreview?(bytes:Buffer):Promise<void>;
@@ -46,6 +48,16 @@ export interface RemoteQueueContext {
 const opaque = /^[A-Za-z0-9_-]{16,80}$/;
 /** Independently validate the allowlisted client intent, rejecting paths and download URLs. */
 export function parseRemoteQueueInput(v: unknown): RemoteQueueInput {
+    // Do not let a force request be reinterpreted as a normal stop, resume or review.
+    if (v && typeof v === 'object' && !Array.isArray(v) && ('forceId' in v || ('op' in v && v.op === 'forceNext'))) {
+        const r = v as RemoteQueueInput;
+        const fields = ['op','queueId','queueVersion','itemId','itemRevision','forceId'];
+        const digest = (x:unknown) => typeof x==='string' && /^[a-f0-9]{64}$/.test(x);
+        if (r.op !== 'forceNext' || Object.keys(v).length!==fields.length || Object.keys(v).some(k=>!fields.includes(k))
+            || !digest(r.queueId) || !digest(r.forceId) || typeof r.itemId!=='string' || !opaque.test(r.itemId)
+            || !Number.isSafeInteger(r.itemRevision) || r.itemRevision!<1 || !Number.isSafeInteger(r.queueVersion) || r.queueVersion!<0) throw Error('INVALID_REQUEST');
+        return r;
+    }
     if (!v || typeof v !== 'object' || Array.isArray(v)
         || Object.keys(v).some(k => !['op','queueId','submissionId','draftRevision','itemId','itemRevision','queueVersion','prompt','runId','images','resourceId','reviewId','modelKey'].includes(k))) {
         throw Error('INVALID_REQUEST');
@@ -112,7 +124,7 @@ function desktopText(raw: string, secrets: string[]) {
 /** Client-visible fields only. Local attachment records, binding digests and edit leases stay on the host. */
 type RemoteQueueRow = Pick<QueueItem,'itemId'|'revision'|'sequence'|'state'|'text'|'failureReason'> & {
     owned:boolean; manageable:boolean; canEdit:boolean; canCopy:boolean; editableHere:boolean; desktop?:boolean; summary?:string; canRemove?:boolean;
-    canStopItem?:boolean; reviewId?:string; hasLocalAttachments?:boolean; images?:{resourceId:string;name:string}[];
+    canStopItem?:boolean; forceId?:string; reviewId?:string; hasLocalAttachments?:boolean; images?:{resourceId:string;name:string}[];
 };
 
 /** Dispatch is consumed by the runtime before the reply is forwarded. Desktop text is only returned on begin. */
@@ -131,7 +143,17 @@ export type RemoteQueueResult = {
 /** Serialize remote operations on the same queue as the local composer. Results contain only consented text. */
 export async function remoteQueueOperation(q: ChatQueue, r: RemoteQueueInput, c: RemoteQueueContext,
     stop: (current: () => boolean) => Promise<void>, runId: () => string | undefined, publish: () => void,
-    idle?: { outcome:(executionId:string)=>Outcome|undefined; release:()=>void }):Promise<RemoteQueueResult> {
+    idle?: { outcome:(executionId:string)=>Outcome|undefined; release:()=>void;
+        forceTarget?:(id:string)=>string|undefined; forceNext?:(current:()=>boolean)=>Promise<void> }):Promise<RemoteQueueResult> {
+    // Never send an execution ID or a stale composer ID to the client. Pin the exact physical attempt,
+    // including a retry within the same queue revision, and re-evaluate before stopping the process.
+    const forceId = (i:QueueItem) => {
+        if (!c.unified || !c.forceAllowed?.() || !idle?.forceNext || !c.current() || runId() || !q.manageable(i,c.binding)
+            || i.execution?.stage!=='written' || i.execution.runId!==i.execution.id) return;
+        const attempt=i.state==='failed' ? q.failedAttempt(i) : i.state==='running' && !idle.outcome(i.execution.id)
+            ? idle.forceTarget?.(i.execution.id) : undefined;
+        return attempt ? createHash('sha256').update(JSON.stringify([q.id,c.binding,i.itemId,i.execution.id,i.state,attempt])).digest('hex') : undefined;
+    };
     if (!c.current() || (r.op !== 'read' && q.snapshot().queueId !== r.queueId)) throw Error('STALE_TARGET');
     // Read-only results use the already-bound host path, never the edit or dispatch path below.
     if (isResultRead(r.op)) throw Error('INVALID_REQUEST');
@@ -186,7 +208,9 @@ export async function remoteQueueOperation(q: ChatQueue, r: RemoteQueueInput, c:
             const pending = pendingQueueItems(s);
             const failed = s.items.filter(i => i.state === 'failed' && q.manageable(i,c.binding));
             const waitingCount = pending.filter(i => i.state === 'waiting' || i.state === 'editing').length;
-            const ordered = pending.concat(failed.slice(-4));
+            // A blocked retry must remain actionable even when twelve waiting rows fill the page.
+            const retry = failed.find(i=>q.failedAttempt(i));
+            const ordered = retry ? [retry,...pending,...failed.filter(i=>i!==retry).slice(-3)] : pending.concat(failed.slice(-4));
             const visible = ordered.slice(0,12);
             // Fetch redaction inputs once for this viewer, including an otherwise empty queue with a workflow.
             const secrets = c.desktopSecrets && (c.taskFlow?.() || visible.some(i => q.sharedDesktop(i,c.binding)))
@@ -208,7 +232,9 @@ export async function remoteQueueOperation(q: ChatQueue, r: RemoteQueueInput, c:
                 const editable=(own || desktop?.editable===true) && (i.state==='waiting' || (i.state==='editing' && i.editor===`${c.editor}:${i.itemId}`));
                 const copy=manageable && i.state==='failed' && !!i.text && (own || (desktop?.editable===true && desktop.summary===i.text));
                 // Number the visible FIFO, not the immutable receipt log. Clients target itemId + revision.
+                const force = manageable && (i.itemId===s.activeItemId || i===retry) && s.queueVersion===q.version ? forceId(i) : undefined;
                 const item = {itemId:i.itemId,revision:i.revision,sequence:items.length+1,state:i.state,owned:own,
+                    ...(force ? {forceId:force} : {}),
                     manageable,canEdit:editable && i.state==='waiting',canCopy:copy,editableHere:editable,
                     canRemove:manageable && (i.state==='waiting'||i.state==='failed'),
                     ...(manageable ? {failureReason:i.failureReason} : {}),
@@ -238,6 +264,23 @@ export async function remoteQueueOperation(q: ChatQueue, r: RemoteQueueInput, c:
             if (r.runId !== undefined || !r.reviewId) throw Error('INVALID_REQUEST');
             await q.reviewUnknown({itemId:r.itemId!,revision:r.itemRevision!,version:r.queueVersion!,executionId:r.reviewId,
                 binding:c.binding,hold:r.op==='reviewStop',current:()=>c.current() && !runId()});
+            return {};
+        }
+        if (r.op === 'forceNext') {
+            const seen=await q.readCommitted(c.current);
+            const item=seen.items.find(i=>i.itemId===r.itemId && (i.itemId===seen.activeItemId || (!seen.activeItemId && i.state==='failed')));
+            if (!item || !q.manageable(item,c.binding)) throw Error('NOT_FOUND');
+            if (seen.queueVersion!==r.queueVersion || item.revision!==r.itemRevision) throw Error('QUEUE_CONFLICT');
+            const current=()=>q.version===seen.queueVersion && !!r.forceId && forceId(item)===r.forceId;
+            if (!current()) throw Error('STALE_TARGET');
+            if (item.state==='failed') {
+                await q.endFailedRetry(item.itemId,item.revision,seen.queueVersion,c.binding,current);
+                return {};
+            }
+            if (!idle?.forceNext) throw Error('STALE_TARGET');
+            // Never hold the writer across process exit. The runtime commits the original
+            // cancelled receipt, preserving manual holds, before its normal FIFO pump wakes.
+            await idle.forceNext(current);
             return {};
         }
         if (r.op === 'stopItem') {

@@ -181,6 +181,7 @@ export class RemoteWorkspaceService {
   private flowServer = false;
   private resultsServer = false;
   private recentResultsServer = false;
+  private forceNextServer = false;
   private queueConnection = '';
   private queueRequests: Promise<void> = Promise.resolve();
   private readonly queueEdits = new Map<string,{prefix:string; detach:()=>Promise<void>; timer:NodeJS.Timeout}>();
@@ -962,6 +963,7 @@ export class RemoteWorkspaceService {
         this.flowServer = this.queueServer && frame.remoteTaskFlowV1 === true;
         this.resultsServer = this.unifiedQueue && frame.remoteResultsV1 === true;
         this.recentResultsServer = this.resultsServer && frame.recentResultsV1 === true;
+        this.forceNextServer = this.unifiedQueue && frame.queueForceNextV1 === true;
         this.queueConnection = this.queueServer ? frame.connectionId : '';
         diagnostics.hello(frame.connectionId);
         this.epoch = String(frame.epoch);
@@ -1062,7 +1064,7 @@ export class RemoteWorkspaceService {
       this.queueAuthority.reset();this.unifiedQueue=false;
       this.queueConnection = '';
       this.queueServer = false;
-      this.modelServer = false; this.flowServer = false; this.resultsServer = false; this.recentResultsServer = false;
+      this.modelServer = false; this.flowServer = false; this.resultsServer = false; this.recentResultsServer = false; this.forceNextServer = false;
       this.releaseQueueEdits();
       this.socket = undefined;
       this.scheduleReconnect(() => this.connect());
@@ -1584,6 +1586,8 @@ export class RemoteWorkspaceService {
               && !runtime.remoteBusy() && !runtime.remotePreparing?.() && !runtime.remoteWaitingApproval()) : undefined;
       result = await runtime.receiveRemoteQueue(intent,{
         recentResults:this.recentResultsServer,
+        forceAllowed:()=>this.forceNextServer && current() && binding?.directoryBinding===true && this.directoryQueueBinding(runtime)===grant
+          && !this.stopping.has(runtime) && !this.restarting.has(runtime) && !runtime.remoteWaitingApproval(),
         resultsAllowed:()=>this.resultsServer && current() && this.directoryQueueBinding(runtime)===grant,
         models,unified:this.unifiedQueue,
         taskFlow:this.flowServer && binding?.directoryBinding === true ? () =>
@@ -1831,7 +1835,7 @@ export class RemoteWorkspaceService {
     this.queueAuthority.reset();this.unifiedQueue=false;
     this.artifactServer=false;
     this.queueServer = false;
-    this.modelServer = false; this.flowServer = false; this.resultsServer = false; this.recentResultsServer = false;
+    this.modelServer = false; this.flowServer = false; this.resultsServer = false; this.recentResultsServer = false; this.forceNextServer = false;
     this.queueConnection = '';
     this.generation++;
     this.epoch = "";

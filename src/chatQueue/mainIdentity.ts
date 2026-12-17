@@ -94,7 +94,7 @@ export async function resolveMainBinding(location:MainLocation, sid?:string, evi
     await fs.mkdir(dir,{recursive:true,mode:0o700});
     if(!(await fs.lstat(dir)).isDirectory())throw new MainIdentityConflict();
     const file=path.join(dir,'main-bindings.v1.json');
-    const lock=new OwnedFileLock(file+'.lock');
+    const lock=new OwnedFileLock(file+'.lock','chat');
     await lock.acquire();
     try {
         const index=await readIndex(file);

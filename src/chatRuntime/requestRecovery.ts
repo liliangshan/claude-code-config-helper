@@ -62,15 +62,20 @@ export class RequestRecoveryController {
     private finishedRequests = new Set<string>();
     private blockers = new Set<string>();
     private terminal = false;
+    // Local authority only. A renderer must never be able to bind a retry to a queue item.
+    private queueExecution?: string;
+    private manual = false;
     private disposed = false;
 
     /** 注入时钟和恢复动作。 */
     public constructor(private readonly deps: RecoveryDependencies) {}
 
     /** 新用户回合替换旧回合；内部恢复不得调用。 */
-    public beginTurn(input: Pick<RecoveryContext, 'turnId' | 'sessionId' | 'cliInstanceId' | 'route' | 'originalPrompt' | 'deliveryState'>): Readonly<RecoveryContext> {
+    public beginTurn(input: Pick<RecoveryContext, 'turnId' | 'sessionId' | 'cliInstanceId' | 'route' | 'originalPrompt' | 'deliveryState'>, executionId?:string): Readonly<RecoveryContext> {
         if (this.disposed) throw new Error('Recovery controller disposed');
         this.cancelRecovery('new_turn');
+        this.queueExecution = executionId;
+        this.manual = false;
         this.context = { ...input, generation: this.generation, cycle: 0, state: 'awaiting_request', attemptsUsed: 0 };
         this.terminal = false;
         this.publish();
@@ -275,11 +280,37 @@ export class RequestRecoveryController {
         return !!this.context && ['native_retry', 'waiting_recovery', 'recovering', 'exhausted', 'non_retryable'].includes(this.context.state);
     }
 
+    /** A deliberate retry may unlock a failed summary once. Automatic retries never inherit that right. */
+    public isManualAttempt(id:RecoveryIdentity):boolean {
+        return this.manual && id.cycle===1 && this.matches(id) && this.context?.state==='recovering';
+    }
+
+    /** Bind a terminal retry to its original write, not to a queue position or a message body. */
+    public failedAttempt(executionId:string):string|undefined {
+        const c=this.context;
+        if (!c || this.disposed || this.queueExecution!==executionId || (c.state!=='exhausted' && c.state!=='non_retryable')) return;
+        return JSON.stringify([c.generation,c.turnId,c.cycle,c.cliInstanceId]);
+    }
+
+    /** A queue decision and a desktop retry must not both win while the checkpoint is being saved. */
+    private retiring?:RecoveryContext;
+    public reserveRetryEnd(executionId:string, attempt:string):(saved:boolean)=>void {
+        const owner=this.context;
+        if (!owner || this.retiring || !attempt || this.failedAttempt(executionId)!==attempt) throw Error('STALE_TARGET');
+        this.retiring=owner;
+        return saved=>{
+            if (this.retiring!==owner) return;
+            this.retiring=undefined;
+            if (saved && this.context===owner && this.failedAttempt(executionId)===attempt) this.cancelRecovery('queue_retry_ended');
+        };
+    }
+
     /** 手动重试仅接受当前失败身份，开启新代数并保留原会话。 */
     public retryManually(id: RecoveryIdentity): boolean {
-        if (!this.matches(id) || !['exhausted', 'non_retryable'].includes(this.context!.state)) return false;
+        if (this.retiring===this.context || !this.matches(id) || !['exhausted', 'non_retryable'].includes(this.context!.state)) return false;
         const previous = this.getSnapshot()!;
-        this.beginTurn(previous);
+        this.beginTurn(previous,this.queueExecution);
+        this.manual = true;
         this.terminal = true;
         this.context!.state = 'waiting_recovery';
         this.context!.nextRetryAt = this.deps.now();

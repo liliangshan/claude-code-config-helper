@@ -124,10 +124,10 @@ export async function postRecoveryState(): Promise<void> {
 export function configureRecoveryRuntime(value: RecoveryRuntimeActions): void { actions = value; }
 
 /** 登记新提交并清理普通请求和压缩请求身份，内部恢复不得重新登记回合。 */
-export function beginRecoveryTurn(input: Pick<RecoveryContext, 'sessionId' | 'cliInstanceId' | 'route' | 'originalPrompt' | 'deliveryState'>): RecoveryIdentity {
+export function beginRecoveryTurn(input: Pick<RecoveryContext, 'sessionId' | 'cliInstanceId' | 'route' | 'originalPrompt' | 'deliveryState'>, executionId?:string): RecoveryIdentity {
     clearHttpExpectation('new_turn');
     firstRequests.clear(); requestIdentities.clear(); compactionIdentities.clear();
-    const identity = requestRecoveryController.beginTurn({ ...input, turnId: randomUUID() });
+    const identity = requestRecoveryController.beginTurn({ ...input, turnId: randomUUID() },executionId);
     return identity;
 }
 

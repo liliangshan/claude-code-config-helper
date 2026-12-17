@@ -2,6 +2,36 @@
 
 All notable changes to this extension are documented in this file.
 
+## [3.2.143] - 2026-12-17
+
+### Changed
+
+- With Explicit Prompt Cache enabled, Responses requests for `gpt-6.3-astra` and `gpt-astra-last` now put reusable instructions and the recognized CLI startup environment before the first user message. This helps reuse the prompt prefix across tool calls while preserving later reminders, tool results, and the gateway's 30-minute cache settings.
+
+## [3.2.142] - 2026-12-17
+
+### Added
+
+- Markdown files opened successfully with `Read` now appear in Recent Files and the Task Flow picker on mobile web and WeChat. Reading a file again moves it to the top without creating a duplicate. The index stores the path, not the text returned by `Read`.
+
+## [3.2.141] - 2026-12-17
+
+### Fixed
+
+- Stopping a parallel chat now releases pending tool requests so the next queued message can start after the CLI stops. Late replies from the previous run no longer block or finish the next turn.
+- Chat queues and parallel sessions now recover locks from a verified previous boot of the same host. Eligible legacy queue locks require confirmation in VS Code. Recovery preserves task history and does not replay interrupted work.
+
+## [3.2.140] - 2026-12-17
+
+### Added
+
+- With a compatible controller and mobile client, you can stop a stalled task or end a pending manual retry from the mobile web or WeChat workbench. The extension checks the exact task and attempt before acting. A manually paused queue stays paused.
+
+### Fixed
+
+- Retrying after a failed compaction now clears the failure for that session only. If the previous turn is still busy, the chat explains why the retry did not start.
+- Continuing the queue after a failure now releases the matching retry without resending the failed task. Parallel chats keep the Stop action available until the CLI turn ends.
+
 ## [3.2.139] - 2026-12-16
 
 ### Fixed

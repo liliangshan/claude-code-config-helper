@@ -171,6 +171,23 @@ test('dedicated compaction failure stops automatic recovery even after retryable
     c.dispose();
 });
 
+test('a reserved queue decision fences retry, releases on failed save, and never cancels another turn',()=>{
+    const h=harness(), c=h.controller, initial=c.getSnapshot()!;
+    const failed=c.beginTurn(initial,'execution');
+    c.stopAutomaticRetry(failed,{stage:'compaction'});
+    assert.equal(c.failedAttempt('other'),undefined);
+    const key=c.failedAttempt('execution')!;assert.ok(key);
+    const release=c.reserveRetryEnd('execution',key);
+    assert.equal(c.retryManually(failed),false);assert.equal(h.delay(),undefined);
+    release(false);assert.equal(c.failedAttempt('execution'),key);
+    const commit=c.reserveRetryEnd('execution',key);
+    const next=c.beginTurn({...initial,turnId:'another'},'other');
+    c.stopAutomaticRetry(next,{stage:'compaction'});commit(true);
+    assert.ok(c.failedAttempt('other'));assert.equal(c.failedAttempt('execution'),undefined);
+    assert.equal(c.retryManually(failed),false);assert.ok(c.retryManually(next));
+    assert.equal(c.failedAttempt('other'),undefined);c.dispose();
+});
+
 /** Neither missing HTTP evidence nor a retryable failure authorizes a duplicate or continuation for an unknown write. */
 test('unknown delivery never schedules automatic recovery; a later matched request still settles',()=>{
     const h=harness(),c=h.controller,turn=c.beginTurn({...c.getSnapshot()!,deliveryState:'unknown'});

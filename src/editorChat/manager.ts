@@ -125,7 +125,8 @@ export class EditorChatManager {
             createdAt: Date.now(), updatedAt: Date.now(), revision: 0, settings, messages: [], lastRunState: 'idle' };
         const shared=localEditorOwner(cwd,id), store = new EditorConversationStore(cwd, id);
         if(shared){await this.createPanel(shared.data,store,undefined,shared);return;}
-        await store.acquire();
+        // A list entry can be available but still have a verified orphan on disk. Recover only at admission.
+        await store.acquireOrRecover();
         try {
             // List entries deliberately omit messages; reload the selected record under its writer lock.
             if (existing) data = await store.load();
@@ -171,12 +172,7 @@ export class EditorChatManager {
             const store = new EditorConversationStore(cwd, state.editorConversationId);
             const shared=localEditorOwner(cwd,state.editorConversationId);
             if(shared){await this.createPanel(shared.data,store,panel,shared);return;}
-            try { await store.acquire(); }
-            catch (error) {
-                if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-                await store.recover();
-                await store.acquire();
-            }
+            await store.acquireOrRecover();
             let data: EditorConversation;
             try {
                 data = await store.load();

@@ -27,13 +27,14 @@ import { AutoContinueScheduler } from '../llsTask/autoContinue';
 import { isCliUpdateInProgress } from '../setup/gate';
 import type { ChatComposerAttachment, ChatMessage, MainDraftRequest } from '../chat/protocol';
 import { ChatQueue } from './queue';
+import { readDesktopQueue } from './legacyLock';
 import { queueKey, type Dispatch } from './model';
 import { queueMessage, desktopQueueView, modelResponseUpdate, requiresDirectQueueSend, type QueueRequest } from './protocol';
 import { handleQueueAttachment } from './desktopAttachments';
 import { attachmentRowId, bindAttachments, cacheAttachmentRow, canBindAttachments } from './attachmentProjection';
 import { QueueAttachmentError } from './attachments';
 import { isResultRead, remoteQueueOperation, type RemoteQueueContext, type RemoteQueueInput } from './remote';
-import { reserveMain, releaseMain, mainLease, queuePermissionPending, reserveResend, resendPending, releaseResend, ownsResend, type MainLease } from './mainAdmission';
+import { staleQueueResult, reserveMain, releaseMain, mainLease, queuePermissionPending, reserveResend, resendPending, releaseResend, ownsResend, type MainLease } from './mainAdmission';
 
 interface Host { binding:MainBinding; location:MainLocation; sid?:string; conflict?:boolean; target:string; key:string; queue:ChatQueue; link:QueueLink; timer?:NodeJS.Timeout; pumping:boolean; stopping?:boolean; waiting?:{lease:MainLease; grant:Dispatch; delivered:Promise<void>}; abort?:AbortController }
 let host:Host|undefined, opening:Promise<Host>|undefined, closing = false, changing = 0;
@@ -101,6 +102,20 @@ function idleMain(h:Host,w=h.waiting){
         outcome:(id:string)=>w && h.waiting===w && mainLease()===w.lease && w.grant.executionId===id && !h.abort && !h.stopping
             && here(h) && ready() && !getLlsTaskService()?.hasActiveWorkflow() && w.lease.terminal!=='stopped'
             ? w.lease.terminal ?? 'unknown' as const : undefined,
+        // The last admitted composer generation identifies this physical attempt even after its live ID clears.
+        // Recheck on the CLI start lane. withMainQueueStop itself owns h.stopping during that second check.
+        forceTarget:(id:string)=>{
+            const adapter=routes.normal.adapter;
+            if (!w || h.waiting!==w || mainLease()!==w.lease || w.grant.executionId!==id || !w.lease.owner || !adapter
+                || staleQueueResult(getRecoveryAdapterIdentity(adapter)) || !routes.normal.process?.isRunning() || !here(h)
+                || h.abort || changing || resendPending() || isCliUpdateInProgress() || hasConversationSend(mainRemoteToken)
+                || mainRemoteToken.commandId || pendingAskUserRequests.size || queuePermissionPending() || terminalOutcome(w)) return;
+            return w.lease.runId;
+        },
+        forceNext:async (current:()=>boolean)=>{
+            if(h.stopping || h.pumping || !current())throw Error('STALE_TARGET');
+            await mainRemoteRuntime.stopRemote!(current);
+        },
         release:()=>{if(w && h.waiting===w){releaseMain(w.lease);h.waiting=undefined;}}
     };
 }
@@ -134,6 +149,7 @@ async function acquire(loc:MainLocation,binding:MainBinding,sid:string|undefined
         admissionBlocked:()=>changing>0 || resendPending() || !!h.conflict,
         stopping:()=>!!h.stopping,
         canReview:()=>!h.waiting && !h.abort && !mainLease(),
+        recovery:()=>requestRecoveryController,
         predecessor:()=>mainRemoteToken.target===h.target && !mainRemoteToken.completed ? mainRemoteToken.predecessor : undefined,
         changed:()=>{if(here(h)){publish(h);wake(h);}},
         desktopBinding:()=>desktopQueueBinding(mainRemoteRuntime),
@@ -398,6 +414,9 @@ function terminalOutcome(w:NonNullable<Host['waiting']>):MainLease['terminal'] {
     if (recovery && recovery.turnId === w.lease.owner?.turnId && ['recovering','waiting_recovery','native_retry'].includes(recovery.state)) return;
     const outcome = w.lease.terminal;
     if (outcome !== 'succeeded') return outcome;
+    // A terminal failure of the dedicated summary cannot be turned into a successful task
+    // by an empty success wrapper. Otherwise ready() waits for manual retry forever.
+    if (recovery?.lastFailure?.stage==='compaction' && requestRecoveryController.failedAttempt(w.grant.executionId)) return 'failed';
     if (!ready()) return;
     if (!getLlsTaskService()?.hasActiveWorkflow()) return outcome;
     return AutoContinueScheduler.isPausedForNoProgress() ? 'failed' : undefined;
@@ -432,6 +451,7 @@ export async function withMainQueueStop(stop:()=>Promise<void>):Promise<void> {
     if (h.stopping) throw Error('STALE_TARGET');
     const original = h.waiting;
     h.stopping = true;
+    if (original) original.lease.stopping=true;
     try {
         await stop();
         // A click can arrive after stdin but before its disk checkpoint. Wait only for an invoked
@@ -447,6 +467,7 @@ export async function withMainQueueStop(stop:()=>Promise<void>):Promise<void> {
         }
         throw error;
     } finally {
+        if (original) delete original.lease.stopping;
         h.stopping = false;
         if (here(h)) { publish(h); wake(h); }
     }
@@ -704,7 +725,9 @@ export async function receiveMainQueue(m:QueueRequest):Promise<void> {
         incomingSubmissions++;
     }
     try {
-        const h = await open();
+        const selected = m.type==='queue/read' && presenter && view ? {target:target(),sid:chatSessionState.sessionId,cwd:historyCwd()} : undefined;
+        const h = selected ? await readDesktopQueue(open,()=>sameView() && !changing && !mainLease() && !host
+            && target()===selected.target && chatSessionState.sessionId===selected.sid && historyCwd()===selected.cwd) : await open();
         const live=()=>sameView() && !changing && here(h) && !h.conflict;
         if (!live() || (resendPending() && m.type!=='queue/read') || (m.type !== 'queue/read' && m.queueId !== h.key)) throw new Error('原会话已改变，草稿已保留。');
         if (m.type === 'queue/submit') {

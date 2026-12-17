@@ -2,41 +2,27 @@
 import * as fs from 'node:fs/promises';
 import { constants, type BigIntStats } from 'node:fs';
 import * as path from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { randomUUID } from 'node:crypto';
+import { assertExited, compareStamp, lockHost, stamp, type LockHost } from './lockHost';
 
 /** Returned instead of deleting an occupied, legacy, damaged or unverifiable lock. */
 export class LockOwnershipError extends Error {
     public readonly code = 'EEXIST';
-    public constructor() {
+    public constructor(public readonly legacy?: {file:string; recover:(current:()=>boolean)=>Promise<void>}) {
         super('Lock retained. Retry after the owning operation finishes. If it persists, confirm all writers on all hosts have stopped before inspecting the lock.');
+        // Do not serialize the private pathname, recovery closure or host evidence in diagnostics.
+        if (legacy) Object.defineProperty(this,'legacy',{enumerable:false});
     }
 }
 
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
-let scopePromise: Promise<string> | undefined;
-/** Identify the boot AND PID namespace. A hostname, wall clock or PID alone cannot distinguish another writer. */
-async function detectScope(): Promise<string> {
-    try {
-        let boot: string, namespace: string;
-        if (process.platform === 'linux') {
-            boot = (await fs.readFile('/proc/sys/kernel/random/boot_id','utf8')).trim();
-            namespace = await fs.readlink('/proc/self/ns/pid');
-            if (!/^pid:\[\d+\]$/.test(namespace)) return 'unknown';
-        } else if (process.platform === 'darwin') {
-            boot = (await promisify(execFile)('/usr/sbin/sysctl',['-n','kern.bootsessionuuid'],{timeout:1500,maxBuffer:256})).stdout.trim();
-            namespace = 'darwin';
-        } else return 'unknown'; // No verified PID namespace on this platform. Never infer death from another host's PID.
-        return uuid.test(boot) ? createHash('sha256').update(`${namespace}:${boot.toLowerCase()}`).digest('hex') : 'unknown';
-    } catch { return 'unknown'; }
-}
 
 type Identity = Pick<BigIntStats,'dev'|'ino'>;
 interface Owner { directory: Identity; marker: Identity; name: string; }
 /** Reject filesystems without usable inode identity rather than guessing on a path match. */
 function sameFile(a: Identity,b: Identity): boolean { return a.ino !== 0n && a.ino === b.ino && a.dev === b.dev; }
 const markerPattern = /^owner-(unknown|[0-9a-f]{64})-(\d+)-(\d+)-(\d+)-([0-9a-f-]{36})$/;
+const chatPattern = /^owner2-([0-9a-f.]{98})-(\d+)-(\d+)-(\d+)-([0-9a-f-]{36})$/;
 
 /** A lock directory with one acquisition-specific regular file. Unlink the unique marker first: only its
  * successful remover may remove the directory. Concurrent reclaimers cannot unlink a successor's marker.
@@ -47,25 +33,27 @@ export class OwnedFileLock {
     private acquiring = false;
     private releasing?: Promise<void>;
     private removedMarker = false;
-    /** @param file Lock path inside an already validated storage directory. */
-    public constructor(private readonly file: string) {}
+    /** Cross-boot recovery is opt-in for extension-managed chat storage only. */
+    public constructor(private readonly file: string, private readonly purpose?: 'chat') {}
 
     /** Acquire once or reclaim a proven-dead owner of this exact directory. No wait or age threshold. */
     public async acquire(): Promise<void> {
         if (this.acquiring || this.owner || this.releasing) throw new LockOwnershipError();
         this.acquiring = true;
         try {
-            const scope = await (scopePromise ??= detectScope());
+            const host = await lockHost(this.purpose==='chat');
             try { await fs.mkdir(this.file,{mode:0o700}); }
             catch (error) {
                 if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-                await this.recover(scope);
+                await this.recover(host);
                 try { await fs.mkdir(this.file,{mode:0o700}); }
                 catch (retry) { if ((retry as NodeJS.ErrnoException).code === 'EEXIST') throw new LockOwnershipError(); throw retry; }
             }
             const directory = await fs.lstat(this.file,{bigint:true});
             if (!directory.isDirectory() || directory.ino === 0n) throw new LockOwnershipError();
-            const name = `owner-${scope}-${process.pid}-${directory.dev}-${directory.ino}-${randomUUID()}`;
+            const tail = `${process.pid}-${directory.dev}-${directory.ino}-${randomUUID()}`;
+            const identity = this.purpose==='chat' && stamp(host,tail);
+            const name = identity ? `owner2-${identity}-${tail}` : `owner-${host.scope}-${tail}`;
             // Publish all identity fields in the exclusive filename; there is no partially written JSON record.
             const handle = await fs.open(path.join(this.file,name),constants.O_CREAT|constants.O_EXCL|constants.O_WRONLY,0o600);
             let marker: Identity;
@@ -86,28 +74,60 @@ export class OwnedFileLock {
         const dir = await fs.lstat(this.file,{bigint:true});
         if (!dir.isDirectory() || !sameFile(dir,owner.directory)) throw new LockOwnershipError();
         const marker = await fs.lstat(path.join(this.file,owner.name),{bigint:true});
-        if (!marker.isFile() || marker.size !== 0n || !sameFile(marker,owner.marker)) throw new LockOwnershipError();
+        if (!marker.isFile() || marker.nlink!==1n || marker.size !== 0n || !sameFile(marker,owner.marker)) throw new LockOwnershipError();
     }
 
-    /** Never act on an old-style file, another boot/namespace, an ambiguous PID check or a partial publication. */
-    private async recover(scope: string): Promise<void> {
+    /** Only an intact chat stamp proves cross-boot ownership. Legacy scopes still require a dead PID. */
+    private async recover(host:LockHost): Promise<void> {
         try {
             const directory = await fs.lstat(this.file,{bigint:true});
-            if (scope === 'unknown' || !directory.isDirectory() || directory.ino === 0n) throw new LockOwnershipError();
+            if (host.scope==='unknown' || !directory.isDirectory() || directory.ino===0n) throw new LockOwnershipError();
             const names = await fs.readdir(this.file);
-            const match = names.length === 1 && markerPattern.exec(names[0]);
-            if (!match || match[1] !== scope || !uuid.test(match[5]) || match[3] !== String(directory.dev) || match[4] !== String(directory.ino)) throw new LockOwnershipError();
-            const pid = Number(match[2]);
-            if (!Number.isSafeInteger(pid) || pid <= 0 || String(pid) !== match[2]) throw new LockOwnershipError();
-            const marker = await fs.lstat(path.join(this.file,names[0]),{bigint:true});
-            const owner = {directory, marker, name:names[0]};
-            try { process.kill(pid,0); throw new LockOwnershipError(); }
-            catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw new LockOwnershipError(); }
-            await this.inspect(owner);
-            // Only the winner of this exact unlink may remove the empty directory. Never recursively remove it.
-            await fs.unlink(path.join(this.file,owner.name));
-            await this.removeEmptyDirectory(directory);
-        } catch { throw new LockOwnershipError(); }
+            if (names.length!==1) throw new LockOwnershipError();
+            const name=names[0], v2=this.purpose==='chat' ? chatPattern.exec(name) : null;
+            const match=v2 ?? markerPattern.exec(name);
+            if (!match || !uuid.test(match[5]) || match[3]!==String(directory.dev) || match[4]!==String(directory.ino)) throw new LockOwnershipError();
+            const pid=Number(match[2]);
+            if (!Number.isSafeInteger(pid) || pid<=0 || pid>0x7fffffff || String(pid)!==match[2]) throw new LockOwnershipError();
+            const marker=await fs.lstat(path.join(this.file,name),{bigint:true});
+            const owner={directory,marker,name};
+            if (v2) {
+                const age=compareStamp(host,match[1],match.slice(2).join('-'));
+                if (age==='unknown') throw new LockOwnershipError();
+                if (age==='current') assertExited(pid);
+            } else {
+                if (match[1]!==host.scope) {
+                    // A v1 digest from another boot contains no machine proof. Retain it unless the
+                    // desktop user confirms private storage, and revalidate this exact orphan afterwards.
+                    if (this.purpose!=='chat' || !host.started || marker.mtimeMs<=0n
+                        || marker.mtimeMs>=BigInt(host.started) || directory.mtimeMs>=BigInt(host.started)) throw new LockOwnershipError();
+                    await this.inspect(owner);
+                    assertExited(pid);
+                    throw new LockOwnershipError({file:this.file,recover:async current=>{
+                        const fresh=await fs.lstat(path.join(this.file,name),{bigint:true});
+                        const dir=await fs.lstat(this.file,{bigint:true});
+                        if (fresh.mtimeNs!==marker.mtimeNs || fresh.ctimeNs!==marker.ctimeNs || dir.ctimeNs!==directory.ctimeNs) throw new LockOwnershipError();
+                        assertExited(pid);
+                        await this.removeOrphan(owner,current);
+                    }});
+                }
+                assertExited(pid);
+            }
+            await this.removeOrphan(owner,()=>true);
+        } catch (error) {
+            if (error instanceof LockOwnershipError) throw error;
+            throw new LockOwnershipError();
+        }
+    }
+
+    private async removeOrphan(owner:Owner,current:()=>boolean):Promise<void> {
+        const entries=await fs.readdir(this.file);
+        if (entries.length!==1 || entries[0]!==owner.name) throw new LockOwnershipError();
+        await this.inspect(owner);
+        if (!current()) throw new LockOwnershipError();
+        // Only the winner of this exact unlink may remove the empty directory. Never recursively remove it.
+        await fs.unlink(path.join(this.file,owner.name));
+        await this.removeEmptyDirectory(owner.directory);
     }
 
     /** Remove only the now-empty directory whose identity was previously established. */

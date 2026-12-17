@@ -257,7 +257,7 @@ export class ArtifactIndex {
     if (
       !e.call ||
       e.call.length > 512 ||
-      !["Write", "Edit", SCREEN].includes(e.name)
+      !["Read", "Write", "Edit", SCREEN].includes(e.name)
     )
       return;
     await this.directory();

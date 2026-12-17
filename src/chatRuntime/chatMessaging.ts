@@ -664,7 +664,7 @@ async function sendUserMessageToCliOwned(text: string, options: MainSendOptions,
             if (!options.recovery && (text.trim() !== CLAUDE_COMPACT_COMMAND || options.queueLease || options.resend)) {
                 let cliInstanceId = recoveryAdapterIds.get(adapter);
                 if (!cliInstanceId) { cliInstanceId = randomUUID(); recoveryAdapterIds.set(adapter, cliInstanceId); }
-                const identity = beginRecoveryTurn({ sessionId: getInitialAdapterSession(adapter) ?? '', cliInstanceId, route, originalPrompt: outgoingText, deliveryState: 'unknown' });
+                const identity = beginRecoveryTurn({ sessionId: getInitialAdapterSession(adapter) ?? '', cliInstanceId, route, originalPrompt: outgoingText, deliveryState: 'unknown' },lease?.id);
                 bindRecoveryAdapter(adapter, identity);
                 if (options.resend) {
                     options.resend.stage.begin(identity);
@@ -686,6 +686,10 @@ async function sendUserMessageToCliOwned(text: string, options: MainSendOptions,
             noteCliTurn(1, options.composerInput);
             if (lease) lease.runId = mainComposerRunID();
             if (!options.recovery) { mainCompactionFailures.reset(getSessionIdForRoute(cliRoute)); mainCompactionFailures.reset(''); }
+            else if (requestRecoveryController.isManualAttempt(options.recovery)) {
+                // Unlock the failed summary only for the explicitly retried session at the final send fence.
+                mainCompactionFailures.reset(options.recovery.sessionId);
+            }
             const sourceOwner = getCliProcessForRoute(cliRoute);
             if (sourceOwner) bindImageSources(sourceOwner, options.sourceAttachments);
             const user=options.queueLease?.user ?? options.userRow;
@@ -715,7 +719,8 @@ async function sendUserMessageToCliOwned(text: string, options: MainSendOptions,
 export async function submitRecoveryMessage(context: Readonly<RecoveryContext>, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
     if (!context.sessionId || getSessionIdForRoute('normal') !== context.sessionId) throw new Error('Original recovery session unavailable');
-    const text = context.deliveryState === 'not_sent' ? context.originalPrompt : 'Continue from the interrupted request using existing tool results. Do not repeat completed operations.';
+    const manualCompact = requestRecoveryController.isManualAttempt(context) && context.originalPrompt.trim() === CLAUDE_COMPACT_COMMAND;
+    const text = context.deliveryState === 'not_sent' || manualCompact ? context.originalPrompt : 'Continue from the interrupted request using existing tool results. Do not repeat completed operations.';
     await sendUserMessageToCli(text, { recovery: context, signal, remoteCommandId: hasMainRemoteToken(mainRemoteToken.commandId) ? mainRemoteToken.commandId : undefined });
 }
 

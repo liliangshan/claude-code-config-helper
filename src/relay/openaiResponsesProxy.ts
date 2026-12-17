@@ -27,7 +27,7 @@ import { buildForwardHeaders, redactHeaders } from './forwardHeadersCommon';
 import { buildOpenAIForwardHeaders } from './openAIHeaders';
 import { resolveModelCacheMode, resolveModelExplicitCache, resolveReasoningMode } from './modelCacheMode';
 import type { UpstreamAdapter, UpstreamRequestContext } from './router';
-import { injectLlsTaskRequestBody, type LlsTaskRequestInjectionDeps } from './taskRequestInjection';
+import { injectLlsTaskRequestBody, isClaudeCodeSideTrackRequest, type LlsTaskRequestInjectionDeps } from './taskRequestInjection';
 import type { TokenBudgetService } from './tokenBudget/service';
 import { joinUpstreamUrl } from './upstreamUrl';
 import { bindClientAbortToUpstream } from './upstreamAbort';
@@ -135,6 +135,8 @@ export class OpenAIResponsesProxyAdapter implements UpstreamAdapter {
                 reasoningMode,
                 reasoningEffort: ctx.compactCommandTriggered ? undefined : ctx.reasoningEffort,
                 explicitCache,
+                preserveInstructionLayout: explicitCache && (ctx.compactCommandTriggered === true
+                    || isClaudeCodeSideTrackRequest(anthropicBody as Record<string, unknown>)),
                 cacheSessionId: explicitCache ? extractExplicitCacheSessionId(anthropicBody) : undefined
             });
         } catch (error) {

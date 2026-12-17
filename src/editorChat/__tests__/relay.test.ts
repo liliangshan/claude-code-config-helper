@@ -43,6 +43,52 @@ test('independent relay denies wrong paths, old tokens and stopped generations w
     } finally { relay.dispose(); service.dispose(); }
 });
 
+/** Neither a client-side MCP timeout nor a late tool error may retain or double-release the CLI. */
+test('post-stop disconnected tool releases only itself without waiting for a host result', {timeout:7000}, async () => {
+    const manager = {} as any, service = new LlsTaskService(manager);
+    const relay = new EditorRelay(manager, service, new EditorContinuation(service), () => {});
+    const abort = new AbortController();
+    let started!: (signal:AbortSignal) => void, finish!: () => void, drained!: () => void, idle = 0;
+    const entered = new Promise<AbortSignal>(resolve=>{started=resolve;});
+    const pending = new Promise<void>(resolve=>{finish=resolve;});
+    const released = new Promise<void>(resolve=>{drained=resolve;});
+    try {
+        await relay.start(); relay.configure({normalModel:'p/m',taskFlowModel:'',compactionModel:'',reasoningEffort:'auto',
+            permissionMode:'acceptEdits',subagentsEnabled:false,autoCompactEnabled:false,codePreviewEnabled:false,cacheTtl:'default'});
+        relay.active = true; relay.onIdle = ()=>{idle++; drained();};
+        relay.toolHandler = async (_bridge,_name,_args,_id,signal)=>{started(signal!); await pending; throw Error('late failure');};
+        const call = fetch(relay.url+'/tools',{method:'POST',body:JSON.stringify({bridge:'llsccaiBrowser',name:'browser_eval'}),signal:abort.signal}).catch(()=>undefined);
+        const signal = await entered; assert.equal(relay.inFlight,1); assert.equal(signal.aborted,false);
+        abort.abort(); await call; await released;
+        assert.equal(signal.aborted,true); assert.equal(relay.inFlight,0); assert.equal(idle,1); assert.equal(relay.active,true);
+        finish(); await new Promise<void>(resolve=>setImmediate(resolve));
+        assert.equal(relay.inFlight,0); assert.equal(idle,1);
+    } finally { finish(); abort.abort(); relay.dispose(); service.dispose(); }
+});
+
+/** A provider lookup cannot be cancelled through its socket. Its eventual result belongs to the retired CLI. */
+test('post-stop late provider lookup cannot dispatch or drain the replacement turn', {timeout:7000}, async () => {
+    let enter!:()=>void, release!:()=>void, start!:()=>void, finish!:()=>void, idle=0, checks=0;
+    const entered = new Promise<void>(resolve=>{enter=resolve;}), lookup = new Promise<void>(resolve=>{release=resolve;});
+    const next = new Promise<void>(resolve=>{start=resolve;}), tool = new Promise<void>(resolve=>{finish=resolve;});
+    const manager = {getProviderWithSecret:async()=>{enter();await lookup;return {enabled:true};},
+        getProviderModel:()=>{checks++;return undefined;},isModelEnabled:()=>false} as any;
+    const service=new LlsTaskService(manager), relay=new EditorRelay(manager,service,new EditorContinuation(service),()=>{});
+    const settings={normalModel:'p/m',taskFlowModel:'',compactionModel:'',reasoningEffort:'auto' as const,permissionMode:'acceptEdits' as const,
+        subagentsEnabled:false,autoCompactEnabled:false,codePreviewEnabled:false,cacheTtl:'default' as const};
+    try {
+        await relay.start();relay.configure(settings);relay.active=true;relay.onIdle=()=>{idle++;};
+        relay.toolHandler=async()=>{start();await tool;return {content:[]};};
+        const old=fetch(relay.url+'/v1/messages',{method:'POST',body:JSON.stringify({model:'m',max_tokens:20,messages:[{role:'user',content:'fixture'}]})}).catch(()=>undefined);
+        await entered;assert.equal(relay.inFlight,1);relay.abort();assert.equal(relay.inFlight,0);await old;
+        relay.configure(settings);relay.active=true;
+        const live=fetch(relay.url+'/tools',{method:'POST',body:JSON.stringify({bridge:'llsccaiVscode',name:'get_errors'})});
+        await next;release();await new Promise<void>(resolve=>setImmediate(resolve));
+        assert.equal(checks,0);assert.equal(idle,0);assert.equal(relay.inFlight,1);
+        finish();assert.equal((await live).status,200);assert.equal(relay.inFlight,0);assert.equal(idle,1);
+    } finally { release();finish();relay.dispose();service.dispose(); }
+});
+
 /** Capability rotation during body streaming must not let the old request enter the new generation. */
 test('independent relay rechecks generation after asynchronous request-body reads', async () => {
     const manager = {} as any, service = new LlsTaskService(manager);

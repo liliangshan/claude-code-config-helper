@@ -69,6 +69,25 @@ function makeHost(options: {
     return { host, calls };
 }
 
+/** Check both the real cancellation token and the stale result fence when VS Code ignores cancellation. */
+test('post-stop abort cancels the owned browser invocation and drops its late page', async () => {
+    let resolve!: (value:unknown) => void, cancelled = 0, disposed = 0, calls = 0;
+    const pending = new Promise<unknown>(done => { resolve=done; });
+    const token = {}, controller = new AbortController(), revealed:string[]=[];
+    const host = new BrowserToolHost({
+        env: {uiKind:1}, revealPage:async id=>{revealed.push(id);},
+        createCancellation:()=>({token,cancel(){cancelled++;},dispose(){disposed++;}}),
+        lm: {invokeTool:async (_name,_args,actual)=>{assert.equal(actual,token);calls++;return pending;}}
+    });
+    const result = host.execute('browser_open', {url:'https://fixture.invalid'}, controller.signal);
+    assert.equal(calls,1); controller.abort(); assert.equal(cancelled,1);
+    resolve(textResult(`Page ID: ${PAGE_ID}`));
+    assert.equal((await result).isError,true);assert.equal(disposed,1);assert.deepEqual(revealed,[]);
+    assert.equal((await host.execute('browser_get_content')).isError,true);
+    assert.equal((await host.execute('browser_open',{url:'https://fixture.invalid'},controller.signal)).isError,true);
+    assert.equal(calls,1);
+});
+
 /** 先 open 拿到 pageId，再执行目标工具。 */
 async function openThen(
     host: BrowserToolHostInstance,

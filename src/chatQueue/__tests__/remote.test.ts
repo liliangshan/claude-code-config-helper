@@ -310,6 +310,39 @@ test('a long queue reports the real waiting count independent of the 12-row snap
     assert.ok(snapshot?.items.every(i=>!i.owned && i.text===undefined));
 });
 
+/** Revalidate the original physical turn even when the public queue version is unchanged. */
+test('forceNext: no fallback, no stale turn, no implicitly resumed manual hold',async t=>{
+    const root=await mkdtemp(join(tmpdir(),'force-next-'));
+    const q=await ChatQueue.open(root,identity,{isCurrent:()=>true,canWrite:()=>true,canDispatchRemote:()=>true});
+    t.after(async()=>{await q.close();await rm(root,{recursive:true,force:true});});
+    const queueId=q.id;
+    let live='', attempt='first', stops=0, allowed=true;
+    const c:RemoteQueueContext={account:'a'.repeat(64),binding:'b'.repeat(64),editor:'phone',current:()=>true,liveGrant:()=>true,
+        unified:true,forceAllowed:()=>allowed,trackEdit(){},endEdit(){},runAfterReply(){}};
+    const apply=(input:RemoteQueueInput,ctx=c)=>remoteQueueOperation(q,parseRemoteQueueInput({queueId,...input}),ctx,
+        async()=>assert.fail('no generic stop'),()=>live,()=>{},{outcome:()=>undefined,release:()=>assert.fail('no idle cleanup'),
+            forceTarget:id=>id===grant.executionId?attempt:undefined,forceNext:async current=>{
+                assert.ok(current());stops++;await q.finish(grant,'stopped',grant.executionId);
+            }});
+    const grant=(await remoteQueueOperation(q,{op:'submit',queueId,submissionId,prompt:'A',draftRevision:1},c,async()=>{},()=>'',()=>{})).dispatch!;
+    await q.write(grant,()=>({runId:grant.executionId}));await q.submit('tail','B');
+    const key=async(ctx=c)=>(await apply({op:'read'},ctx)).snapshot!.items[0].forceId;
+    const forceId=await key();assert.match(forceId!,/^[a-f0-9]{64}$/);
+    const force={op:'forceNext' as const,queueId,queueVersion:q.version,itemId:grant.itemId,itemRevision:grant.revision,forceId};
+    for(const patch of [{forceId:undefined},{forceId:grant.executionId},{runId:grant.executionId},{op:'stopItem'},{reviewId:grant.executionId},{prompt:''},{itemRevision:0}]){
+        assert.throws(()=>parseRemoteQueueInput({...force,...patch}),/INVALID_REQUEST/);
+    }
+    const other={...c,binding:'c'.repeat(64)};
+    assert.equal(await key(other),undefined);await assert.rejects(apply(force,other),/NOT_FOUND/);
+    allowed=false;assert.equal(await key(),undefined);await assert.rejects(apply(force),/STALE_TARGET/);allowed=true;
+    live='later';assert.equal(await key(),undefined);await assert.rejects(apply(force),/STALE_TARGET/);live='';
+    attempt='retry';assert.notEqual(await key(),forceId);await assert.rejects(apply(force),/STALE_TARGET/);
+    await q.pause('manual');await assert.rejects(apply(force),/QUEUE_CONFLICT/);assert.equal(stops,0);
+    await apply({...force,queueVersion:q.version,forceId:await key()});assert.equal(stops,1);
+    assert.deepEqual(q.snapshot().items.map(i=>i.state),['cancelled','waiting']);assert.equal(q.snapshot().pausedReason,'manual');
+    await assert.rejects(apply(force));assert.equal(stops,1);assert.equal(await q.claim(),undefined);
+});
+
 /** A stranded logical item is not permission to kill the next CLI run, discard unknown results or replay work. */
 test('idle stop binds queue, item, revision, owner and live execution and holds all successors',async t=>{
     const root=await mkdtemp(join(tmpdir(),'idle-stop-'));

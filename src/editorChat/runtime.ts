@@ -219,7 +219,7 @@ export class EditorChatRuntime {
             if (this.queueTurn !== grant || !this.queueReady(false) || this.composerRunId || this.background.size) return undefined;
             if (!this.turnFinished || (!this.flowPaused && this.service.hasActiveWorkflow() && !this.service.isWorkflowCompleted())) return 'unknown';
             return this.queueEvidence ?? 'unknown';
-        },settled:grant => {
+        },recovery:()=>this.recovery,forceTarget:grant=>this.forceTarget(grant),forceNext:grant=>this.cancel(true,undefined,grant),settled:grant => {
             if (this.queueTurn === grant) this.queueTurn = undefined;
         },predecessor:()=>this.remoteCommand ? this.legacyTurn : undefined,ready:own=>this.queueReady(own),stopping:()=>!!this.cancelling,
         send:(g,text,attachments,observe)=>this.submitOwned(text,attachments,false,undefined,undefined,undefined,observe,g),
@@ -273,8 +273,15 @@ export class EditorChatRuntime {
             notify: state => {
                 this.post({type:'request/recovery',state});
                 const grant=this.queueTurn;
+                // A relay failure may precede the CLI result. Until then the live run still owns
+                // its queue slot and must be stoppable. Only settle a retry that failed between turns.
                 if(grant && (state.state==='exhausted'||state.state==='non_retryable') && state.turnId===this.recoveryIdentity?.turnId){
-                    this.queueEvent(async()=>{await this.taskQueue.finish(grant,'failed');});
+                    this.queueEvent(async()=>{
+                        if(this.busy || this.cancelling || this.settlingQueue || this.queueTurn!==grant ||
+                            !this.recovery.failedAttempt(grant.executionId) || this.taskQueue.execution!==grant)return;
+                        await this.taskQueue.finish(grant,'failed');
+                        if(this.queueTurn===grant)this.queueTurn=undefined;
+                    });
                 }
             },
             recover: async (context, signal) => {
@@ -292,7 +299,10 @@ export class EditorChatRuntime {
                     this.queueEvidence=undefined;
                     const turn = this.replyTurn = Symbol('editor recovery');
                     if (this.queueTurn) this.taskQueue.trackAssistant(this.queueTurn, pendingReply,turn);
-                    await this.adapter!.sendUserMessage(context.deliveryState === 'not_sent' ? context.originalPrompt : 'Continue the interrupted request using existing tool results. Do not repeat completed operations.',undefined,turn);
+                    if (this.recovery.isManualAttempt(context)) this.relay.compactionFailures.reset(this.data.cliSessionId ?? this.data.conversationId);
+                    const retryText=context.deliveryState==='not_sent' || (this.recovery.isManualAttempt(context) && context.originalPrompt.trim()==='/compact')
+                        ? context.originalPrompt : 'Continue the interrupted request using existing tool results. Do not repeat completed operations.';
+                    await this.adapter!.sendUserMessage(retryText,undefined,turn);
                 } catch (error) {
                     if (!this.closed && this.assistant === pendingReply) {
                         this.turnFailed = true; this.busy = false; this.data.lastRunState = 'interrupted'; pendingReply.pending = false;
@@ -309,6 +319,7 @@ export class EditorChatRuntime {
                 const id = outcome.context.requestId, identity = this.requestIdentities.get(id);
                 this.requestIdentities.delete(id);
                 if (!identity || !this.recovery.stopAutomaticRetry(identity, { stage: 'compaction', code: 'dedicated_compaction_failed', status: outcome.upstreamStatus })) return;
+                this.compacting = false;
                 this.turnFailed = true; this.flowPaused = true; this.continuation.cancel('compaction_failed');
                 this.post({ type: 'compaction/failed', sessionId: this.data.cliSessionId ?? '', error: 'Dedicated compaction model failed; automatic retry is disabled.' }); return;
             }
@@ -319,7 +330,7 @@ export class EditorChatRuntime {
             if (this.closed) throw new Error('Editor closed');
             if (bridge === 'llsccaiBrowser') {
                 // Force new pages so another conversation's current page is not silently adopted.
-                return this.browser.execute(name as any, name === 'browser_open' ? { ...args, forceNew: true } : args);
+                return this.browser.execute(name as any, name === 'browser_open' ? { ...args, forceNew: true } : args, signal);
             }
             if (bridge === 'llsccaiHttp') return this.httpTools.execute(name, args, signal);
             if (bridge === 'llsccaiVscode') return this.diagnostics.execute(name as any, args);
@@ -327,11 +338,16 @@ export class EditorChatRuntime {
             if (bridge === 'llsccaiImage') {
                 const service = getImageService(); if (!service || !requestId) throw new Error('IMAGE_CONFIG_REQUIRED');
                 const generation = this.generation; const sessionId = this.data.cliSessionId;
-                return service.execute(await this.imageTaskScope(), name, args, requestId, () => !this.closed && generation === this.generation && sessionId === this.data.cliSessionId);
+                return service.execute(await this.imageTaskScope(), name, args, requestId, () => !signal?.aborted && !this.closed && generation === this.generation && sessionId === this.data.cliSessionId);
             }
             throw new Error('Unknown editor bridge');
         };
-        this.relay.onIdle = () => { this.queueEvent(async () => { await this.finishTurn(); }); };
+        this.relay.onIdle = () => {
+            const generation = this.generation;
+            this.queueEvent(async () => {
+                if (generation === this.generation && this.relay.active && !this.cancelling) await this.finishTurn();
+            });
+        };
         this.service.onDidChange(snapshot => {
             this.post({ type: 'taskFlow/status', snapshot });
             notifyRemoteChange();
@@ -759,6 +775,14 @@ export class EditorChatRuntime {
     }
     /** Return input from this conversation's active composer turn only. */
     public remoteComposerInput(): string { return this.remoteRunID() ? this.composerInput : ''; }
+    /** A recovery/continuation can retain its dispatch after the composer goes idle. Never adopt a different CLI. */
+    private forceTarget(grant:Dispatch):string|undefined {
+        const owner=this.recoveryIdentity;
+        if (this.queueTurn!==grant || this.taskQueue.execution!==grant || !owner || !this.adapter || !this.cli?.isRunning()
+            || this.closed || this.busy || this.remotePreparing() || this.settlingQueue || this.initialization || this.remoteCommand
+            || this.wakeupQueue.length || this.remoteWaitingApproval() || isCliUpdateInProgress()) return;
+        return JSON.stringify([this.generation,owner.turnId,owner.generation,owner.cycle]);
+    }
     /** Reuse the local stop flow after checking the exact run and binding. */
     public async stopRemote(stillCurrent: () => boolean): Promise<void> {
         if (!stillCurrent()) throw new Error('STALE_TARGET');
@@ -861,7 +885,8 @@ export class EditorChatRuntime {
             if (!current()) return;
         }
         this.requestIdentities.clear();
-        this.recoveryIdentity = this.recovery.beginTurn({ turnId: randomUUID(), sessionId: this.data.cliSessionId ?? '', cliInstanceId: String(this.generation), route: 'normal', originalPrompt: prompt, deliveryState: 'unknown' });
+        this.recoveryIdentity = this.recovery.beginTurn({ turnId: randomUUID(), sessionId: this.data.cliSessionId ?? '', cliInstanceId: String(this.generation), route: 'normal', originalPrompt: prompt, deliveryState: 'unknown' },
+            (grant ?? (continuation ? this.taskQueue?.execution : undefined))?.executionId);
         if (!grant && !continuation && !imageResult && !remoteCommandId) this.notificationRuns.begin(this.remoteTarget());
         this.busy = true; this.turnFinished = false; this.turnFailed = false; this.relay.active = true;
         const requestGeneration = this.generation, requestSessionId = this.data.cliSessionId;
@@ -1010,6 +1035,11 @@ export class EditorChatRuntime {
             }
         }
         if ((event.type === 'done' || event.type === 'segments') && event.turnFinished) {
+            // Some failed compactions end with the CLI result but no compact/status end frame.
+            if (this.compacting) {
+                this.compacting=false;
+                this.post({type:'compaction/failed',sessionId:this.data.cliSessionId ?? '',error:'CLI turn ended without a compaction result.'});
+            }
             const status=cliOutcome(event.turnResult);
             this.turnFinished=true;this.turnFailed ||= status==='failed';
             this.queueEvidence=this.turnFailed?'failed':status;
@@ -1111,9 +1141,10 @@ export class EditorChatRuntime {
         for (const pending of this.wakeupQueue.splice(0)) pending.discard();
     }
     /** Invalidate admitted sends immediately. Only a confirmed live stop with saved history releases successors. */
-    public cancel(reportCancellation = false, history?: {leaving:boolean}): Promise<void> {
+    public cancel(reportCancellation = false, history?: {leaving:boolean}, stranded?:Dispatch): Promise<void> {
+        if (stranded && (!reportCancellation || history || !this.forceTarget(stranded))) return Promise.reject(Error('STALE_TARGET'));
         if (this.cancelling) return this.cancelling;
-        const live = reportCancellation && !!this.remoteRunID();
+        const live = reportCancellation && (!!this.remoteRunID() || !!stranded);
         const stopped = this.queueTurn, predecessor = this.legacyTurn;
         // Restarts, history changes and pre-write aborts do not imply a confirmed live cancellation.
         const queueStop = live ? undefined : history ? this.taskQueue?.holdForSwitch(history.leaving) : this.taskQueue?.stop();
@@ -1466,7 +1497,18 @@ export class EditorChatRuntime {
             return `${selection.providerId}/${selection.modelId}`;
         };
         switch (m.type) {
-            case 'request/retry': if (m.identity) this.recovery.retryManually(m.identity); return;
+            case 'request/retry': {
+                const busy=this.busy || this.compacting || this.remotePreparing() || this.settlingQueue || this.taskQueue?.execution ||
+                    this.background.size || this.remoteWaitingApproval() || this.relay.inFlight;
+                if (!busy && m.identity && m.identity.sessionId===(this.data.cliSessionId ?? '') && this.recovery.retryManually(m.identity)) return;
+                const snapshot=this.recovery.getSnapshot();
+                if(snapshot){
+                    const {originalPrompt:_prompt,lastFailure:_failure,...state}=snapshot;
+                    this.post({type:'request/recovery',state});
+                }else this.post({type:'request/recovery',state:null});
+                this.post({type:'toast',level:'warn',text:busy?'上一轮仍在处理，请等待结束或先停止任务。本次未重试。':'重试目标已变化，本次未发送。'});
+                return;
+            }
             case 'webview/ready': await this.ready(); return;
             case 'user/send': await this.send(String(m.text ?? ''), m.attachments); return;
             case 'editorSession/draft': this.updateDraft(m.text, m.attachments); return;

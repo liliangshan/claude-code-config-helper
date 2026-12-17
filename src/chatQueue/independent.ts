@@ -15,6 +15,7 @@ import type { CliWriteObserver } from '../chat/cli/types';
 import { QueueLink } from './link';
 import { captureHistory, historyPage, readQueueResult, replyQueueResult } from './historyHost';
 import { readRemoteResults } from './remoteResults';
+import { readDesktopQueue } from './legacyLock';
 
 interface Hooks {
     runtime:RemoteRuntime;
@@ -27,6 +28,9 @@ interface Hooks {
     predecessor?():import('./queue').LegacyTurn|undefined;
     /** Only the runtime holding this exact grant can attest to an idle dispatch. */
     idleOutcome(grant:Dispatch):Outcome|undefined;
+    recovery?():import('../chatRuntime/requestRecovery').RequestRecoveryController;
+    forceTarget?(grant:Dispatch):string|undefined;
+    forceNext?(grant:Dispatch):Promise<void>;
     /** Forget only the original logical dispatch after its durable stop. */
     settled(grant:Dispatch):void;
     ready(ownWrite:boolean):boolean;
@@ -73,6 +77,7 @@ export class IndependentQueue {
                 admissionBlocked:()=>this.fenced>0,
                 stopping:this.hooks.stopping,
                 canReview:()=>!this.active && !this.atWrite,
+                recovery:this.hooks.recovery,
                 predecessor:this.hooks.predecessor, changed:()=>{if(this.current(s)){this.publish(s);this.wake();}},
                 desktopBinding:this.hooks.desktopBinding,
                 captureHistory:()=>captureHistory(this.hooks.runtime.data.cwd, this.hooks.historyArea()),
@@ -87,6 +92,12 @@ export class IndependentQueue {
         return {
             outcome:(id:string)=>a && a===this.active && a.slot===s && a.invoked && a.grant.executionId===id && this.current(s)
                 ? this.hooks.idleOutcome(a.grant) : undefined,
+            forceTarget:(id:string)=>a && a===this.active && a.slot===s && a.invoked && a.grant.executionId===id
+                && !this.atWrite && !this.fenced && this.current(s) && this.hooks.forceNext ? this.hooks.forceTarget?.(a.grant) : undefined,
+            forceNext:async (current:()=>boolean)=>{
+                if(!a || !this.hooks.forceNext || !current())throw Error('STALE_TARGET');
+                await this.hooks.forceNext(a.grant);
+            },
             release:()=>{ if(a && this.active===a){this.active=undefined;this.hooks.settled(a.grant);} }
         };
     }
@@ -159,7 +170,15 @@ export class IndependentQueue {
             if(record.duplicate){receipt();return;}
         }
         try{
-            const s=await this.open();if(this.fenced||!live()||!this.current(s)||(m.type!=='queue/read'&&m.queueId!==s.key))throw Error('原会话已改变，草稿已保留。');
+            const location=m.type==='queue/read' && view!=='*' ? this.hooks.location() : undefined;
+            const s=location
+                ? await readDesktopQueue(()=>this.open(),()=>{
+                    const next=this.hooks.location();
+                    return live() && !this.closed && !this.fenced && epoch===this.generation && !this.slot && !this.active
+                        && !!next && next.root===location.root && queueKey(next.id)===queueKey(location.id);
+                })
+                : await this.open();
+            if(this.fenced||!live()||!this.current(s)||(m.type!=='queue/read'&&m.queueId!==s.key))throw Error('原会话已改变，草稿已保留。');
             if(m.type==='queue/submit'){
                 const entry=record!.entry,directOnly=entry.direct;
                 admitted=true;

@@ -538,6 +538,143 @@ for (const result of ['success','unknown','cancel'] as const) test(`history chec
     } finally { save.mock.restore(); }
 });
 
+for(const action of ['forceNext','resume','stop','remove','paused'] as const)test(`parallel compaction failure: ${action} ends only the matching retry`,async t=>{
+    const {create}=await independentFixture(t), x=await create(randomUUID());
+    const registry=require('../../remoteWorkspace/registry') as typeof import('../../remoteWorkspace/registry');
+    const binding='b'.repeat(64);t.after(registry.registerQueueDirectoryOwner(r=>r===x.r ? binding : undefined));
+    const ctx:import('../../chatQueue/remote').RemoteQueueContext={account:'a'.repeat(64),binding,editor:'phone',current:()=>true,
+        unified:true,forceAllowed:()=>true,desktopSecrets:async()=>[],liveGrant:()=>true,trackEdit(){},endEdit(){},runAfterReply:fn=>fn()};
+    const read=async()=> (await x.r.receiveRemoteQueue({op:'read'},ctx)).snapshot!;
+    await x.send('first','A');await x.send('second','B');
+    await x.owned.onEvent({type:'compact/status',status:'compacting'});
+    const id=randomUUID();x.owned.relay.onRequest(id);
+    x.owned.relay.onOutcome({context:{requestId:id,compactCommandTriggered:true},retryable:false,status:'error'});
+    await x.owned.events;
+    const live=await read();assert.ok(live.runId && live.canStop);
+    if(action==='stop'){
+        assert.equal(live.items[0].state,'running','relay failure must not retire the live CLI');
+        await x.r.receiveRemoteQueue({op:'stop',queueId:live.queueId,queueVersion:live.version,runId:live.runId},ctx);
+    }else{
+        if(action==='paused')await x.r.receiveRemoteQueue({op:'pause',queueId:live.queueId,queueVersion:live.version},ctx);
+        await x.owned.onEvent({type:'done',turnFinished:true,turnResult:{isError:true}});await x.owned.events;
+        const s=await read(), row=s.items.find(i=>i.state==='failed')!;
+        assert.ok(row && !s.runId && s.paused===(action==='paused'?'manual':'failed'));assert.equal(x.writes.length,1);
+        if(action==='forceNext' || action==='paused'){
+            assert.ok(row.forceId);await x.r.receiveRemoteQueue({op:'forceNext',queueId:s.queueId,queueVersion:s.version,itemId:row.itemId,itemRevision:row.revision,forceId:row.forceId},ctx);
+        }else if(action==='remove'){
+            await x.r.receiveRemoteQueue({op:'remove',queueId:s.queueId,itemId:row.itemId,itemRevision:row.revision},ctx);
+        }else await x.r.receiveRemoteQueue({op:'resume',queueId:s.queueId,queueVersion:s.version},ctx);
+        if(action==='remove' || action==='paused'){
+            const held=await read();assert.equal(held.paused,action==='paused'?'manual':'failed');
+            assert.equal(x.owned.recovery.hasPendingRecovery(),false);assert.equal(x.writes.length,1);
+            assert.equal(held.items.some(i=>i.itemId===row.itemId),action==='paused');
+            await x.r.receiveRemoteQueue({op:'resume',queueId:s.queueId,queueVersion:held.version},ctx);
+        }
+    }
+    assert.equal(x.owned.compacting,false);assert.equal(x.owned.recovery.hasPendingRecovery(),false);
+    await until(()=>x.writes.length===2);assert.deepEqual(x.writes,['A','B']);await x.finish();
+});
+
+/** Between two attempts a real process may still own the written task, despite no visible composer run. */
+test('parallel forceNext waits for exit and releases exactly the original task',async t=>{
+    const {create}=await independentFixture(t),x=await create(randomUUID()),other=await create(randomUUID());
+    const registry=require('../../remoteWorkspace/registry') as typeof import('../../remoteWorkspace/registry');
+    const binding='b'.repeat(64);t.after(registry.registerQueueDirectoryOwner(r=>r===x.r ? binding : undefined));
+    const ctx:import('../../chatQueue/remote').RemoteQueueContext={account:'a'.repeat(64),binding,editor:'phone',current:()=>true,
+        unified:true,forceAllowed:()=>true,desktopSecrets:async()=>[],liveGrant:()=>true,trackEdit(){},endEdit(){},runAfterReply:fn=>fn()};
+    await x.send('first','A');await x.send('second','B');await other.send('other','C');
+    const peer=other.r.remoteRunID();let count=0,release!:()=>void,entered!:()=>void;
+    const ready=new Promise<void>(resolve=>{entered=resolve;}),exit=new Promise<void>(resolve=>{release=resolve;});
+    x.owned.cli={isRunning:()=>true,stop:async()=>{count++;entered();await exit;},dispose(){}};
+    const read=async()=> (await x.r.receiveRemoteQueue({op:'read'},ctx)).snapshot!;
+    assert.equal((await read()).items[0].forceId,undefined);
+    x.owned.busy=false;x.owned.post({type:'chat/running',running:false});
+    x.owned.continuationTimer=setTimeout(()=>assert.fail('continuation not cancelled'),10000);
+    const view=await read(), row=view.items[0];assert.ok(row.forceId && !row.canStopItem && !view.runId);
+    const req={op:'forceNext' as const,queueId:view.queueId,queueVersion:view.version,itemId:row.itemId,itemRevision:row.revision,forceId:row.forceId};
+    const work=x.r.receiveRemoteQueue(req,ctx);await Promise.race([ready,work.then(()=>assert.fail('no exit wait'))]);
+    assert.equal(x.owned.continuationTimer,undefined);assert.deepEqual(x.writes,['A']);
+    await assert.rejects(x.r.receiveRemoteQueue(req,ctx));release();await work;await until(()=>x.writes.length===2);
+    await assert.rejects(x.r.receiveRemoteQueue(req,ctx));assert.equal(count,1);assert.equal(other.r.remoteRunID(),peer);
+    assert.deepEqual(x.writes,['A','B']);assert.equal(x.v.state().paused,null);await x.finish();await other.finish();
+});
+
+/** A disconnected tool may still be waiting on the VS Code host when its CLI has already exited. */
+for (const source of ['local','mobile'] as const)
+for (const when of ['during','after'] as const) test(`post-stop ${source} ${when}: a blocked browser call cannot retain the next phone submission`,{timeout:12000},async t=>{
+    const {create}=await independentFixture(t), x=await create(randomUUID());
+    const relay=x.owned.relay as import('../relay').EditorRelay;
+    const old=writeBarrier(), current=writeBarrier(), exit=writeBarrier();
+    const ctx:import('../../chatQueue/remote').RemoteQueueContext={account:'a'.repeat(64),binding:'b'.repeat(64),editor:'phone',current:()=>true,
+        unified:true,forceAllowed:()=>true,desktopSecrets:async()=>[],liveGrant:()=>true,trackEdit(){},endEdit(){},runAfterReply:fn=>fn()};
+    const {registerQueueAuthority}=require('../../chatQueue/link') as typeof import('../../chatQueue/link');
+    t.after(registerQueueAuthority({allowed:(runtime,binding)=>runtime===x.r && binding===ctx.binding,confirm:async()=>{},flush(){}}));
+    const queueId=x.v.state().queueId;
+    const submit=(submissionId:string,prompt:string)=>x.r.receiveRemoteQueue({op:'submit',submissionId,prompt,queueId,draftRevision:1},ctx);
+    const read=async()=> (await x.r.receiveRemoteQueue({op:'read'},ctx)).snapshot!;
+    let toolCalls=0, stops=0;
+    const signals:AbortSignal[]=[];
+    await relay.start();relay.configure(x.r.data.settings);
+    t.mock.method(x.owned.browser,'execute',async(_name:string,_args:unknown,signal:AbortSignal)=>{
+        signals.push(signal);
+        await (++toolCalls===1?old:current).hold();
+        return {content:[]};
+    });
+    const tool=()=>fetch(relay.url+'/tools',{method:'POST',headers:{connection:'close'},body:JSON.stringify({bridge:'llsccaiBrowser',name:'browser_open',arguments:{url:'https://fixture.invalid'}})})
+        .then(response=>response.status,()=>0);
+    try {
+        await submit(randomUUID(),'A');await until(()=>x.v.state().items[0]?.state==='running' && !x.owned.sendInProgress);
+        x.owned.cli={isRunning:()=>true,stop:async()=>{stops++;await exit.hold();},dispose(){}};
+        const first=await read();assert.ok(first.runId);
+        const disconnected=tool();await old.entered;assert.equal(relay.inFlight,1);
+        const stop=source==='mobile' ? x.r.receiveRemoteQueue({op:'stop',queueId,queueVersion:first.version,runId:first.runId},ctx)
+            : x.r.receive({type:'user/cancel',queueItemId:x.owned.taskQueue.execution.itemId},'left:fixture');
+        await exit.entered;
+        const id=randomUUID();
+        if(when==='during')await submit(id,'B');
+        assert.equal(x.writes.length,1);exit.release();await stop;await disconnected;
+        if(when==='after')await submit(id,'B');
+        const view=await read();
+        assert.equal(relay.inFlight,0,'a revoked browser request must not hold the writer');
+        assert.equal(signals[0]?.aborted,true);assert.equal(view.paused,null);
+        await until(()=>x.writes.length===2 && x.v.state().items[0]?.state==='running' && !x.owned.sendInProgress);
+        const next=await read(), second=x.r.remoteRunID();
+        assert.ok(second && second!==first.runId);assert.equal(next.runId,second);assert.equal(next.waitingCount,0);
+        t.diagnostic(`post-stop source=${source} timing=${when} pending=${relay.inFlight} waiting=${next.waitingCount} paused=${next.paused??'no'} live=${!!next.runId} writes=${x.writes.length}`);
+        await submit(id,'B');assert.deepEqual(x.writes,['A','B']);assert.equal(stops,1);
+        // The old handler returns while the next turn still has its own live request.
+        relay.configure(x.r.data.settings);const waiting=tool();await current.entered;
+        await x.finish();assert.equal(x.r.remoteRunID(),second);
+        old.release();await new Promise<void>(resolve=>setImmediate(resolve));await x.owned.events;
+        assert.equal(relay.inFlight,1);assert.equal(signals[1]?.aborted,false);assert.equal(x.r.remoteRunID(),second);
+        current.release();assert.equal(await waiting,200);await until(()=>x.v.state().items.length===0);
+        assert.equal(relay.inFlight,0);assert.equal(x.writes.length,2);
+    } finally {exit.release();old.release();current.release();}
+});
+
+/** A persisted pre-fix wait is not a new submission. Reopen must require a deliberate resume. */
+for (const hold of ['untracked','restarted'] as const) test(`post-stop recover ${hold}: resume the saved phone item exactly once`,async t=>{
+    const {create}=await independentFixture(t), id=randomUUID(), x=await create(id);
+    const ctx:import('../../chatQueue/remote').RemoteQueueContext={account:'a'.repeat(64),binding:'b'.repeat(64),editor:'phone',current:()=>true,
+        unified:true,forceAllowed:()=>true,liveGrant:()=>true,trackEdit(){},endEdit(){},runAfterReply:fn=>fn()};
+    const {registerQueueAuthority}=require('../../chatQueue/link') as typeof import('../../chatQueue/link');
+    t.after(registerQueueAuthority({allowed:(r,b)=>r.data.conversationId===id && b===ctx.binding,confirm:async()=>{},flush(){}}));
+    const queueId=x.v.state().queueId, submissionId=randomUUID();
+    const pending=t.mock.getter(x.owned.relay,'inFlight',()=>1); // the old CLI's residual occupancy
+    const saved=await x.r.receiveRemoteQueue({op:'submit',queueId,submissionId,draftRevision:1,prompt:'fixture'},ctx);
+    assert.equal(x.v.state().paused,'untracked');assert.equal(x.writes.length,0);
+    if(hold==='restarted') await x.r.receiveRemoteQueue({op:'resume',queueId,queueVersion:x.v.state().version},ctx);
+    pending.mock.restore();await x.release();
+    const y=await create(id), s=(await y.r.receiveRemoteQueue({op:'read'},ctx)).snapshot!;
+    assert.equal(s.paused,hold);assert.equal(s.waitingCount,1);assert.equal(s.canControl,true);
+    assert.equal(s.items[0].itemId,saved.receipt!.itemId);assert.equal(s.items[0].forceId,undefined);
+    assert.equal(x.writes.length+y.writes.length,0);
+    await y.r.receiveRemoteQueue({op:'resume',queueId,queueVersion:s.version},ctx);
+    await until(()=>y.writes.length===1 && y.v.state().items[0]?.state==='running');
+    assert.equal(y.v.state().items[0]?.itemId,saved.receipt!.itemId);
+    await y.finish();assert.equal(y.v.state().items.length,0);assert.equal(y.writes.length,1);
+});
+
 /** A real local click and a versioned mobile stop must wait for exit, then write each successor just once. */
 for (const source of ['local','mobile'] as const) test(`parallel ${source}: stop current continues FIFO without a resume`,async t=>{
     const {create}=await independentFixture(t),x=await create(randomUUID()),other=await create(randomUUID());

@@ -42,6 +42,20 @@ async function fixture(t:TestContext) {
     return {cwd,id,data,store,manager,lock,panel,owners,errors,dispose:()=>disposePanel(),entries:(manager as any).active as Map<string,any>};
 }
 
+/** A stale lock is not a second session. Reading the list never unlinks it; admission revalidates it. */
+for (const mode of ['restore','open'] as const) test(`reboot lock: ${mode} reopens the original editor, not a replacement UUID`,async t=>{
+    const probe=require('../../sharedFiles/lockHost') as typeof import('../../sharedFiles/lockHost');
+    const earlier={scope:'a'.repeat(64),host:'b'.repeat(32),boot:'c'.repeat(32)};
+    const boot=t.mock.method(probe,'lockHost',async()=>earlier);
+    const f=await fixture(t);await f.store.acquire();const saved=await fs.readFile(f.lock);await f.store.release();
+    await fs.writeFile(f.lock,saved);boot.mock.mockImplementation(async()=>({...earlier,boot:'d'.repeat(32),scope:'e'.repeat(64)}));
+    assert.equal((await EditorConversationStore.list(f.cwd))[0].occupied,false);assert.ok((await fs.readFile(f.lock)).equals(saved));
+    if(mode==='restore')await f.manager.restore(f.panel(),{cwd:f.cwd,editorConversationId:f.id});
+    else await f.manager.open();
+    assert.equal(f.owners.length,1);assert.equal(f.owners[0].data.conversationId,f.id);
+    assert.ok(!(await fs.readFile(f.lock)).equals(saved));assert.equal((await EditorConversationStore.list(f.cwd))[0].occupied,true);
+});
+
 /** An actual close failure consumes the slot until the SAME runtime can confirm stop and release. */
 for (const stage of ['stop','release'] as const) test(`R07 manager retries owned ${stage} on admission; no second CLI before release`,async t=>{
     const f=await fixture(t);await f.manager.open(); const rt=f.owners[0],entry=f.entries.get(f.id);

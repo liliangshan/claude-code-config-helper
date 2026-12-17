@@ -13,6 +13,7 @@ import { receiveMainDraft, receiveMainQueue, beginMainResend, beginQueueSwitch, 
 import { needsReview, resendTarget, type ResendStatus } from './resendStage';
 import type { QueueRequest } from '../chatQueue/protocol';
 import { requestRecoveryController, postRecoveryState } from './selfHealing';
+import { mainLease, queuePermissionPending } from '../chatQueue/mainAdmission';
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { randomUUID } from 'node:crypto';
@@ -310,9 +311,16 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
         await showChatToast('warn', 'CLI 更新中，请等待会话重启完成。'); return;
     }
     switch (message.type) {
-        case 'request/retry':
-            if (message.identity && typeof message.identity === 'object') requestRecoveryController.retryManually(message.identity);
+        case 'request/retry': {
+            // Never rotate the recovery identity while the queue still owns the old physical turn.
+            const busy = mainComposerRunID() || mainLease() || queuePermissionPending() ||
+                getTokenBudgetServiceRef()?.isCompactionInFlight(routes.normal.sessionId);
+            if (!busy && message.identity?.sessionId && message.identity.sessionId===routes.normal.sessionId &&
+                requestRecoveryController.retryManually(message.identity)) return;
+            await postRecoveryState();
+            await showChatToast('warn',busy ? '上一轮仍在处理，请等待结束或先停止任务。本次未重试。' : '重试目标已变化或会话尚未就绪，本次未发送。');
             return;
+        }
         case 'webview/ready':
             await ensureSidebarHistoryRestored();
             await postChatUiLanguage();

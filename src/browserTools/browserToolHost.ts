@@ -11,7 +11,7 @@ import { LM_BROWSER_TOOLS, isBrowserToolName, type BrowserToolName } from './too
 /** 执行浏览器工具的统一接口（真实宿主与 HTTP 转发宿主都实现）。 */
 export interface BrowserToolExecutor {
     /** 执行一个浏览器工具并返回 MCP 结果。 */
-    execute(name: BrowserToolName, args?: Record<string, unknown>): Promise<BrowserToolResult>;
+    execute(name: BrowserToolName, args?: Record<string, unknown>, signal?: AbortSignal): Promise<BrowserToolResult>;
 }
 
 const VS_CODE_DESKTOP_UI_KIND = 1;
@@ -53,6 +53,8 @@ export interface BrowserToolResult {
 export interface DisposableToken {
     /** 传给 invokeTool 的 token。 */
     token: unknown;
+    /** Cancel a still-running VS Code invocation before its final disposal. */
+    cancel?(): void;
     /** 释放底层资源。 */
     dispose(): void;
 }
@@ -125,7 +127,7 @@ export class BrowserToolHost implements BrowserToolExecutor {
     }
 
     /** 按浏览器工具名分派到底层 VS Code 内置 LM 浏览器工具。 */
-    public async execute(name: BrowserToolName, args: Record<string, unknown> = {}): Promise<BrowserToolResult> {
+    public async execute(name: BrowserToolName, args: Record<string, unknown> = {}, signal?: AbortSignal): Promise<BrowserToolResult> {
         if (!isBrowserToolName(name)) {
             return this.error(`Unknown tool: ${String(name)}`);
         }
@@ -136,32 +138,33 @@ export class BrowserToolHost implements BrowserToolExecutor {
             return this.error('vscode.lm.invokeTool is unavailable. Update VS Code to 1.110+ and enable workbench.browser.enableChatTools.');
         }
         try {
-            return await this.dispatch(name, args);
+            signal?.throwIfAborted();
+            return await this.dispatch(name, args, signal);
         } catch (err) {
             return this.error(describeInvokeFailure(err instanceof Error ? err.message : String(err)));
         } finally {
             // browser_open 自身已在 runOpen 内处理恢复，且此刻页面刚导航完，交由下次调用搭车更稳。
-            if (name !== 'browser_open') {
-                await this.safeCapture();
+            if (name !== 'browser_open' && !signal?.aborted) {
+                await this.safeCapture(signal);
             }
         }
     }
 
     /** 按工具名分派到对应的执行方法。 */
-    private async dispatch(name: BrowserToolName, args: Record<string, unknown>): Promise<BrowserToolResult> {
+    private async dispatch(name: BrowserToolName, args: Record<string, unknown>, signal?: AbortSignal): Promise<BrowserToolResult> {
         switch (name) {
             case 'browser_open':
-                return await this.runOpen(args);
+                return this.runOpen(args, signal);
             case 'browser_navigate':
-                return await this.runNavigate(args);
+                return this.runNavigate(args, signal);
             case 'browser_get_content':
-                return await this.runReadPage();
+                return this.runReadPage(signal);
             case 'browser_console':
-                return await this.runConsole();
+                return this.runConsole(signal);
             case 'browser_screenshot':
-                return await this.runScreenshot();
+                return this.runScreenshot(signal);
             case 'browser_eval':
-                return await this.runEval(args);
+                return this.runEval(args, signal);
         }
     }
 
@@ -178,7 +181,7 @@ export class BrowserToolHost implements BrowserToolExecutor {
      * @param args 目标 URL 与可选强制新开标志。
      * @returns 打开或复用页面后的工具结果。
      */
-    private async runOpen(args: Record<string, unknown>): Promise<BrowserToolResult> {
+    private async runOpen(args: Record<string, unknown>, signal?: AbortSignal): Promise<BrowserToolResult> {
         const url = typeof args.url === 'string' ? args.url.trim() : '';
         if (!url) {
             return this.error('`url` is required and must be a non-empty string.');
@@ -188,7 +191,8 @@ export class BrowserToolHost implements BrowserToolExecutor {
             input.forceNew = true;
         }
         const generation = ++this.navigationGeneration;
-        const text = await this.invokeText(LM_BROWSER_TOOLS.open, input);
+        const text = await this.invokeText(LM_BROWSER_TOOLS.open, input, signal);
+        signal?.throwIfAborted();
         if (generation !== this.navigationGeneration) return { content: [{ type: 'text', text }] };
         const openedPageId = PAGE_ID_RE.exec(text)?.[1];
         const reusedPageId = openedPageId ? undefined : SIMILAR_PAGE_ID_RE.exec(text)?.[1];
@@ -197,15 +201,16 @@ export class BrowserToolHost implements BrowserToolExecutor {
             this.currentPageId = pageId;
             await this.safeRevealPage(pageId);
         }
+        signal?.throwIfAborted();
         if (!pageId || generation !== this.navigationGeneration) return { content: [{ type: 'text', text }] };
         this.currentOrigin = toOrigin(url);
 
-        const restored = await this.restoreSession(url, pageId, generation);
+        const restored = await this.restoreSession(url, pageId, generation, signal);
         let result = text;
         if (generation === this.navigationGeneration && (restored || reusedPageId)) {
-            result = await this.invokeText(LM_BROWSER_TOOLS.navigate, { pageId, type: 'url', url });
+            result = await this.invokeText(LM_BROWSER_TOOLS.navigate, { pageId, type: 'url', url }, signal);
         }
-        await this.rememberNavigationOrigin(pageId, generation, url);
+        await this.rememberNavigationOrigin(pageId, generation, url, signal);
         return { content: [{ type: 'text', text: result }] };
     }
 
@@ -214,7 +219,7 @@ export class BrowserToolHost implements BrowserToolExecutor {
      * @param args 目标 URL。
      * @returns 导航结果或参数错误。
      */
-    private async runNavigate(args: Record<string, unknown>): Promise<BrowserToolResult> {
+    private async runNavigate(args: Record<string, unknown>, signal?: AbortSignal): Promise<BrowserToolResult> {
         const url = typeof args.url === 'string' ? args.url.trim() : '';
         if (!url) {
             return this.error('`url` is required and must be a non-empty string.');
@@ -226,53 +231,54 @@ export class BrowserToolHost implements BrowserToolExecutor {
         const generation = ++this.navigationGeneration;
         await this.safeRevealPage(pageId);
         if (generation !== this.navigationGeneration || this.currentPageId !== pageId) return this.error('Navigation superseded.');
-        const text = await this.invokeText(LM_BROWSER_TOOLS.navigate, { pageId, type: 'url', url });
-        await this.rememberNavigationOrigin(pageId, generation, url);
+        const text = await this.invokeText(LM_BROWSER_TOOLS.navigate, { pageId, type: 'url', url }, signal);
+        await this.rememberNavigationOrigin(pageId, generation, url, signal);
         return { content: [{ type: 'text', text }] };
     }
 
     /** Bind future exports to the committed top-level origin, only for the still-current navigation. */
-    private async rememberNavigationOrigin(pageId: string, generation: number, requested: string): Promise<void> {
+    private async rememberNavigationOrigin(pageId: string, generation: number, requested: string, signal?: AbortSignal): Promise<void> {
+        signal?.throwIfAborted();
         if (generation !== this.navigationGeneration || pageId !== this.currentPageId) return;
         this.currentOrigin = toOrigin(requested);
         if (!this.sessionStore || !this.currentOrigin) return;
         try {
-            const raw = await this.invokeText(LM_BROWSER_TOOLS.eval, { pageId, code: NAVIGATION_ORIGIN_SCRIPT });
+            const raw = await this.invokeText(LM_BROWSER_TOOLS.eval, { pageId, code: NAVIGATION_ORIGIN_SCRIPT }, signal);
             const origin = parseNavigationOrigin(raw);
-            if (origin && generation === this.navigationGeneration && pageId === this.currentPageId) this.currentOrigin = origin;
+            if (!signal?.aborted && origin && generation === this.navigationGeneration && pageId === this.currentPageId) this.currentOrigin = origin;
         } catch { /* Failed observation keeps the requested origin; never trust page content instead. */ }
     }
 
     /** 显示并读取当前页面；@returns 页面文本快照或未打开页面错误。 */
-    private async runReadPage(): Promise<BrowserToolResult> {
+    private async runReadPage(signal?: AbortSignal): Promise<BrowserToolResult> {
         const pageId = this.requirePageId();
         if (!pageId) {
             return this.error(NO_PAGE_MESSAGE);
         }
         await this.safeRevealPage(pageId);
-        const text = await this.invokeText(LM_BROWSER_TOOLS.read, { pageId });
+        const text = await this.invokeText(LM_BROWSER_TOOLS.read, { pageId }, signal);
         return { content: [{ type: 'text', text }] };
     }
 
     /** 显示当前页面并提取控制台事件；@returns 控制台文本或未打开页面错误。 */
-    private async runConsole(): Promise<BrowserToolResult> {
+    private async runConsole(signal?: AbortSignal): Promise<BrowserToolResult> {
         const pageId = this.requirePageId();
         if (!pageId) {
             return this.error(NO_PAGE_MESSAGE);
         }
         await this.safeRevealPage(pageId);
-        const text = await this.invokeText(LM_BROWSER_TOOLS.read, { pageId });
+        const text = await this.invokeText(LM_BROWSER_TOOLS.read, { pageId }, signal);
         return { content: [{ type: 'text', text: extractRecentEvents(text) }] };
     }
 
     /** 显示当前页面并截图；@returns 图片内容或截图失败说明。 */
-    private async runScreenshot(): Promise<BrowserToolResult> {
+    private async runScreenshot(signal?: AbortSignal): Promise<BrowserToolResult> {
         const pageId = this.requirePageId();
         if (!pageId) {
             return this.error(NO_PAGE_MESSAGE);
         }
         await this.safeRevealPage(pageId);
-        const raw = await this.invoke(LM_BROWSER_TOOLS.screenshot, { pageId });
+        const raw = await this.invoke(LM_BROWSER_TOOLS.screenshot, { pageId }, signal);
         const image = extractImage(raw);
         if (image) {
             return { content: [{ type: 'image', data: image.data, mimeType: image.mimeType }] };
@@ -286,7 +292,7 @@ export class BrowserToolHost implements BrowserToolExecutor {
      * @param args 待执行脚本。
      * @returns 脚本结果或参数错误。
      */
-    private async runEval(args: Record<string, unknown>): Promise<BrowserToolResult> {
+    private async runEval(args: Record<string, unknown>, signal?: AbortSignal): Promise<BrowserToolResult> {
         const code = typeof args.script === 'string' ? args.script.trim() : '';
         if (!code) {
             return this.error('`script` is required and must be a non-empty string.');
@@ -296,7 +302,7 @@ export class BrowserToolHost implements BrowserToolExecutor {
             return this.error(NO_PAGE_MESSAGE);
         }
         await this.safeRevealPage(pageId);
-        const text = await this.invokeText(LM_BROWSER_TOOLS.eval, { pageId, code });
+        const text = await this.invokeText(LM_BROWSER_TOOLS.eval, { pageId, code }, signal);
         return { content: [{ type: 'text', text }] };
     }
 
@@ -323,14 +329,14 @@ export class BrowserToolHost implements BrowserToolExecutor {
      *
      * 返回是否实际注入过；未配置存储、无快照或注入失败均返回 false。
      */
-    private async restoreSession(url: string, pageId: string, generation: number): Promise<boolean> {
+    private async restoreSession(url: string, pageId: string, generation: number, signal?: AbortSignal): Promise<boolean> {
         const origin = toOrigin(url);
         if (!this.sessionStore || !origin || !this.currentPageId) {
             return false;
         }
         try {
             const snapshot = await this.sessionStore.load(origin);
-            if (!snapshot || snapshot.origin !== origin || this.currentPageId !== pageId || this.navigationGeneration !== generation) {
+            if (signal?.aborted || !snapshot || snapshot.origin !== origin || this.currentPageId !== pageId || this.navigationGeneration !== generation) {
                 return false;
             }
             const now = Date.now();
@@ -341,10 +347,10 @@ export class BrowserToolHost implements BrowserToolExecutor {
             await this.invoke(LM_BROWSER_TOOLS.eval, {
                 pageId: this.currentPageId,
                 code: buildImportScript({ ...snapshot, cookies })
-            });
+            }, signal);
             return true;
         } catch (err) {
-            Logger.warn(`浏览器登录态恢复失败：${origin}`, err);
+            if (!signal?.aborted) Logger.warn(`浏览器登录态恢复失败：${origin}`, err);
             return false;
         }
     }
@@ -356,13 +362,13 @@ export class BrowserToolHost implements BrowserToolExecutor {
      * 任一不满足则跳过本次快照（不写入也不清除）。
      * 注意此处不做非空守卫——用户主动登出时空 cookie 即正确状态，须如实覆盖。
      */
-    private async captureSession(): Promise<void> {
+    private async captureSession(signal?: AbortSignal): Promise<void> {
         if (!this.sessionStore || !this.currentPageId) {
             return;
         }
         const pageId = this.currentPageId, generation = this.navigationGeneration;
-        const raw = await this.invokeText(LM_BROWSER_TOOLS.eval, { pageId, code: EXPORT_SCRIPT });
-        if (this.currentPageId !== pageId || generation !== this.navigationGeneration) return;
+        const raw = await this.invokeText(LM_BROWSER_TOOLS.eval, { pageId, code: EXPORT_SCRIPT }, signal);
+        if (signal?.aborted || this.currentPageId !== pageId || generation !== this.navigationGeneration) return;
         const payload = parseExportResult(raw);
         if (!payload) {
             return;
@@ -382,28 +388,34 @@ export class BrowserToolHost implements BrowserToolExecutor {
     }
 
     /** 包裹 captureSession，吞掉全部异常——持久化失败绝不能影响主工具返回值。 */
-    private async safeCapture(): Promise<void> {
+    private async safeCapture(signal?: AbortSignal): Promise<void> {
         if (!this.sessionStore) {
             return;
         }
         try {
-            await this.captureSession();
+            await this.captureSession(signal);
         } catch (err) {
-            Logger.warn('浏览器登录态保存失败，已忽略。', err);
+            if (!signal?.aborted) Logger.warn('浏览器登录态保存失败，已忽略。', err);
         }
     }
 
     /** 调用 LM 工具并把结果内容拼成文本。 */
-    private async invokeText(name: string, input: Record<string, unknown>): Promise<string> {
-        return extractText(await this.invoke(name, input));
+    private async invokeText(name: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
+        return extractText(await this.invoke(name, input, signal));
     }
 
-    /** 调用 LM 工具，返回原始 LanguageModelToolResult。 */
-    private async invoke(name: string, input: Record<string, unknown>): Promise<unknown> {
+    /** Cancel only this invocation and discard stale results even if the host ignores its token. */
+    private async invoke(name: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+        signal?.throwIfAborted();
         const cancellation = this.createCancellation();
+        const cancel = () => cancellation.cancel?.();
+        signal?.addEventListener('abort', cancel, { once: true });
         try {
-            return await this.lm.invokeTool(name, { input, toolInvocationToken: undefined }, cancellation.token);
+            const result = await this.lm.invokeTool(name, { input, toolInvocationToken: undefined }, cancellation.token);
+            signal?.throwIfAborted();
+            return result;
         } finally {
+            signal?.removeEventListener('abort', cancel);
             cancellation.dispose();
         }
     }

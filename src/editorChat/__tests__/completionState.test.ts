@@ -431,7 +431,7 @@ test('background launch metadata cannot release a different call or an unsuccess
 });
 
 /** Completion still waits for actual background work, explicit CLI result and owned relay drain. */
-test('independent completion waits for result, active tasks and relay drain in either event order', async () => {
+test('independent completion waits for result, active tasks and relay drain in either event order', async t => {
     const f = await fixture();
     try {
         await f.feed({ type: 'message_stop' }); assert.equal(f.owned.busy, true);
@@ -439,9 +439,9 @@ test('independent completion waits for result, active tasks and relay drain in e
         assert.equal(f.owned.busy, true); assert.equal(f.queueControls.active, true);
         await f.update('one', { status: 'completed' }); assert.equal(f.owned.busy, true);
         await f.update('two', { description: 'Still working' }); assert.equal(f.owned.busy, true);
-        f.owned.relay.inFlight = 1;
+        const pending = t.mock.getter(f.owned.relay, 'inFlight', () => 1);
         await f.update('two', { status: 'completed' }); assert.equal(f.owned.busy, true);
-        f.owned.relay.inFlight = 0; f.owned.relay.onIdle(); await f.owned.events;
+        pending.mock.restore(); f.owned.relay.onIdle(); await f.owned.events;
         assert.equal(f.owned.busy, false); assert.equal(f.button.textContent, '↑');
         f.begin(); await f.snapshot(['three']); await f.update('three', { status: 'completed' });
         assert.equal(f.owned.busy, true, 'Task completion is not the end of the CLI turn');

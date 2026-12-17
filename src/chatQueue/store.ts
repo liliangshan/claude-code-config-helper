@@ -18,7 +18,7 @@ export class QueueStore {
         const dir = path.join(privateStorage, 'chat-queues');
         this.file = path.join(dir, `${key}.json`);
         this.attachments = new QueueAttachmentStore(path.join(dir, `${key}.attachments`));
-        this.lock = new OwnedFileLock(path.join(dir, `${key}.lock`));
+        this.lock = new OwnedFileLock(path.join(dir, `${key}.lock`), 'chat');
     }
     /** Establish single-writer ownership across extension windows before loading state. */
     public async acquire(): Promise<void> {

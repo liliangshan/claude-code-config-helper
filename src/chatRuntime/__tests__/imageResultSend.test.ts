@@ -11,6 +11,26 @@ const { routes, resetAllRouteBusy } = require('../routeState') as typeof import(
 const { requestRecoveryController, clearHttpExpectation } = require('../selfHealing') as typeof import('../selfHealing');
 const { mainCompactionFailures } = require('../../relay/compactionFailure') as typeof import('../../relay/compactionFailure');
 
+test('a manual retry unlocks only its own failed summary at actual stdin admission',async t=>{
+    const old={...routes.normal},oldMessages=session.chatSessionState.messages,active=session.chatSessionState.activeAssistantMessageId;
+    const sid='manual-compact-test',other='unrelated-compact-test';
+    t.after(()=>{mainCompactionFailures.reset(sid);mainCompactionFailures.reset(other);requestRecoveryController.cancelRecovery('cleanup');clearHttpExpectation('cleanup');resetAllRouteBusy();Object.assign(routes.normal,old);session.chatSessionState.messages=oldMessages;session.chatSessionState.activeAssistantMessageId=active;});
+    const healing=require('../selfHealing') as typeof import('../selfHealing');
+    const controller=requestRecoveryController;
+    let attempts=0,blocked=true;
+    t.mock.method(lifecycle,'ensureChatCliStarted',async()=>{});
+    routes.normal.sessionId=sid;routes.normal.adapter={sendUserMessage:async()=>{attempts++;blocked=mainCompactionFailures.hasFailed(sid);}} as never;
+    session.configureChatSession({getModelLabelForRoute:()=>''});session.chatSessionState.messages=[];
+    healing.configureRecoveryRuntime({recoverCli:async()=>assert.fail('no restart'),submit:messaging.submitRecoveryMessage});
+    const owner=controller.beginTurn({cliInstanceId:'test',sessionId:sid,turnId:'turn',originalPrompt:'fixture',route:'normal',deliveryState:'accepted'});
+    mainCompactionFailures.fail(sid);mainCompactionFailures.fail(other);
+    controller.stopAutomaticRetry(owner,{stage:'compaction',code:'dedicated_compaction_failed'});
+    assert.equal(controller.retryManually({...owner,cycle:4}),false);assert.ok(mainCompactionFailures.hasFailed(sid));
+    assert.ok(controller.retryManually(owner));assert.equal(controller.retryManually(owner),false);
+    const end=Date.now()+2000;while(!attempts && Date.now()<end)await new Promise(resolve=>setTimeout(resolve,5));
+    assert.equal(attempts,1);assert.ok(mainCompactionFailures.hasFailed(other));assert.equal(blocked,false);
+});
+
 test('main image completion creates one normal user-input turn and failed guards never send to another history', async t => {
     const oldMessages = session.chatSessionState.messages, oldActive = session.chatSessionState.activeAssistantMessageId;
     const oldAdapter = routes.normal.adapter, oldSession = routes.normal.sessionId;

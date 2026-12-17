@@ -23,9 +23,10 @@ import { readImageRequest } from '../imageTools/transport';
 import { parseMessagesRequest, InvalidMessagesRequest, writeInvalidMessages } from '../relay/requestValidation';
 import { refreshImageToolsForRequest } from '../imageTools/entry';
 import { readHttpToolRequest } from '../httpTools/transport';
+import { runWhileConnected } from '../mcpKit/httpBridge';
 import type { EditorSettings } from './store';
 import type { CloudAdmission } from '../cloudStorage/types';
-import { authorizedAdapter } from '../cloudStorage/relayAdmission';
+import { authorizedAdapter, hasInlineImage } from '../cloudStorage/relayAdmission';
 
 /** One authenticated network listener belongs to one runtime; closing it never affects the sidebar. */
 export class EditorRelay {
@@ -37,7 +38,10 @@ export class EditorRelay {
     /** Whether the owning CLI capability is usable; idle UI state must not revoke a live CLI. */
     public active = false;
     public sessionId = '';
-    public inFlight = 0;
+    // A slow callback from a stopped CLI must not occupy (or release) its successor's writer.
+    private readonly requests = new Set<AbortController>();
+    /** Only requests still owned by this CLI count towards turn settlement. */
+    public get inFlight(): number { return this.requests.size; }
     public onIdle?: () => void;
     public onRequest?: (id: string) => void;
     public onOutcome?: (outcome: RelayRequestOutcome) => void;
@@ -53,8 +57,9 @@ export class EditorRelay {
     /** Start loopback listener and route only requests carrying its capability URL. */
     public async start(): Promise<void> {
         this.server = http.createServer((req, res) => { void this.handle(req, res).catch(error => {
+            if (res.destroyed || res.writableEnded) return;
             if (!res.headersSent) res.writeHead(400, { 'content-type': 'application/json' });
-            if (!res.writableEnded) res.end(JSON.stringify({ error: { message: String(error) } }));
+            res.end(JSON.stringify({ error: { message: String(error) } }));
         }); });
         await new Promise<void>((resolve, reject) => { this.server!.once('error', reject); this.server!.listen(0, '127.0.0.1', resolve); });
         this.listenerGeneration++;
@@ -70,6 +75,7 @@ export class EditorRelay {
     /** Freeze settings for a CLI generation and revoke the preceding capability. */
     public configure(settings: EditorSettings): string {
         this.settings = { ...settings }; this.token = randomUUID();
+        this.retireRequests();
         this.url = this.url.substring(0, this.url.lastIndexOf('/') + 1) + this.token;
         return this.url;
     }
@@ -103,15 +109,17 @@ export class EditorRelay {
         const settings = this.settings;
         const generationToken = this.token;
         const generation = this.listenerGeneration;
-        const cloud = pathname.endsWith('/v1/messages') ? this.captureCloud?.(() => this.active
-            && generationToken === this.token && generation === this.listenerGeneration && !res.destroyed && !res.writableEnded) : undefined;
+        const request = new AbortController();
+        const current = () => !request.signal.aborted && this.active && generationToken === this.token
+            && generation === this.listenerGeneration && !res.destroyed && !res.writableEnded;
+        const cloud = pathname.endsWith('/v1/messages') ? this.captureCloud?.(current) : undefined;
         const usageGeneration = this.usageRegistry.generationToken();
-        this.inFlight++;
+        this.requests.add(request);
         try {
             const imageRequest = pathname.endsWith('/tools/image');
             const httpRequest = pathname.endsWith('/tools/http');
             const rawBody = await (imageRequest ? readImageRequest(req) : (httpRequest) ? readHttpToolRequest(req) : readRequestBody(req));
-            if (generationToken !== this.token || !this.active) { this.rejectRequest(res, 'EDITOR_RELAY_REVOKED'); return; }
+            if (!current()) { this.rejectRequest(res, 'EDITOR_RELAY_REVOKED'); return; }
             let body: Record<string, unknown>;
             try { body = pathname.endsWith('/v1/messages') ? parseMessagesRequest(rawBody) : JSON.parse(rawBody); }
             catch (error) {
@@ -119,22 +127,16 @@ export class EditorRelay {
                 writeInvalidMessages(res, error); return;
             }
             if (pathname.endsWith('/tools') || imageRequest || httpRequest) {
-                if (!this.toolHandler) throw new Error('Editor tools unavailable');
+                const handler = this.toolHandler;
+                if (!handler) throw new Error('Editor tools unavailable');
                 if (body.bridge === 'llsccaiWorkspace') throw new Error('SHARE_DENIED');
                 if ((body.bridge === 'llsccaiHttp') !== httpRequest) throw new Error('HTTP_RELAY_REJECTED');
                 if ((body.bridge === 'llsccaiImage') !== imageRequest) throw new Error('IMAGE_PERMISSION_DENIED');
                 if (body.bridge === 'llsccaiImage' && (Buffer.byteLength(rawBody) > 4 * 1024 * 1024 || typeof body.requestId !== 'string' || !/^[a-f0-9-]{36}$/.test(body.requestId))) throw new Error('IMAGE_PAYLOAD_TOO_LARGE');
-                if (httpRequest) {
-                    const controller = new AbortController();
-                    const abort = () => { if (!res.writableEnded) controller.abort(); };
-                    res.once('close', abort);
-                    try {
-                        const result = await this.toolHandler(String(body.bridge), String(body.name), (body.arguments ?? {}) as Record<string, unknown>, undefined, controller.signal);
-                        if (!res.destroyed) { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(result)); }
-                    } finally { res.off('close', abort); }
-                    return;
-                }
-                const result = await this.toolHandler(String(body.bridge), String(body.name), (body.arguments ?? {}) as Record<string, unknown>, typeof body.requestId === 'string' ? body.requestId : undefined);
+                const requestId = !httpRequest && typeof body.requestId === 'string' ? body.requestId : undefined;
+                const result = await runWhileConnected(res, signal => handler(String(body.bridge),
+                    String(body.name), (body.arguments ?? {}) as Record<string, unknown>, requestId, signal), request);
+                if (!current()) { this.rejectRequest(res, 'EDITOR_RELAY_REVOKED'); return; }
                 res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(result)); return;
             }
             const compact = isClaudeCompactCommandRequest(body);
@@ -158,12 +160,20 @@ export class EditorRelay {
                 if (dedicatedCompaction) { failCompaction('The configured compaction model is invalid.'); return; }
                 throw new Error('Select an editor session model');
             }
+            // An admitted image request losing its owner is a non-retryable preparation failure,
+            // not a fresh request using an invalid capability. Never bind it to the replacement CLI.
+            const rejectStaleModel = () => {
+                if (cloud && hasInlineImage(body)) writeInvalidMessages(res, new InvalidMessagesRequest('Image preparation stopped (SCOPE_CHANGED). Request not forwarded.'));
+                else this.rejectRequest(res, 'EDITOR_RELAY_REVOKED');
+            };
             let provider;
             try { provider = await this.manager.getProviderWithSecret(model.providerId); }
             catch (error) {
+                if (!current()) return rejectStaleModel();
                 if (dedicatedCompaction) { failCompaction('Could not read the compaction provider.'); return; }
                 throw error;
             }
+            if (!current()) return rejectStaleModel();
             if (!provider || provider.enabled === false || !this.manager.isModelEnabled(this.manager.getProviderModel(model.providerId, model.modelId))) {
                 if (dedicatedCompaction) { failCompaction('The configured compaction model is unavailable.'); return; }
                 throw new Error('Selected model unavailable');
@@ -192,6 +202,7 @@ export class EditorRelay {
             const outcome = new RequestOutcomeReporter(usageContext, this.onOutcome, relayDiagnosticSecrets({ provider, req })); this.onRequest?.(usageContext.requestId);
             try {
                 if (!compact) body = await refreshImageToolsForRequest(body) as Record<string, unknown>;
+                if (!current()) { outcome.fail(undefined, 'client_aborted', true); return rejectStaleModel(); }
                 const context = { req, res, provider, modelId: model.modelId, rawBody: JSON.stringify(body), parsedBody: body,
                     archiveTarget: compact || !isClaudeCodeSideTrackRequest(body) ? archive : undefined,
                     llsTaskCreateTriggered: triggered, compactCommandTriggered: compact, reasoningEffort: compact || settings.reasoningEffort === 'auto' ? undefined : settings.reasoningEffort,
@@ -201,10 +212,19 @@ export class EditorRelay {
                 else await dispatch.handle(context);
             } catch (error) { outcome.fail('upstream_connect', (error as NodeJS.ErrnoException).code, false, error instanceof Error ? error.message : undefined); throw error; }
             finally { outcome.end(res.statusCode); }
-        } finally { this.inFlight--; if (!this.inFlight) this.onIdle?.(); }
+        } finally {
+            // A revoked request never signals completion for another turn, even if it returns much later.
+            if (this.requests.delete(request) && !this.inFlight) this.onIdle?.();
+        }
     }
-    /** Abort only this editor's upstream transports through downstream connection closure. */
-    public abort(): void { this.active = false; this.server?.closeAllConnections(); }
+    /** Retire ownership before signalling cancellation; the stop path owns settlement, not onIdle. */
+    private retireRequests(): void {
+        const pending = [...this.requests];
+        this.requests.clear();
+        for (const request of pending) request.abort();
+    }
+    /** Revoke this CLI's tool calls and close only this editor's transports. */
+    public abort(): void { this.active = false; this.retireRequests(); this.server?.closeAllConnections(); }
     /** Restart this listener, reporting the boundary between confirmed shutdown and the new listen operation. */
     public async restart(beforeStart?: () => Promise<void>): Promise<void> {
         const server = this.server;

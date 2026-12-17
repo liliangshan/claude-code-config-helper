@@ -16,7 +16,7 @@ import { isNativeWebSearchTool, toResponsesWebSearch, type ResponsesWebSearchToo
 type AnthropicRole = 'user' | 'assistant';
 
 /** Responses 对话消息角色。 */
-type OpenAIResponsesMessageRole = 'user' | 'assistant' | 'system';
+type OpenAIResponsesMessageRole = 'user' | 'assistant' | 'system' | 'developer';
 
 /** Responses message content part。 */
 type OpenAIResponsesContentPart =
@@ -108,6 +108,8 @@ export interface AnthropicConversionOptions {
     explicitCache?: boolean;
     /** 显式缓存使用的严格 CLI session_id。 */
     cacheSessionId?: string;
+    /** 压缩和标题等内部请求沿用既有 instructions 布局。 */
+    preserveInstructionLayout?: boolean;
 }
 
 /**
@@ -125,11 +127,17 @@ export function convertAnthropicToOpenAIResponses(
     const source = isRecord(anthropicBody) ? anthropicBody : {};
     const warnings: ResponsesConversionWarning[] = [];
     const input: OpenAIResponsesInputItem[] = [];
+    // Retain source positions: a thinking-only assistant turn can disappear on the wire.
+    let initialEnvironment = false;
     if (Array.isArray(source.messages)) {
         const last = lastConversationIndex(source.messages);
         source.messages.forEach((message, index) => {
             const converted = convertAnthropicMessage(message, `messages[${index}]`, warnings, cacheMode);
             if (index === last && !converted.length) emptyConvertedTurn(index);
+            if (index === 1 && message?.role === 'system' && input.length === 1) {
+                initialEnvironment = typeof message.content === 'string'
+                    || (Array.isArray(message.content) && message.content.length === 1 && message.content[0]?.type === 'text');
+            }
             input.push(...converted);
         });
     }
@@ -174,7 +182,12 @@ export function convertAnthropicToOpenAIResponses(
         ? { type: 'web_search' } : convertToolChoice(source.tool_choice, warnings);
     if (toolChoice !== undefined) body.tool_choice = toolChoice;
     if (options?.explicitCache === true) {
-        const result = applyResponsesExplicitPromptCache(body, options.cacheSessionId ?? '');
+        // A lossy conversion must not make a later reminder look like the CLI's first environment.
+        const preserveLayout = options.preserveInstructionLayout === true || nativeSearch
+            || !Array.isArray(source.messages) || source.messages[0]?.role !== 'user'
+            || warnings.some(warning => warning.code === 'unsupported_system_block');
+        const result = applyResponsesExplicitPromptCache(body, options.cacheSessionId ?? '',
+            preserveLayout ? 'original' : initialEnvironment ? 'cli-startup' : 'instructions');
         if (!result.applied) {
             warnings.push({
                 path: '$.prompt_cache_key',
