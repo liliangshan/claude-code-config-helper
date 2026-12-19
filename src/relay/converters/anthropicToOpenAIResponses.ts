@@ -7,6 +7,7 @@
 
 import type { ModelCacheMode, ModelReasoningMode } from '../../types';
 import { applyResponsesExplicitPromptCache } from '../explicitPromptCache';
+import { arrangeResponsesPrefix } from './responsesInstructionLayout';
 import { lastConversationIndex, emptyConvertedTurn, InvalidMessagesRequest } from '../requestValidation';
 import { readThinkingEffort } from './reasoningEffort';
 import type { ReasoningEffort } from './reasoningEffort';
@@ -126,31 +127,28 @@ export function convertAnthropicToOpenAIResponses(
     const cacheMode: ModelCacheMode = options?.explicitCache === true ? 'auto' : options?.cacheMode ?? 'auto';
     const source = isRecord(anthropicBody) ? anthropicBody : {};
     const warnings: ResponsesConversionWarning[] = [];
-    const input: OpenAIResponsesInputItem[] = [];
-    // Retain source positions: a thinking-only assistant turn can disappear on the wire.
-    let initialEnvironment = false;
-    if (Array.isArray(source.messages)) {
-        const last = lastConversationIndex(source.messages);
-        source.messages.forEach((message, index) => {
-            const converted = convertAnthropicMessage(message, `messages[${index}]`, warnings, cacheMode);
-            if (index === last && !converted.length) emptyConvertedTurn(index);
-            if (index === 1 && message?.role === 'system' && input.length === 1) {
-                initialEnvironment = typeof message.content === 'string'
-                    || (Array.isArray(message.content) && message.content.length === 1 && message.content[0]?.type === 'text');
-            }
-            input.push(...converted);
-        });
-    }
-    const body: OpenAIResponsesRequestBody = {
-        model: source.model,
-        input
-    };
+    const body: OpenAIResponsesRequestBody = { model: source.model, input: [] };
+    const nativeSearch = Array.isArray(source.tools) && source.tools.some(isNativeWebSearchTool);
+    const developerLayout = !options?.preserveInstructionLayout && !nativeSearch;
+
+    // 先独立处理顶层指令。历史首项、工具增量块及其降级警告均不参与前置判断。
     if (cacheMode === 'passthrough') {
         const systemItem = convertSystemToInputItem(source.system, warnings);
-        if (systemItem) input.unshift(systemItem);
+        if (systemItem) body.input.push(systemItem);
     } else {
         const instructions = convertSystemToInstructions(source.system, warnings);
         if (instructions.trim()) body.instructions = instructions;
+    }
+    if (developerLayout) arrangeResponsesPrefix(body);
+
+    if (Array.isArray(source.messages)) {
+        const last = lastConversationIndex(source.messages);
+        source.messages.forEach((message, index) => {
+            const converted = convertAnthropicMessage(message, `messages[${index}]`, warnings, cacheMode,
+                developerLayout ? 'developer' : 'system');
+            if (index === last && !converted.length) emptyConvertedTurn(index);
+            body.input.push(...converted);
+        });
     }
     if (source.temperature !== undefined) body.temperature = source.temperature;
     if (source.top_p !== undefined) body.top_p = source.top_p;
@@ -173,7 +171,6 @@ export function convertAnthropicToOpenAIResponses(
         body.metadata = metadata;
         if (typeof metadata.user_id === 'string' && metadata.user_id) body.user = metadata.user_id;
     }
-    const nativeSearch = Array.isArray(source.tools) && source.tools.some(isNativeWebSearchTool);
     const tools = convertTools(source.tools, warnings, cacheMode);
     if (tools.length > 0) body.tools = tools;
     if (nativeSearch) body.include = ['web_search_call.action.sources'];
@@ -182,12 +179,7 @@ export function convertAnthropicToOpenAIResponses(
         ? { type: 'web_search' } : convertToolChoice(source.tool_choice, warnings);
     if (toolChoice !== undefined) body.tool_choice = toolChoice;
     if (options?.explicitCache === true) {
-        // A lossy conversion must not make a later reminder look like the CLI's first environment.
-        const preserveLayout = options.preserveInstructionLayout === true || nativeSearch
-            || !Array.isArray(source.messages) || source.messages[0]?.role !== 'user'
-            || warnings.some(warning => warning.code === 'unsupported_system_block');
-        const result = applyResponsesExplicitPromptCache(body, options.cacheSessionId ?? '',
-            preserveLayout ? 'original' : initialEnvironment ? 'cli-startup' : 'instructions');
+        const result = applyResponsesExplicitPromptCache(body, options.cacheSessionId ?? '');
         if (!result.applied) {
             warnings.push({
                 path: '$.prompt_cache_key',
@@ -235,22 +227,22 @@ function convertSystemToInstructions(system: unknown, warnings: ResponsesConvers
 }
 
 /**
- * 把 Anthropic system 字段转换为 input 数组首项。
+ * 转换顶层或历史 system 文本，保持原块顺序及可透传的缓存标记。
  *
- * Responses 的 `instructions` 只接受字符串，无处挂 `cache_control`；`passthrough`
- * 模式改用一条 system input item 承载 system 文本，使断点有容器可挂。
- *
- * @param system Anthropic system 字段。
+ * @param system Anthropic system 字段或消息内容。
  * @param warnings warning 收集器。
- * @returns system input item；system 为空时返回 undefined。
+ * @param cacheMode 模型级缓存策略。
+ * @param role 历史消息原位映射为 developer；顶层透传及保留布局的请求使用 system。
+ * @returns system 为空时返回 undefined。
  */
 function convertSystemToInputItem(
     system: unknown,
     warnings: ResponsesConversionWarning[],
-    cacheMode: ModelCacheMode = 'passthrough'
+    cacheMode: ModelCacheMode = 'passthrough',
+    role: 'developer' | 'system' = 'system'
 ): OpenAIResponsesInputItem | undefined {
     if (typeof system === 'string') {
-        return system.trim() ? { role: 'system', content: [{ type: 'input_text', text: system }] } : undefined;
+        return system.trim() ? { role, content: [{ type: 'input_text', text: system }] } : undefined;
     }
     if (!Array.isArray(system)) return undefined;
     const parts: OpenAIResponsesContentPart[] = [];
@@ -270,7 +262,7 @@ function convertSystemToInputItem(
             });
         }
     });
-    return parts.length > 0 ? { role: 'system', content: parts } : undefined;
+    return parts.length > 0 ? { role, content: parts } : undefined;
 }
 
 /**
@@ -280,17 +272,19 @@ function convertSystemToInputItem(
  * @param path JSON 路径。
  * @param warnings warning 收集器。
  * @param cacheMode 模型级缓存策略。
+ * @param systemRole 仅用于原始 role 为 system 的消息，末尾不补 user 或续推。
  * @returns Responses input item 列表。
  */
 function convertAnthropicMessage(
     message: unknown,
     path: string,
     warnings: ResponsesConversionWarning[],
-    cacheMode: ModelCacheMode
+    cacheMode: ModelCacheMode,
+    systemRole: 'developer' | 'system'
 ): OpenAIResponsesInputItem[] {
     if (!isRecord(message)) return [];
     if (message.role === 'system') {
-        const reminder = convertSystemToInputItem(message.content, warnings, cacheMode);
+        const reminder = convertSystemToInputItem(message.content, warnings, cacheMode, systemRole);
         if (!reminder) throw new InvalidMessagesRequest(`${path}.content contains no supported system text.`);
         return [reminder];
     }

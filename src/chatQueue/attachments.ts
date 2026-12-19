@@ -16,6 +16,18 @@ export interface QueueAttachment extends Range {
     sourcePath?: string;
     /** Only authenticated mobile input is exposed to its remote queue owner. */
     remoteImage?: true;
+    remoteMarkdown?: true;
+}
+
+export function validMarkdownBytes(bytes: Buffer): boolean {
+    if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > 1024 * 1024) return false;
+    const text = bytes.toString('utf8');
+    return Buffer.from(text).equals(bytes) && !!text.trim() && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text);
+}
+
+/** A separate type keeps mobile documents distinct from local files of the same extension. */
+export class QueueMarkdown {
+    public constructor(readonly bytes: Buffer, readonly name: string) {}
 }
 /** Host-only validated JPEG bytes, never constructed from a Webview message. */
 export class QueueJPEG {
@@ -23,7 +35,7 @@ export class QueueJPEG {
     public constructor(readonly bytes: Buffer, readonly name: string) {}
 }
 /** Reusing an ID is only allowed within the item currently being edited. */
-export type QueueAttachmentInput = ChatComposerAttachment | QueueJPEG | {resourceId: string};
+export type QueueAttachmentInput = ChatComposerAttachment | QueueJPEG | QueueMarkdown | {resourceId: string};
 
 /** User-facing error without disclosing filesystem paths, contents or OS errors. */
 export class QueueAttachmentError extends Error {
@@ -52,6 +64,7 @@ export function isQueueAttachment(value: unknown): value is QueueAttachment {
     const a = value as QueueAttachment | undefined;
     return !!a && isResourceId(a.id) && validName(a.name) && Number.isSafeInteger(a.size) && a.size >= 0
         && typeof a.sha256 === 'string' && /^[a-f\d]{64}$/.test(a.sha256) && validRange(a)
+        && (a.remoteMarkdown === undefined || (a.remoteMarkdown === true && a.id.endsWith('.md') && /\.md$/i.test(a.name) && a.size > 0 && a.size <= 1024 * 1024 && a.sourcePath === undefined))
         && (a.remoteImage === undefined || (a.remoteImage === true && a.id.endsWith('.jpg') && a.sourcePath === undefined))
         && (a.sourcePath === undefined || (typeof a.sourcePath === 'string' && path.isAbsolute(a.sourcePath) && !a.sourcePath.includes('\0')));
 }
@@ -128,13 +141,16 @@ export class QueueAttachmentStore {
         return result;
     }
 
-    /** Persist a validated mobile JPEG directly to the private queue, without a second staging directory. */
-    private async copyJPEG(a: QueueJPEG): Promise<QueueAttachment> {
-        if (!validName(a.name) || !Buffer.isBuffer(a.bytes) || a.bytes.length < 4 || a.bytes.length > 2 * 1024 * 1024) throw new QueueAttachmentError();
-        const id = randomUUID() + '.jpg';
+    /** Only authenticated mobile uploads can become remotely readable resources. */
+    private async copyMobile(a: QueueJPEG | QueueMarkdown): Promise<QueueAttachment> {
+        const md = a instanceof QueueMarkdown;
+        if (!validName(a.name) || (md ? !/\.md$/i.test(a.name) || !validMarkdownBytes(a.bytes) :
+            !Buffer.isBuffer(a.bytes) || a.bytes.length < 4 || a.bytes.length > 2 * 1024 * 1024)) throw new QueueAttachmentError();
+        const id = randomUUID() + (md ? '.md' : '.jpg');
         const file = await fs.open(path.join(this.dir,id), 'wx', 0o600);
         try { await file.writeFile(a.bytes); await file.sync(); } finally { await file.close(); }
-        return {id,name:a.name,size:a.bytes.length,sha256:createHash('sha256').update(a.bytes).digest('hex'),remoteImage:true};
+        return {id,name:a.name,size:a.bytes.length,sha256:createHash('sha256').update(a.bytes).digest('hex'),
+            ...(md ? {remoteMarkdown:true as const} : {remoteImage:true as const})};
     }
 
     /** Prepare all attachments in submitted order, reusing only resources owned by the edited item. */
@@ -146,7 +162,7 @@ export class QueueAttachmentStore {
             await this.ensureDirectory(true);
             for (const a of input) {
                 if (!a || typeof a !== 'object') throw new QueueAttachmentError();
-                const saved = 'resourceId' in a ? existing.find(old => old.id === a.resourceId) : a instanceof QueueJPEG ? await this.copyJPEG(a) : await this.copy(a);
+                const saved = 'resourceId' in a ? existing.find(old => old.id === a.resourceId) : (a instanceof QueueJPEG || a instanceof QueueMarkdown) ? await this.copyMobile(a) : await this.copy(a);
                 if (!saved || used.has(saved.id)) throw new QueueAttachmentError();
                 if ('resourceId' in a) await this.verify(saved);
                 used.add(saved.id);
@@ -159,7 +175,7 @@ export class QueueAttachmentStore {
 
     /** Capture exactly the bytes hashed through the same no-follow descriptor, never a reopened pathname. */
     public async mobilePreview(a: QueueAttachment): Promise<Buffer> {
-        if (!a.remoteImage || !isQueueAttachment(a) || a.size < 1 || a.size > 2 * 1024 * 1024) throw Error('NOT_FOUND');
+        if ((!a.remoteImage && !a.remoteMarkdown) || !isQueueAttachment(a) || a.size < 1 || a.size > 2 * 1024 * 1024) throw Error('NOT_FOUND');
         await this.ensureDirectory();
         const bytes = Buffer.alloc(a.size);
         await this.verify(a,bytes);

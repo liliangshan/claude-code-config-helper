@@ -365,6 +365,29 @@ test('left and editor share one writer: edit owner destruction pauses, sibling r
     await y.finish();assert.deepEqual(y.writes,['Other A']);
 });
 
+/** Recover the saved session with the real projection and controlled stdin, never a second submission. */
+for (const who of ['left:fixture','editor:fixture']) test(`${who}: continue the same unknown task, without its original attachment`,async t=>{
+    const {dir,create,clean}=await independentFixture(t), id=randomUUID(), original=await create(id);
+    const file=join(dir,'original.png');await writeFile(file,'fixture');
+    const sid=randomUUID();original.r.data.cliSessionId=sid;
+    await original.send('first','original','left:fixture',[{path:file}]);await original.send('later','next');
+    const first=original.v.state().items[0];assert.equal(original.inputs[0].files.length,1);await original.release();
+    const x=await create(id), other=view();clean.push(retainEditorOwner(x.r,'editor:fixture',other));
+    await x.r.receive({type:'queue/read'},who);
+    const pane=who==='left:fixture'?x.v:other,state=pane.state();assert.equal(state.canContinue,true);
+    const viewGeneration=pane.messages.filter(m=>m.type==='queue/snapshot').at(-1).viewGeneration;
+    const request={type:'queue/continueItem',viewGeneration,version:state.version,queueId:state.queueId,
+        itemId:first.itemId,revision:first.revision,executionId:state.unknownId};
+    await x.r.receive({...request,viewGeneration:'stale'},who);assert.deepEqual(x.inputs,[]);
+    await x.r.receive(request,who);await x.r.receive(request,who);
+    assert.deepEqual(x.inputs,[{prompt:'继续',files:[]}]);assert.equal(x.r.data.cliSessionId,sid);
+    assert.deepEqual(x.v.state(),other.state());assert.equal(x.v.state().items[0].itemId,first.itemId);
+    assert.equal(x.v.state().items[0].text,'original');assert.equal(x.v.state().items[0].attachments?.length,1);
+    assert.deepEqual(x.v.state().items.map(i=>i.state),['running','waiting']);
+    await x.finish();await until(()=>x.writes.length===2);assert.deepEqual(x.writes,['继续','next']);await x.finish();
+    assert.equal(x.v.state().batch?.phase,'complete');
+});
+
 /** Only the original idle parallel chat can consume a choice; neither a sibling nor the main defaults change. */
 test('mobile model picker: scoped options, stale choices, concurrent execution and persisted selection',async t=>{
     const {create}=await independentFixture(t),x=await create(randomUUID()),sibling=await create(randomUUID());
@@ -491,6 +514,25 @@ test('an idle parallel dispatch is settled by its own receipt without stopping a
 });
 
 /** Remote review after a real close/reopen publishes the same state to the desktop without touching a sibling. */
+test('parallel remote continuation: a lost grant before delivery restores the same checkpoint',async t=>{
+    const {create}=await independentFixture(t),id=randomUUID(),x=await create(id),binding='b'.repeat(64);
+    const registry=require('../../remoteWorkspace/registry') as typeof import('../../remoteWorkspace/registry');
+    t.after(registry.registerQueueDirectoryOwner(r=>r.data.conversationId===id?binding:undefined));
+    x.r.data.cliSessionId=randomUUID();await x.send('first','original');await x.send('second','next');await x.release();
+    const y=await create(id);let start!:()=>void,allowed=true;
+    const ctx:import('../../chatQueue/remote').RemoteQueueContext={binding,account:'a'.repeat(64),editor:'mobile',current:()=>true,
+        unified:true,continueAllowed:()=>allowed,desktopSecrets:async()=>[],liveGrant:()=>true,trackEdit(){},endEdit(){},runAfterReply:fn=>{start=fn;}};
+    for (const revoked of [true,false]) {
+        const s=(await y.r.receiveRemoteQueue({op:'read'},ctx)).snapshot!,row=s.items[0];assert.ok(row.continueId);
+        const request={op:'continueItem' as const,queueId:s.queueId,queueVersion:s.version,itemId:row.itemId,itemRevision:row.revision,continueId:row.continueId};
+        await y.r.receiveRemoteQueue(request,ctx);assert.deepEqual(y.inputs,[]);allowed=!revoked;start();
+        if(revoked){await until(()=>y.v.state().paused==='unknown');assert.deepEqual(y.inputs,[]);allowed=true;continue;}
+        await until(()=>y.v.state().items[0].state==='running');assert.deepEqual(y.inputs,[{prompt:'继续',files:[]}]);
+        assert.equal(y.v.state().items[0].itemId,row.itemId);await y.finish();await until(()=>y.writes.length===2);
+        assert.deepEqual(y.writes,['继续','next']);await y.finish();
+    }
+});
+
 for(const op of ['reviewStop','reviewResume'] as const) test(`parallel ${op} after restart never invokes the original input again`,async t=>{
     const {create}=await independentFixture(t),id=randomUUID(),x=await create(id),sibling=await create(randomUUID());
     let wake:(()=>void)|undefined;
@@ -573,6 +615,47 @@ for(const action of ['forceNext','resume','stop','remove','paused'] as const)tes
     }
     assert.equal(x.owned.compacting,false);assert.equal(x.owned.recovery.hasPendingRecovery(),false);
     await until(()=>x.writes.length===2);assert.deepEqual(x.writes,['A','B']);await x.finish();
+});
+
+/** The phone takes ownership of a dormant follow-up, not a process stop or a review decision. */
+for(const state of ['unknown','running','failed'] as const) test(`mobile force continue replaces only the ${state} wait`,async t=>{
+    const {create}=await independentFixture(t),x=await create(randomUUID()),binding='b'.repeat(64);
+    const registry=require('../../remoteWorkspace/registry') as typeof import('../../remoteWorkspace/registry');
+    t.after(registry.registerQueueDirectoryOwner(r=>r===x.r ? binding : undefined));
+    const ctx:import('../../chatQueue/remote').RemoteQueueContext={account:'a'.repeat(64),binding,editor:'phone',current:()=>true,
+        unified:true,continueAllowed:()=>true,forceAllowed:()=>true,desktopSecrets:async()=>[],liveGrant:()=>true,trackEdit(){},endEdit(){},runAfterReply:fn=>fn()};
+    const read=async()=> (await x.r.receiveRemoteQueue({op:'read'},ctx)).snapshot!;
+    x.r.data.cliSessionId=randomUUID();await x.send('first','A');
+    if(state!=='failed')await x.send('second','B');
+    assert.equal((await read()).items[0].continueId,undefined);
+    if(state==='running'){
+        x.owned.busy=false;x.owned.post({type:'chat/running',running:false});
+        x.owned.continuationTimer=setTimeout(()=>assert.fail('old continuation was not cancelled'),10000);
+    }else{
+        if(state==='failed')x.owned.recovery.stopAutomaticRetry(x.owned.recoveryIdentity,{stage:'compaction',code:'dedicated_compaction_failed'});
+        await x.owned.onEvent({type:'done',turnFinished:true,turnResult:state==='failed'?{isError:true}:{}});await x.owned.events;
+    }
+    if(state==='failed')await x.send('second','B'); // Appending after the failure must not hide the retry.
+    if(state==='unknown')x.owned.continuationTimer=setTimeout(()=>assert.fail('stranded workflow timer fired'),10000);
+    const s=await read(),row=s.items[0];assert.equal(row.state,state);assert.ok(row.continueId);
+    assert.equal(row.reviewId,undefined);
+    const request={op:'continueItem' as const,queueId:s.queueId,queueVersion:s.version,itemId:row.itemId,itemRevision:row.revision,continueId:row.continueId};
+    if(state==='running'){
+        clearTimeout(x.owned.continuationTimer);
+        x.owned.continuationTimer=setTimeout(()=>assert.fail('replacement timer was not cancelled'),10000);
+        await assert.rejects(x.r.receiveRemoteQueue(request,ctx),/STALE_TARGET/);
+        assert.equal(x.writes.length,1);assert.ok(x.owned.continuationTimer);
+        request.continueId=(await read()).items[0].continueId!;
+    }
+    await x.r.receiveRemoteQueue(request,ctx);await until(()=>x.writes.length===2 && !!x.r.remoteRunID());
+    assert.equal(x.owned.continuationTimer,undefined);assert.equal(x.owned.recovery.hasPendingRecovery(),false);
+    assert.deepEqual(x.inputs.slice(1),[{prompt:'继续',files:[]}]);assert.equal((await read()).items[0].itemId,row.itemId);
+    await assert.rejects(x.r.receiveRemoteQueue(request,ctx));await x.finish();await until(()=>x.writes.length===3);
+    assert.deepEqual(x.writes,['A','继续','B']);await x.finish();
+    if(state==='failed'){
+        const queue=await x.r.boundQueue(),out=queue.snapshot().pendingResults!.filter(e=>e.itemId===row.itemId);
+        assert.deepEqual(out.map(e=>e.status),['failed','succeeded']);assert.ok(out[1].receiptId && out[1].receiptId!==out[0].executionId);
+    }
 });
 
 /** Between two attempts a real process may still own the written task, despite no visible composer run. */

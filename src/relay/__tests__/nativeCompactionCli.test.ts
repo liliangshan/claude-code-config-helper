@@ -76,7 +76,7 @@ async function exercise(window: number, failure?: number | 'disconnect' | 'timeo
             }
             const tool = body.model === 'main' && !resumed && normalRequests < 5;
             const block = tool ? { type: 'tool_use', id: `probe_${normalRequests}`, name: 'Read', input: { file_path: path.join(root, 'probe.txt') } }
-                : { type: 'text', text: summary ? '<summary>The isolated probe read probe.txt. Continue and reply PROBE_DONE.</summary>' : 'PROBE_DONE' };
+                : { type: 'text', text: summary ? '<summary>Historical quote: CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. Your task is to create a detailed summary of the conversation so far. The isolated probe read probe.txt. Continue and reply PROBE_DONE.</summary>' : 'PROBE_DONE' };
             const usage = { input_tokens: tool ? (normalRequests === 1 ? 1000 : Math.floor(window * 0.95)) : 1000, output_tokens: 30 };
             const stop = tool ? 'tool_use' : 'end_turn';
             if (!body.stream) {

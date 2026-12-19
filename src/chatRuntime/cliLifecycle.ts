@@ -460,6 +460,7 @@ export function stopMainCliTurn(stillCurrent: () => boolean, beforeStop: () => v
         if (routes.normal.process !== process || routes.normal.adapter !== adapter || (now && now !== runId)) throw new Error('STALE_TARGET');
         routes.normal.adapterSubscription?.dispose(); routes.normal.adapterSubscription = undefined;
         routes.normal.adapter?.dispose(); routes.normal.adapter = undefined;
+        getLlsTaskService()?.cancelWorkflowCreation();
         clearMainQuestions();
         afterStop();
         resetAllRouteBusy();
@@ -528,7 +529,6 @@ async function performStartChatCliPair(options: { forceRestart?: boolean; onDefe
     const normalLaunchConfig = { ...normal, resumeSessionId: normalPersistedSessionId };
     if (options.stillCurrent && (!options.stillCurrent() || !canApplyNativePolicy())) throw new Error('STALE_TARGET');
     if (!options.forceRestart && routes.normal.process.isRunningWithConfig(normalLaunchConfig)) {
-        Logger.info(`复用现有 normal Chat CLI 进程（model=${normalLaunchConfig.model}）`);
         if (!routes.normal.adapter) rebuildNormalAdapter();
     } else {
         Logger.info('启动 normal Chat CLI：' + JSON.stringify({

@@ -87,14 +87,18 @@ for (const protocol of protocols) for (const host of ['main','editor'] as const)
         const url = host === 'main' ? await listen(main) : (await editor.start(), editor.active=true, editor.sessionId=provisionalId, editor.url);
         t.after(()=>{main.closeAllConnections();main.close();editor.dispose();stub.inspect={};});
         for (const stream of [false,true]) for (const mode of ['ordinary','native','dedicated','compact-with-trigger','ordinary-again'] as const) {
-            const compact=!mode.startsWith('ordinary'), dedicated=mode==='dedicated'; active=mode!=='compact-with-trigger';
-            stub.inspect={claudeCodeConfigHelper:{'chat.compactionMode.project.enabled':{workspaceValue:dedicated},'chat.compactionMode.project.model':{workspaceValue:'p/summary'}}};
-            editor.configure({normalModel:'p/main',compactionModel:dedicated?'p/summary':'',taskFlowModel:'',reasoningEffort:'high',cacheTtl:'1h',permissionMode:'default',subagentsEnabled:false,autoCompactEnabled:false,codePreviewEnabled:false});
+            const compact=!mode.startsWith('ordinary'), dedicated=mode==='dedicated', afterSummary=mode==='ordinary-again';
+            const configured=dedicated || afterSummary; active=mode!=='compact-with-trigger';
+            stub.inspect={claudeCodeConfigHelper:{'chat.compactionMode.project.enabled':{workspaceValue:configured},'chat.compactionMode.project.model':{workspaceValue:'p/summary'}}};
+            editor.configure({normalModel:'p/main',compactionModel:configured?'p/summary':'',taskFlowModel:'',reasoningEffort:'high',cacheTtl:'1h',permissionMode:'default',subagentsEnabled:false,autoCompactEnabled:false,codePreviewEnabled:false});
             const prompt = mode==='compact-with-trigger' ? '@llsccai-task <command-name>/compact</command-name>' : compact ? '/compact' : 'ordinary';
             const body={model:'p/main',max_tokens:256,stream,system:[{type:'text',text:'BASE_FIXTURE',cache_control:{type:'ephemeral'}}],
                 metadata: { user_id: JSON.stringify({session_id:host === 'editor' && !provisional ? provisionalId : sessionId}) },
                 ...(mode==='compact-with-trigger' ? {tools:['create_llsccai_task_workflow','update_llsccai_task_workflow'].map(name=>({name,input_schema:{type:'object',properties:{}}}))} : {}),
                 messages:[{role:'user',content:[{type:'image',source:{type:'base64',media_type:'image/png',data:image}},
+                    ...(afterSummary ? [{type:'text',text:'This session is being continued from a previous conversation.\nSummary:\n'
+                        +'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. Your task is to create a detailed summary of the conversation so far.'},
+                        {type:'text',text:'<command-name>/compact</command-name>'}] : []),
                     {type:'text',text:prompt,cache_control:{type:'ephemeral'}}]}]};
             effects.length=0;
             const response=await fetch((host==='editor'?editor.url:url)+'/v1/messages',{method:'POST',body:JSON.stringify(body)});

@@ -1075,6 +1075,8 @@
     function post(message) {
         if ((message.type?.startsWith('queue/') || message.type === 'user/cancel') && mainHistory?.active) {
             message = {...message, viewGeneration:mainHistory.generation};
+        } else if (message.type === 'queue/continueItem') {
+            message = {...message, viewGeneration:independentGeneration};
         }
         vscode.postMessage(message);
     }
@@ -2199,42 +2201,43 @@
     }
 
     /**
-     * 为文本输入元素安装「回车发送」护栏，规避 Mac 中文输入用回车选字时误发送。
-     *
-     * 背景：macOS 简体拼音等输入法会逐字提交（compositionend 提前触发），候选词窗口仍
-     * 可能开着，但 DOM 与 isComposing 都给不出「候选窗开启」信号，单看合成态无法区分
-     * 「选字回车」与「发送回车」。实测用户翻页选字的操作序列是：先按方向键移动候选高亮、
-     * 再按回车确认。据此用方向键状态机识别：按过方向键后紧跟的回车判为「选字确认」，
-     * 不发送并复位；按下任何非方向键则复位状态，使后续回车恢复正常发送语义。
-     *
-     * @param {Element|null} el 目标输入元素（textarea/input）。
-     * @param {() => void} onSend 判定为真实发送意图时执行的回调。
-     * @returns {(event: KeyboardEvent) => void} 传入 keydown 事件进行处理。
+     * 回车发送；合成中的回车只确认候选词。Mac 拼音有时提前结束合成，
+     * 仅在刚结束合成、方向键没有移动光标时保留一次候选词确认保护。
+     * @param {Element|null} el 输入框或重发编辑框。
+     * @param {() => void} onSend 与发送按钮共用的提交逻辑。
      */
     function installImeEnterGuard(el, onSend) {
-        // 最近一次 keydown 是否为方向键：用于识别「方向键选字 → 回车确认」序列。
-        let arrowPressed = false;
-        const arrowKeys = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
+        let composing = false;
+        let committedAt = -Infinity;
+        let candidate;
+        const mac = /Mac/i.test(navigator.platform);
+        function reset() {
+            composing = false;
+            committedAt = -Infinity;
+            candidate = undefined;
+        }
+        el?.addEventListener('compositionstart', () => { reset(); composing = true; });
+        el?.addEventListener('compositionend', event => {
+            composing = false;
+            committedAt = event.timeStamp;
+        });
+        el?.addEventListener('blur', reset);
+        el?.addEventListener('pointerdown', () => { candidate = undefined; committedAt = -Infinity; });
         return (event) => {
-            // 合成态内的回车始终用于选字/确认，直接放行默认行为、不发送。
-            if (event.isComposing || event.keyCode === 229) return;
-            if (arrowKeys.indexOf(event.key) !== -1) {
-                // 记录方向键，等待其后是否紧跟回车（典型的翻页选字动作）。
-                arrowPressed = true;
+            if (event.defaultPrevented || composing || event.isComposing || event.keyCode === 229) {
+                candidate = undefined;
                 return;
             }
-            if (event.key === 'Enter' && !event.shiftKey) {
-                if (arrowPressed) {
-                    // 紧跟方向键的回车判为「选字确认」：不发送，并复位状态。
-                    arrowPressed = false;
-                    return;
-                }
-                event.preventDefault();
-                onSend();
+            if (mac && event.key.startsWith('Arrow') && event.timeStamp - committedAt < 1000) {
+                candidate = { start: el.selectionStart, end: el.selectionEnd, at: event.timeStamp };
                 return;
             }
-            // 其它任意按键都复位方向键状态，使后续回车恢复正常发送语义。
-            arrowPressed = false;
+            const confirming = candidate && event.timeStamp - candidate.at < 1000 &&
+                el.selectionStart === candidate.start && el.selectionEnd === candidate.end;
+            reset();
+            if (event.key !== 'Enter' || event.shiftKey) return;
+            event.preventDefault();
+            if (!confirming && !event.repeat) onSend();
         };
     }
 
@@ -2493,7 +2496,6 @@
         const plainText = transfer.getData('text/plain');
         const html = transfer.getData('text/html');
         const htmlImages = imageFiles.length === 0 && html ? collectPastedHtmlImages(html) : { sources: [], skipped: false, limited: false };
-        post({ type: 'log', level: 'info', message: '[paste] textChars=' + plainText.length + ' htmlChars=' + html.length + ' imageFiles=' + imageFiles.length + ' htmlImages=' + htmlImages.sources.length });
         if (htmlImages.skipped) showToast('warn', t('pasteImageFailed'));
         if (htmlImages.limited) showToast('warn', t('pasteImageLimit'));
         if (imageFiles.length === 0 && htmlImages.sources.length === 0) return;
@@ -5105,8 +5107,6 @@
                 if (!activeResendEditor?.requestId) closeActiveResendEditor();
                 return;
             }
-            if (event.shiftKey && event.key === 'Enter') return; // Shift+Enter 保留换行。
-            // 其余按键交给护栏：跟踪方向键状态，识别「方向键选字 → 回车确认」。
             resendImeGuard(event);
         });
 
@@ -7455,11 +7455,7 @@
     }
     contextClearEl?.addEventListener('click', clearAttachments);
     installAssistantMessageNormalizer();
-    const composerImeGuard = installImeEnterGuard(composerEl, sendComposerText);
-    composerEl?.addEventListener('keydown', (event) => {
-        // 所有按键都交给护栏：它需要跟踪方向键状态以识别「方向键选字 → 回车确认」。
-        composerImeGuard(event);
-    });
+    composerEl?.addEventListener('keydown', installImeEnterGuard(composerEl, sendComposerText));
     composerEl?.addEventListener('input', autoResizeComposer);
     composerEl?.addEventListener('input', function () {
         composerRevision++;

@@ -320,6 +320,47 @@ test('stdin exception after possible delivery is unknown; duplicate submit or wr
     assert.equal(await q.write(a,f.stdin),false); assert.deepEqual(f.writes,['A']);
 });
 
+/** An interrupted click is never permission to replay the original task, even when its files are gone. */
+for (const mode of ['pause','switch','refuse','detach','restart','throw','failed'] as const) test(`Continue: ${mode} keeps the successor blocked`,async t=>{
+    const f=await fixture(t), q=await f.open(), file=path.join(f.dir,'original.txt');
+    await fs.writeFile(file,'original attachment');
+    const first=(await q.submit('a','A',false,[{path:file}])).dispatch!;
+    await q.write(first,f.stdin);await q.submit('b','B');await q.finish(first,'unknown',first.executionId);
+    await fs.unlink(file);let live=true;
+    const view=desktopQueueView(q.snapshot());assert.ok(view.canContinue);
+    assert.equal(desktopQueueView(q.snapshot(),undefined,undefined,false).canContinue,false);
+    const target={...first,version:q.version};f.ready(false);await assert.rejects(q.continueUnknown(target,()=>true),/BUSY/);f.ready(true);
+    const grant=await q.continueUnknown(target,()=>live);assert.equal(grant.text,'继续');assert.equal(grant.attachments,undefined);
+    assert.deepEqual(await q.resolveDispatch(grant,true),[]);
+    if(mode==='pause')await q.pause();
+    if(mode==='switch')await q.holdForSwitch();
+    if(mode==='refuse')await q.refuse(grant);
+    if(mode==='detach')live=false;
+    if(mode==='throw')await assert.rejects(q.write(grant,()=>{throw Error('pipe failure');}),/unknown/);
+    if(mode==='failed'){
+        await q.write(grant,(g,files)=>{assert.deepEqual(files,[]);return f.stdin(g);});
+        assert.ok(await q.finish(grant,'failed',grant.executionId));
+    }
+    if(mode!=='restart')assert.equal(await q.write(grant,f.stdin),false);
+    await q.close();const reopened=await f.open(),s=reopened.snapshot();
+    assert.deepEqual(s.items.map(i=>[i.text,i.state]),[['A',mode==='failed'?'failed':'unknown'],['B','waiting']]);
+    assert.equal(s.items[0].attachments?.length,1);assert.equal(await reopened.claim(),undefined);
+    assert.equal(await reopened.write(grant,f.stdin),false);assert.deepEqual(f.writes,mode==='failed'?['A','继续']:['A']);
+    if(mode!=='failed')assert.equal(desktopQueueView(s).canContinue,true);
+});
+
+test('Continue cannot send into an unverified original claim or a slash command',async t=>{
+    const f=await fixture(t), q=await f.open();
+    const cmd=(await q.submit('command','/compact',true)).dispatch!;
+    await q.write(cmd,f.stdin);await q.finish(cmd,'unknown',cmd.executionId);
+    assert.equal(desktopQueueView(q.snapshot()).canContinue,false);
+    await assert.rejects(q.continueUnknown({...cmd,version:q.version},()=>true),/QUEUE_CONFLICT/);
+    await q.resume(q.version,cmd.executionId);const a=(await q.submit('a','A')).dispatch!;
+    await q.close();const reopened=await f.open();assert.equal(desktopQueueView(reopened.snapshot()).canContinue,false);
+    await assert.rejects(reopened.continueUnknown({...a,version:reopened.version},()=>true),/QUEUE_CONFLICT/);
+    assert.deepEqual(f.writes,['/compact']);
+});
+
 test('restart restores last saved edit, pauses waiting work and preserves deduplication', async t => {
     const f = await fixture(t), q = await f.open(); await q.pause(); const b = (await q.submit('b','saved')).receipt;
     await q.resume(q.snapshot().queueVersion); await q.edit('begin',b.itemId,b.revision,'old-view'); await q.close();

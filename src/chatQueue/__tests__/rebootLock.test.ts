@@ -13,7 +13,8 @@ import { ChatQueue } from '../queue';
 import { queueKey } from '../model';
 import { EditorConversationStore } from '../../editorChat/store';
 import { resolveMainBinding } from '../mainIdentity';
-import { readDesktopQueue } from '../legacyLock';
+import { desktopQueueError, readDesktopQueue } from '../legacyLock';
+import { isBuiltin } from 'node:module';
 import { setExtensionContext } from '../../runtime';
 import { installVscodeStub } from '../../chat/__tests__/testUtils/vscodeStub';
 installVscodeStub({values:{}});
@@ -21,6 +22,7 @@ installVscodeStub({values:{}});
 const now:host.LockHost={host:'c'.repeat(32),boot:'a'.repeat(32),scope:'a'.repeat(64),started:Date.now()-100000};
 const previous={...now,boot:'b'.repeat(32),scope:'b'.repeat(64)};
 const foreign={...previous,host:'d'.repeat(32)};
+const nativeWriter = isBuiltin('node:sqlite') && typeof require('node:sqlite').DatabaseSync === 'function';
 const identity={workspaceId:'fixture',conversationId:'main',generation:'initial'};
 async function fixture(t:TestContext) {
     const root=await fs.realpath(await fs.mkdtemp(join(tmpdir(),'reboot-')));
@@ -54,7 +56,9 @@ test('reboot lock: main binding and queue recover a previous boot even after PID
         const s=second.snapshot();assert.equal(s.pausedReason,'unknown');
         assert.deepEqual(s.items.map(i=>i.state),['unknown','waiting']);assert.equal(s.items[1].itemId,b.receipt.itemId);
         assert.equal(await second.claim(),undefined);
-        assert.equal((await fs.readdir(file))[0].startsWith('owner2-'),true);
+        if (nativeWriter) assert.ok((await fs.lstat(file)).isFile());
+        else assert.equal((await fs.readdir(file))[0].startsWith('owner2-'),true);
+        await assert.rejects(new OwnedFileLock(file,'chat').acquire(),LockOwnershipError);
         await assert.rejects(ChatQueue.open(root,identity,gate),LockOwnershipError);
     } finally {await second.close();}
 });
@@ -106,17 +110,24 @@ test('reboot lock: editor permits a proven previous boot but rejects foreign, da
 });
 
 /** Only explicit local confirmation for the same private storage can migrate a v1 marker. */
-for (const mode of ['confirm','cancel','switched','changed','replaced','remote','untrusted','newer','pid-reused','ambiguous'] as const)
+for (const mode of ['confirm','cancel','switched','changed','replaced','remote','untrusted','newer','pid-reused','ambiguous','unknown-confirm','unknown-live','unknown-remote'] as const)
 test(`reboot lock: legacy migration ${mode}`,async t=>{
-    const {root,key,file,orphan}=await fixture(t);
-    const marker=await orphan(undefined,12345), stamp=new Date(now.started!-60000);
-    if (mode!=='newer') {await fs.utimes(marker,stamp,stamp);await fs.utimes(file,stamp,stamp);}
+    const {root,key,file,orphan,probe}=await fixture(t);
+    let marker=await orphan(undefined,12345);
+    if (mode.startsWith('unknown-')) {
+        probe.mock.mockImplementation(async()=>({scope:'unknown'}));
+        const unscoped=marker.replace(`owner-${previous.scope}-`,'owner-unknown-');
+        await fs.rename(marker,unscoped);marker=unscoped;
+    } else if (mode!=='newer') {
+        const stamp=new Date(now.started!-60000);
+        await fs.utimes(marker,stamp,stamp);await fs.utimes(file,stamp,stamp);
+    }
     const vscode=require('vscode');let live=true,dialogs=0,checks=0;
-    vscode.workspace.isTrusted=mode!=='untrusted';vscode.env.remoteName=mode==='remote'?'ssh-remote':undefined;
+    vscode.workspace.isTrusted=mode!=='untrusted';vscode.env.remoteName=mode.endsWith('remote')?'ssh-remote':undefined;
     setExtensionContext({storageUri:{fsPath:root,scheme:'file',authority:''}} as never);
     t.after(()=>{setExtensionContext(undefined);delete vscode.workspace.isTrusted;delete vscode.env.remoteName;delete vscode.window.showWarningMessage;});
     t.mock.method(process,'kill',()=>{
-        checks++;if(mode==='pid-reused' && checks>1)return true;
+        checks++;if(mode==='unknown-live' || (mode==='pid-reused' && checks>1))return true;
         throw Object.assign(Error('fixture'),{code:mode==='ambiguous'?'EPERM':'ESRCH'});
     });
     vscode.window.showWarningMessage=async (title:string,options:{modal:boolean;detail:string},confirm:string)=>{
@@ -128,9 +139,78 @@ test(`reboot lock: legacy migration ${mode}`,async t=>{
     };
     const queue=new QueueStore(root,key);
     const open=()=>readDesktopQueue(()=>queue.acquire(),()=>live);
-    if(mode==='confirm') {await open();await queue.check();await queue.release();}
+    if(mode==='confirm'||mode==='unknown-confirm') {await open();await queue.check();await queue.release();}
     else {await assert.rejects(open());assert.equal((await fs.readdir(file)).length,1);}
-    assert.equal(dialogs,['remote','untrusted','newer','ambiguous'].includes(mode)?0:1);
+    assert.equal(dialogs,['remote','untrusted','newer','ambiguous','unknown-live','unknown-remote'].includes(mode)?0:1);
+});
+
+test('queue writer: an empty 142 directory cannot strand the queue or the main index', {skip:!nativeWriter},async t=>{
+    const {root,dir,key,file,probe}=await fixture(t);
+    probe.mock.mockImplementation(async()=>({scope:'unknown'}));
+    await fs.mkdir(file);await fs.mkdir(join(dir,'main-bindings.v1.json.lock'));
+    const loc={root,cwd:root,workspaceId:'fixture',configDir:root};
+    await resolveMainBinding(loc,randomUUID());
+    const q=new QueueStore(root,key);
+    await q.acquire();await q.check();await q.release();
+    assert.equal(probe.mock.callCount(),0);
+});
+
+test('queue writer: a remounted volume needs a verified prior boot, original stamp and matching inode',async t=>{
+    const {root,file,key}=await fixture(t);
+    await fs.mkdir(file);
+    const info=await fs.lstat(file,{bigint:true});
+    for(const [source,ino,allow] of [[now,info.ino,false],[foreign,info.ino,false],
+        [previous,info.ino+1n,false],[previous,info.ino,true]] as const){
+        const tail=`${process.pid}-${info.dev+1n}-${ino}-${randomUUID()}`;
+        const marker=join(file,`owner2-${host.stamp(source,tail)}-${tail}`);
+        await fs.writeFile(marker,'');
+        const q=new QueueStore(root,key);
+        if(!allow) {
+            await assert.rejects(q.acquire(),LockOwnershipError);
+            await fs.unlink(marker);
+        } else {await q.acquire();await q.check();await q.release();}
+    }
+});
+
+test('queue writer: a failed compatibility unlink does not hold a system lock or require a PID check', {skip:!nativeWriter},async t=>{
+    const {root,key,file,probe}=await fixture(t);
+    const first=new QueueStore(root,key),second=new QueueStore(root,key);
+    await first.acquire();
+    const api=require('node:fs/promises') as typeof fs,unlink=api.unlink;
+    const blocked=t.mock.method(api,'unlink',async(p:Parameters<typeof unlink>[0])=>{
+        if (p===file) throw Object.assign(Error('fixture'),{code:'EBUSY'});
+        return unlink(p);
+    });
+    try {await assert.rejects(first.release(),{code:'EBUSY'});}finally{blocked.mock.restore();}
+    await second.acquire();
+    try {
+        await first.release();await second.check();
+        await assert.rejects(first.acquire(),(e:unknown)=>e instanceof LockOwnershipError && e.reason==='busy');
+        assert.equal(probe.mock.callCount(),0);
+    } finally {await second.release();}
+});
+
+test('queue writer: preserve unexpected files, links and a replaced compatibility marker', {skip:!nativeWriter},async t=>{
+    const {root,key,file}=await fixture(t);
+    const q=new QueueStore(root,key),db=file+'.writer';
+    const other=join(root,'other');await fs.writeFile(other,'');
+    await fs.link(other,db);await assert.rejects(q.acquire(),LockOwnershipError);await fs.unlink(db);
+    await fs.writeFile(db,'not an empty database');await assert.rejects(q.acquire(),LockOwnershipError);
+    assert.equal(await fs.readFile(db,'utf8'),'not an empty database');await fs.unlink(db);
+    await fs.writeFile(file,'');await assert.rejects(q.acquire(),LockOwnershipError);await fs.unlink(file);
+    await q.acquire();
+    await fs.unlink(file);await fs.writeFile(file,'foreign');
+    await assert.rejects(q.check(),LockOwnershipError);
+    await q.release();assert.equal(await fs.readFile(file,'utf8'),'foreign');
+});
+
+test('desktop errors distinguish active writers, permissions, disk space and unverified legacy owners',()=>{
+    assert.match(desktopQueueError(new LockOwnershipError(undefined,'busy')),/正在使用/);
+    assert.match(desktopQueueError(new LockOwnershipError(undefined,'unverified')),/归属/);
+    for(const [code,expected] of [['EPERM',/权限/],['ENOSPC',/空间/],['EIO',/存储异常/]] as const){
+        const message=desktopQueueError(Object.assign(Error('private path'),{code}));
+        assert.match(message,expected);assert.doesNotMatch(message,/private|其他窗口/);
+    }
 });
 
 /** Exercise an actual child exit and the exact lock names emitted on the current OS. */
@@ -145,9 +225,19 @@ test('reboot lock: native child exits without releasing queue or editor',async t
     assert.equal(result.status,17);
     const {scope,host:identified}=await host.lockHost(true);
     const queue=new QueueStore(root,key),session=new EditorConversationStore(root,id);
-    const [marker]=await fs.readdir(join(root,'chat-queues',key+'.lock'));
-    assert.equal(marker.startsWith('owner2-'),!!identified);
-    if(scope==='unknown')await assert.rejects(queue.acquire(),LockOwnershipError);
-    else {await queue.acquire();await queue.check();await queue.release();}
+    const file=join(root,'chat-queues',key+'.lock');
+    if(nativeWriter) {
+        assert.ok((await fs.lstat(file)).isFile());
+        const unavailable=t.mock.method(host,'lockHost',async()=>({scope:'unknown'}));
+        try {
+            await queue.acquire();await queue.check();await queue.release();
+            assert.equal(unavailable.mock.callCount(),0);
+        } finally {unavailable.mock.restore();}
+    } else {
+        const [marker]=await fs.readdir(file);
+        assert.equal(marker.startsWith('owner2-'),!!identified);
+        if(scope==='unknown')await assert.rejects(queue.acquire(),LockOwnershipError);
+        else {await queue.acquire();await queue.check();await queue.release();}
+    }
     await session.recover();await session.acquire();await session.release();
 });

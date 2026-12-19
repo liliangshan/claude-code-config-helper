@@ -56,6 +56,30 @@ test('only the verified JPEG is cached; timeouts cover the response body and red
     mode='slow'; await assert.rejects(download(ref,150),/INPUT_IMAGE_TIMEOUT/);
 });
 
+test('Markdown handoff preserves UTF-8 and uses a digest path; mismatched types, names and binary payloads fail closed', async t => {
+    const storage=await fs.mkdtemp(path.join(os.tmpdir(),'mobile-md-'));
+    t.after(()=>fs.rm(storage,{recursive:true,force:true}));
+    let data=Buffer.from('# 说明\n\n'+'工作项'.repeat(6000)), mime='text/markdown';
+    const server=http.createServer((_req,res)=>{res.writeHead(200,{'content-type':mime}).end(data);});
+    await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+    t.after(()=>{server.closeAllConnections();server.close();});
+    const account={...fixture,base:`http://127.0.0.1:${(server.address() as AddressInfo).port}/workspace/`};
+    const day=new Date(Date.now()+8*3600000).toISOString().slice(0,10);
+    const ref=(name:string)=>day+'/'+createHash('sha256').update(data).digest('hex')+'.'+Buffer.from(name).toString('hex')+'.md';
+    const name='开发 文档.MD', valid=ref(name);
+    for(const bad of ['../doc.md','note.pdf','test.md.exe','a\\test.md','a\0.md'])assert.equal(validInputImage(ref(bad)),false);
+    const local=await materializeInputImage(account,command,valid,storage,Date.now()+5000);
+    assert.equal(local.name,name);assert.match(path.basename(local.path),/^[a-f0-9]{64}\.md$/);
+    assert.deepEqual(await fs.readFile(local.path),data);
+    const get=(reference:string)=>downloadQueueImage(account,'a'.repeat(48),reference,0,Date.now()+5000);
+    assert.deepEqual((await get(valid)).bytes,data);
+    mime='image/jpeg';await assert.rejects(get(valid),/UNAVAILABLE/);mime='text/markdown';
+    data=Buffer.from('changed');await assert.rejects(get(valid),/INVALID_IMAGE/);
+    for(const bytes of [Buffer.from([0xff,0xfe]),Buffer.from('a\0b'),Buffer.alloc(1048577,97)]){
+        data=bytes;await assert.rejects(get(ref(name)));
+    }
+});
+
 test('queue handoff verifies digest and JPEG pixels on the exact relay slot without following redirects', async t => {
     const relay = 'a'.repeat(48);
     const jpeg = Buffer.from(encode({width:1,height:1,data:Buffer.from([12,34,56,255])},88).data);

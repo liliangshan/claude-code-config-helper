@@ -146,12 +146,11 @@ export const mainRemoteRuntime: RemoteRuntime = {
     state.commandId = commandId; state.target = target; state.stillAuthorized = stillAuthorized; state.failed = false; state.finished = false; state.cancelled = false;
     Object.assign(mainRemoteToken, { owner: this, commandId, target, completed:false, predecessor:new LegacyTurn(), verified:false });
     try {
-      const prompt = images?.length ? buildPromptWithAttachments(text, images) : text;
+      const prompt = images?.length ? buildPromptWithAttachments(text, images, true) : text;
       await sendUserMessageToCli(prompt, { composerInput: text, remoteCommandId: commandId, isTargetCurrent: current, beforeSend: async () => {
         if (!current()) throw new Error("STALE_TARGET");
-        await appendLocalChatMessage("user", prompt, images?.length ? await buildUserDisplaySegments(prompt,images) : undefined);
-        const message = chatSessionState.messages.at(-1);
-        if (message) message.remoteCommandId = commandId;
+        const message = await appendLocalChatMessage("user", text, images?.length ? await buildUserDisplaySegments(text,images,true) : undefined, undefined, !!images?.length);
+        message.remoteCommandId = commandId;
         schedulePersistChatSession();
       } });
     } catch (error) {

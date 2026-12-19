@@ -16,7 +16,8 @@ export type PauseReason = 'manual' | 'stopped' | 'restarted' | 'untracked' | 'fa
 /** Opaque IDs only; the account and exact binding generation are hashed separately from submission content. */
 export interface RemoteQueueOwner { account: string; binding: string; fingerprint: string }
 export const queueDigest = /^[0-9a-f]{64}$/;
-export interface Binding { queueId: string; executionId: string }
+/** A manual continuation owns a fresh attempt, not a new task, history manifest or notification identity. */
+export interface Binding { queueId: string; executionId: string; continuationId?: string }
 export interface Dispatch extends Binding { itemId: string; revision: number; text: string; attachments?: QueueAttachment[] }
 export interface QueueItem {
     itemId: string; submissionId: string;
@@ -42,11 +43,18 @@ export interface QueueItem {
     desktopEdited?: true;
     /** Standalone commands and legacy ephemeral inputs may only use the live direct send. */
     directOnly?: boolean;
-    execution?: { id: string; stage: 'claimed' | 'written'; runId?: string };
+    /** A follow-up after a terminal failure keeps the task and attachment identity, not the failed notification key. */
+    execution?: { id: string; stage: 'claimed' | 'written'; runId?: string; continuationId?:string; receiptId?:string };
+}
+
+/** A command or a claim without a recorded write cannot prove which task the CLI would continue. */
+export function canContinueItem(item: QueueItem): boolean {
+    return item.state === 'unknown' && !item.directOnly && item.execution?.stage === 'written'
+        && item.execution.runId === item.execution.id;
 }
 /** A private outbox entry references one execution, never a mutable display position or socket. */
 export interface QueueEvent {
-    itemId:string; executionId:string; binding:string; status:Outcome; occurredAt:number;
+    itemId:string; executionId:string; binding:string; status:Outcome; occurredAt:number; receiptId?:string;
     result?:string; truncated?:boolean;
 }
 export interface DetailIntegrity { version:1; sha256:string }
@@ -132,7 +140,7 @@ export function decodeSnapshot(body: string, queueId: string): QueueSnapshot {
         if (manifest !== undefined && (!manifest || !history || history.length>128 || manifest.revision!==item.revision
             || manifest.executionId!==item.execution?.id || typeof manifest.messageId!=='string' || !/^msg-[a-f0-9]{64}$/.test(manifest.messageId)
             || !Array.isArray(manifest.files) || manifest.files.length!==history.length
-            || !manifest.files.every((a,index)=>isQueueAttachment(a) && a.name.length<=255 && !a.sourcePath && !a.remoteImage && a.id===history[index]))) delete item.historyManifest;
+            || !manifest.files.every((a,index)=>isQueueAttachment(a) && a.name.length<=255 && !a.sourcePath && !a.remoteImage && !a.remoteMarkdown && a.id===history[index]))) delete item.historyManifest;
         if (item.failureReason !== undefined && (item.failureReason !== 'attachment-unavailable' || state !== 'failed' || !attachments)) throw invalid();
         const retainedFailure = state === 'failed' && (item.text !== undefined || attachments !== undefined);
         if (hasBody || retainedFailure) {
@@ -145,6 +153,8 @@ export function decodeSnapshot(body: string, queueId: string): QueueSnapshot {
         } else {
             if (!ex || !nonempty(ex.id) || executions.has(ex.id) || !['claimed','written'].includes(ex.stage) || (ex.runId !== undefined && !nonempty(ex.runId))
                 || (state === 'running' && ex.stage !== 'written') || (state === 'dispatching' && ex.stage !== 'claimed')) throw invalid();
+            if (ex.continuationId !== undefined && (!nonempty(ex.continuationId) || item.directOnly || ex.runId !== ex.id)) throw invalid();
+            if (ex.receiptId!==undefined && (!ex.continuationId || !nonempty(ex.receiptId))) throw invalid();
             executions.add(ex.id);
         }
         if (s.activeItemId === item.itemId) {
@@ -165,7 +175,8 @@ export function decodeSnapshot(body: string, queueId: string): QueueSnapshot {
                 || !Number.isSafeInteger(event.occurredAt) || event.occurredAt<=0
                 || (event.result!==undefined && (typeof event.result!=='string'||event.result.length>60000))
                 || (event.truncated!==undefined && typeof event.truncated!=='boolean')) throw invalid();
-            const key=JSON.stringify([event.itemId,event.executionId,event.status]);
+            if (event.receiptId!==undefined && !nonempty(event.receiptId)) throw invalid();
+            const key=JSON.stringify([event.itemId,event.receiptId ?? event.executionId,event.status]);
             if(seen.has(key))throw invalid();seen.add(key);
         }
     }

@@ -108,7 +108,7 @@ async function checkBatch({p,area,width,theme,fixture,send,showFlow,flow,flowTog
         assert.deepEqual(await panel.locator('.task-queue__sequence').allTextContents(),numbers.map(n=>'#'+n));
         await fits(expected);
     };
-    const controlCount=()=>p.evaluate(()=>requests.filter(m=>['queue/submit','queue/edit','queue/pause','queue/resume','user/cancel','queue/stopItem','queue/reviewStop'].includes(m.type)).length);
+    const controlCount=()=>p.evaluate(()=>requests.filter(m=>['queue/submit','queue/edit','queue/pause','queue/resume','user/cancel','queue/stopItem','queue/reviewStop','queue/continueItem'].includes(m.type)).length);
     await applyTheme(p,theme);
     await send({type:'i18n/update',language:'zh-cn'});await run(false);await update(null);
     await draft.fill('');await draft.focus();await update(direct);await run(true);
@@ -261,9 +261,17 @@ async function batchInteractions({p,fixture,send,request,imageUrl,action,panel,l
     gap.batch.total=2;gap.batch.currentItemId=c;
     await publish(gap);await progress('1/2',[1,3]);
     await action('remove',row(1)).click();assert.equal((await request('queue/edit')).itemId,c);
-    const review=structuredClone(active);review.paused='unknown';review.unknownId='exec-b';
+    const review=structuredClone(active);review.paused='unknown';review.unknownId='exec-b';review.canContinue=true;
     review.items[0].state=review.batch.rows[1].state='unknown';await publish(review);
-    await action('hold').click();assert.equal((await request('queue/reviewStop')).itemId,b);
+    const follow=action('continue');assert.equal(await follow.innerText(),'继续');assert.equal(await action('hold').count(),0);
+    await follow.hover();await fits('continue');await shot('continue');
+    const prior=await p.evaluate(()=>requests.length);await follow.click();
+    const continued=await request('queue/continueItem');
+    assert.deepEqual([continued.queueId,continued.itemId,continued.version,continued.revision,continued.executionId],
+        [review.queueId,b,version,running.revision,'exec-b']);
+    assert.ok(!('text' in continued || 'attachments' in continued));
+    assert.deepEqual(await p.evaluate(n=>requests.slice(n).filter(m=>m.type.startsWith('queue/')).map(m=>m.type),prior),['queue/continueItem']);
+    assert.equal(await draft.inputValue(),'保留新草稿');
     await action('pause').click();assert.equal((await request('queue/resume')).acknowledgeUnknown,'exec-b');
     await publish({...active,idleId:'idle-b'});await action('hold').click();
     assert.equal((await request('queue/stopItem')).itemId,running.itemId);
@@ -334,11 +342,44 @@ const panel=p.locator('[data-role=task-queue]'),draft=p.locator('[data-role=comp
 await p.waitForFunction(()=>window.requests.some(m=>m.type==='webview/ready'));assert.equal(await panel.isVisible(),false);
 return {p,errors,send,panel,draft,sendButton};
 }
-module.exports={withFixtureQueue,openQueuePage,applyTheme,themes,completeLabels};
+/** The real textarea must not treat a cursor move as candidate selection or send twice on a held key. */
+async function checkComposerEnter(browser,area,width) {
+    const {p,errors,send,draft,sendButton}=await openQueuePage(browser,area,width);
+    try {
+        await send({type:'queue/snapshot',snapshot:{queueId:'q',version:1,items:[],paused:null}});
+        const submissions=()=>p.evaluate(()=>requests.filter(m=>m.type==='queue/submit' || m.type==='user/cancel'));
+        const text='第一行\n'+ '编辑光标位置'.repeat(30);
+        await draft.fill(text);
+        await draft.dispatchEvent('compositionstart');
+        await draft.dispatchEvent('keydown',{key:'Enter',isComposing:false,keyCode:13});
+        await draft.dispatchEvent('compositionend');
+        await draft.dispatchEvent('keydown',{key:'Enter',keyCode:229});
+        await draft.dispatchEvent('keydown',{key:'Enter',repeat:true});
+        assert.equal((await submissions()).length,0);
+        if(await p.evaluate(()=>/Mac/i.test(navigator.platform))) {
+            // Simulate the macOS picker consuming an arrow after an early compositionend: no caret motion.
+            await draft.dispatchEvent('compositionstart');await draft.dispatchEvent('compositionend');
+            await draft.dispatchEvent('keydown',{key:'ArrowDown'});
+            await draft.press('Enter');
+            assert.equal((await submissions()).length,0);assert.equal(await draft.inputValue(),text);
+        }
+        await draft.dispatchEvent('compositionstart');await draft.dispatchEvent('compositionend');
+        await draft.press('ArrowLeft');await draft.press('Enter');
+        const sent=await submissions();assert.equal(sent.length,1);assert.equal(sent[0].text,text);
+        assert.equal(await draft.inputValue(),text);assert.ok(await sendButton.isDisabled());
+        await draft.press('Enter');assert.equal((await submissions()).length,1);
+        await send({...sent[0],type:'queue/receipt',accepted:true,kind:'saved'});
+        await draft.fill('光标已在末尾');await draft.press('ArrowRight');await draft.press('Enter');
+        assert.equal((await submissions()).length,2);assert.deepEqual(errors,[]);
+        console.log('OK composer Enter',area,width);
+    } finally {await p.close();}
+}
+module.exports={withFixtureQueue,openQueuePage,applyTheme,themes,completeLabels,checkComposerEnter};
 if (require.main===module) (async()=>{
 const {chromium}=require(process.env.PLAYWRIGHT_PATH || 'playwright');
 const browser=await chromium.launch({executablePath:process.env.CHROME_PATH,headless:true});try{
 for(const area of ['sidebar-chat','left-chat','editor-chat'])for(const width of [320,760]){
+await checkComposerEnter(browser,area,width);
 const {p,errors,send,panel,draft,sendButton}=await openQueuePage(browser,area,width);
 // Both lists start folded; opening either one must not dispatch an operation.
 assert.ok(await p.locator('[data-role=task-panel]').isHidden());

@@ -144,7 +144,12 @@ test('shutdown waits for every owned child and retains an unconfirmed handle', a
 });
 
 /** Reject expired clicks; only the owned process exit clears the active generation. */
-test('main stop keeps the running button until the owned process exits', async () => {
+test('main stop keeps the running button until the owned process exits', async t => {
+    const { LlsTaskService } = await import('../../llsTask/service');
+    const service = new LlsTaskService({} as never);
+    t.after(() => service.dispose());
+    t.mock.method(runtime, 'getLlsTaskService', () => service);
+    service.markWorkflowCreationPending();
     const previous = { ...route.routes.normal };
     let stops = 0, done = false, release!: () => void, entered!: () => void;
     const stopping = new Promise<void>(resolve => { entered = resolve; });
@@ -165,7 +170,9 @@ test('main stop keeps the running button until the owned process exits', async (
         await stopping;
         assert.equal(route.mainComposerRunID(), latest);
         assert.equal(done, false);
+        assert.equal(service.hasPendingWorkflowCreation(), true);
         release(); await operation;
+        assert.equal(service.hasPendingWorkflowCreation(), false);
         assert.equal(done, true);
         assert.equal(stops, 1);
         assert.equal(route.mainComposerRunID(), '');

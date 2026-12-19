@@ -458,6 +458,7 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
             // 客户端中途断开时尽量释放上游连接（替代已废弃的 req 'aborted'）。
             unbindClientAbort = bindClientAbortToUpstream(res, upstreamReq, 'Anthropic 透传');
 
+            ctx.outcome?.markUpstreamAttempt();
             upstreamReq.end(bodyBuffer);
         });
 

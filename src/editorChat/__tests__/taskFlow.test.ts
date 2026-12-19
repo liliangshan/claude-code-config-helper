@@ -125,6 +125,20 @@ test('left unfinished and completed menus match right-chat draft semantics', asy
     assert.equal(prepared[0], f.data.draft?.text);
 });
 
+test('stopping one editor only cancels its own pending creation and retains finished tasks', async t => {
+    const cwd = await tempWorkspace(t, 'flow-cancel-');
+    const left = await fixture(t, cwd), parallel = await fixture(t, cwd);
+    left.service.createWorkflow(workflow('done', 'completed'));
+    const completed = left.service.getSnapshot();
+    left.service.markWorkflowCreationPending();
+    parallel.service.markWorkflowCreationPending();
+    assert.equal(left.service.hasPendingWorkflowCreation(), true);
+    await left.runtime.cancel(true);
+    assert.equal(left.service.hasPendingWorkflowCreation(), false);
+    assert.deepEqual(left.service.getSnapshot(), completed);
+    assert.equal(parallel.service.hasPendingWorkflowCreation(), true);
+});
+
 /** The right toolbar adapter still injects its own singleton and composer, rather than adopting a left/runtime service. */
 test('right menu retains its own service and composer when both sides contain workflows', async t => {
     const cwd = await tempWorkspace(t, 'flow-right-adapter-');

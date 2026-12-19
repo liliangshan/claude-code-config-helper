@@ -10,7 +10,9 @@ const { EditorContinuation } = require('../continuation') as typeof import('../c
 const { LlsTaskService } = require('../../llsTask/service') as typeof import('../../llsTask/service');
 
 /** Local lifecycle errors remain explicit and cannot be used to reach another or revoked CLI capability. */
-test('independent relay denies wrong paths, old tokens and stopped generations with nonempty errors', async () => {
+test('independent relay denies wrong paths, old tokens and stopped generations with nonempty errors', async t => {
+    const { Logger } = require('../../logger') as typeof import('../../logger');
+    const warn = t.mock.method(Logger, 'warn', () => {});
     let providers = 0;
     const manager = { getProviderWithSecret: async () => { providers++; throw new Error('Must not reach provider'); } } as any;
     const service = new LlsTaskService(manager);
@@ -31,11 +33,13 @@ test('independent relay denies wrong paths, old tokens and stopped generations w
         await relay.start(); relay.configure(settings);
         await rejected(`${relay.url}/v1/messages`, 'EDITOR_RELAY_INACTIVE');
         relay.active = true;
+        const warningsBefore = warn.mock.callCount();
         await rejected(`${new URL(relay.url).origin}/${randomUUID()}/v1/messages`, 'EDITOR_RELAY_REJECTED');
         await rejected(`${relay.url}/login`, 'EDITOR_RELAY_REJECTED');
         await rejected(`${relay.url}/v1/messages`, 'EDITOR_RELAY_REJECTED', 'GET');
         const previous = relay.url; relay.configure(settings);
         await rejected(`${previous}/v1/messages`, 'EDITOR_RELAY_REJECTED');
+        assert.equal(warn.mock.callCount(), warningsBefore);
         relay.abort();
         await rejected(`${relay.url}/v1/messages`, 'EDITOR_RELAY_INACTIVE');
         await rejected(`${relay.url}/tools`, 'EDITOR_RELAY_INACTIVE');

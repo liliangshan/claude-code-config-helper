@@ -31,7 +31,7 @@ import { requestUsageRegistry, type RequestUsageRegistry } from '../chatRuntime/
 import { createRequestUsageContext, readRequestSessionId, type RequestUsageContext } from './requestUsage';
 import { isClaudeCodeSideTrackRequest } from './taskRequestInjection';
 import { isClaudeCompactCommandRequest } from './summCommand';
-import { CompactionFailureGuard, forwardDedicatedCompaction, writeCompactionFailure } from './compactionFailure';
+import { CompactionFailureGuard, forwardDedicatedCompaction } from './compactionFailure';
 import type {
     ApiType,
     CurrentModelSelection,
@@ -390,8 +390,9 @@ export function createRelayRouter(deps: RelayRouterDeps): RelayRequestHandler {
             return;
         }
         const compactCommandTriggered = isClaudeCompactCommandRequest(parsedBody);
+        const isChat = compactCommandTriggered || !isClaudeCodeSideTrackRequest(parsedBody as Record<string, unknown>);
         const messages = (parsedBody as { messages?: unknown }).messages;
-        const llsTaskCreateTriggered = !compactCommandTriggered && !!llsTaskService
+        const llsTaskCreateTriggered = isChat && !compactCommandTriggered && !!llsTaskService
             && !llsTaskService.hasActiveWorkflow()
             && isLlsCcaiTaskTriggered(messages);
         if (llsTaskCreateTriggered) {
@@ -409,21 +410,20 @@ export function createRelayRouter(deps: RelayRouterDeps): RelayRequestHandler {
         const compactionModel = compactionConfig?.enabled ? parseModelField({ model: compactionConfig.model }) : null;
         const compactionSessionId = readRequestSessionId(parsedBody);
         /** Report preflight failures through the same frozen request identity so neither recovery nor compaction waits remain armed. */
-        const failCompaction = (reason: string): void => {
-            compactionFailures.fail(compactionSessionId);
+        const failCompaction = (reason?: string): void => {
             const usageContext = createRequestUsageContext(parsedBody, route, compactionModel?.providerId ?? '', compactionModel?.modelId ?? '', true);
             const info = { route, providerId: usageContext.providerId, modelId: usageContext.modelId, usageContext };
             observeRecovery?.(info);
             onUpstreamRequestStart?.(info);
             const outcome = new RequestOutcomeReporter(usageContext, deps.onUpstreamRequestOutcome);
-            try { writeCompactionFailure(res, reason, outcome); }
+            try { compactionFailures.reject(compactionSessionId, res, outcome, reason); }
             finally {
                 try { outcome.end(res.statusCode); }
                 finally { onUpstreamRequestEnd?.(info); }
             }
         };
         if (compactionConfig?.enabled && compactionFailures.hasFailed(compactionSessionId)) {
-            failCompaction('This compaction already failed; automatic upstream retries are disabled.'); return;
+            failCompaction(); return;
         }
         if (compactCommandTriggered && compactionConfig?.enabled && !compactionModel) {
             failCompaction('The configured compaction model is invalid.'); return;
@@ -485,7 +485,6 @@ export function createRelayRouter(deps: RelayRouterDeps): RelayRequestHandler {
         }
 
         const usageContext = createRequestUsageContext(parsedBody, route, providerId, modelId, compactCommandTriggered, provider.apiType);
-        const isChat = compactCommandTriggered || !isClaudeCodeSideTrackRequest(parsedBody as Record<string, unknown>);
         const archiveTarget = isChat ? target : undefined;
         if (compactCommandTriggered) {
             void deps.debugRecorder?.recordCompactRequest(route, provider.apiType, usageContext.requestId);

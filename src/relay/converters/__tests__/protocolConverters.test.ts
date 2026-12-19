@@ -101,13 +101,16 @@ const tests: TestCase[] = [
                 }]
             });
             assert.strictEqual(result.body.model, 'claude-sonnet');
-            assert.strictEqual(result.body.instructions, 'You are helpful.');
+            assert.strictEqual(result.body.instructions, 'Follow the developer instructions.');
+            assert.deepStrictEqual(result.body.input[0], {
+                role: 'developer', content: [{ type: 'input_text', text: 'You are helpful.' }]
+            });
             assert.strictEqual(result.body.max_output_tokens, 128);
             assert.strictEqual(result.body.stream, true);
             assert.strictEqual(result.body.user, 'u-1');
             assert.deepStrictEqual(result.body.tool_choice, { type: 'function', name: 'lookup' });
             assert.strictEqual(result.body.tools?.[0].name, 'lookup');
-            assert.deepStrictEqual(result.body.input[0], {
+            assert.deepStrictEqual(result.body.input[1], {
                 role: 'user',
                 content: [
                     { type: 'input_text', text: 'hello' },

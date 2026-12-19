@@ -2,6 +2,58 @@
 
 All notable changes to this extension are documented in this file.
 
+## [3.2.155] - 2026-12-19
+
+### Fixed
+
+- Starting a new task flow after completing the previous one now keeps the creation tool available across file reads and other tool calls in both main and parallel chats. A failed replacement leaves the completed workflow intact. Stopping a pending creation does not cancel another conversation's workflow.
+
+### Added
+
+- Supported remote workspaces can send Markdown files alongside images, including in queued tasks. The extension checks the file type, size and contents before handing attachments to the selected conversation. Each message accepts up to five attachments, with a 1 MiB limit per UTF-8 `.md` file.
+
+## [3.2.154] - 2026-12-19
+
+### Changed
+
+- Dedicated compaction logs in main and parallel chats now distinguish local configuration and validation errors from connection failures, upstream HTTP errors and incomplete summaries. They show whether the relay attempted an upstream request and whether it detected summary text and completion before and after conversion.
+- When the extension blocks an automatic retry, the warning now includes `firstFailure` with the original request ID, timestamp, protocol, available upstream status and redacted reason. The local HTTP 400 stays separate from the upstream response. Retry behavior is unchanged.
+
+## [3.2.153] - 2026-12-18
+
+### Fixed
+
+- Main and parallel chats no longer mistake compaction instructions quoted in a previous summary for a new compaction request. Ordinary messages and workflow follow-ups use the chat model again. Real compaction failures still block automatic retries.
+
+### Added
+
+- The desktop queue can continue an unresolved task in its original conversation instead of skipping it. On supported controllers, Android, mobile web and WeChat can also force a continuation while a workflow or retry is idle, without desktop confirmation. The extension sends only `继续` once, without replaying the original text or attachments.
+- Continuations recheck the original session and attempt, leave live generations and approval requests alone, and preserve manual pauses and earlier failure receipts.
+
+## [3.2.152] - 2026-12-18
+
+### Fixed
+
+- Regular Responses chats now place nonblank top-level instructions in the first `developer` message before converting history. A tool update such as `tool_addition` or a history that starts with a non-user message no longer prevents prompt prefix reuse.
+
+### Changed
+
+- Removed routine paste, CLI reuse, message delivery, and task-flow logs. The editor relay still rejects invalid requests with HTTP 403 without logging each `EDITOR_RELAY_REJECTED` warning.
+
+## [3.2.151] - 2026-12-18
+
+### Fixed
+
+- To improve prompt cache reuse across turns, the Responses relay now sends historical `system` messages as `developer` messages in their original positions. Only top-level instructions go before the first user message. A trailing `developer` message is sent as-is, without adding a placeholder user message or making an extra request.
+- This layout now applies to regular Responses chats across all models, with or without Explicit Prompt Cache. Compaction, internal requests, and native web search keep their previous layouts.
+
+## [3.2.150] - 2026-12-18
+
+### Fixed
+
+- Responses requests for `gpt-6.3-astra` and `gpt-astra-last` now reuse the same instruction layout with or without Explicit Prompt Cache. Recognized CLI startup blocks, including embedded MCP status, and restored environment blocks after compaction move ahead of the first user message. Separate notifications stay in place.
+- On supported VS Code runtimes, chat queues now release write access automatically when the extension host exits. Recovery handles interrupted legacy locks without replaying tasks, and queue warnings distinguish active writers from storage errors.
+
 ## [3.2.143] - 2026-12-17
 
 ### Changed

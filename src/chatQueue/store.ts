@@ -1,7 +1,7 @@
 /** @file Per-generation checkpoint under ExtensionContext private storage, never under the project tree. */
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { OwnedFileLock } from '../sharedFiles/ownedFileLock';
+import { QueueWriter } from './writer';
 import { replaceCheckpoint } from '../sharedFiles/checkpoint';
 import { decodeSnapshot, emptyQueue, QueueSnapshot } from './model';
 import { encodeCheckpoint } from './batch';
@@ -9,7 +9,7 @@ import { QueueAttachmentStore, syncQueueDirectory } from './attachments';
 
 /** A lifetime writer lease. A busy/damaged lease or checkpoint is never treated as an empty queue. */
 export class QueueStore {
-    private readonly lock: OwnedFileLock;
+    private readonly lock: QueueWriter;
     private readonly file: string;
     public readonly attachments: QueueAttachmentStore;
     /** The caller supplies extension-managed storage, not a pathname from a Webview. */
@@ -18,7 +18,7 @@ export class QueueStore {
         const dir = path.join(privateStorage, 'chat-queues');
         this.file = path.join(dir, `${key}.json`);
         this.attachments = new QueueAttachmentStore(path.join(dir, `${key}.attachments`));
-        this.lock = new OwnedFileLock(path.join(dir, `${key}.lock`), 'chat');
+        this.lock = new QueueWriter(path.join(dir, `${key}.lock`));
     }
     /** Establish single-writer ownership across extension windows before loading state. */
     public async acquire(): Promise<void> {

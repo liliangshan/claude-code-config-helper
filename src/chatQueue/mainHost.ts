@@ -24,12 +24,13 @@ import { getRecoveryAdapterIdentity, requestRecoveryController } from '../chatRu
 import { getTokenBudgetServiceRef, appendLocalChatMessage } from '../chatRuntime/chatSession';
 import { buildPromptWithAttachments, buildUserDisplaySegments, sendUserMessageToCli } from '../chatRuntime/chatMessaging';
 import { AutoContinueScheduler } from '../llsTask/autoContinue';
+import { getAutoContinueScheduler } from '../taskFlow/taskFlowCommands';
 import { isCliUpdateInProgress } from '../setup/gate';
 import type { ChatComposerAttachment, ChatMessage, MainDraftRequest } from '../chat/protocol';
 import { ChatQueue } from './queue';
-import { readDesktopQueue } from './legacyLock';
+import { desktopQueueError, readDesktopQueue } from './legacyLock';
 import { queueKey, type Dispatch } from './model';
-import { queueMessage, desktopQueueView, modelResponseUpdate, requiresDirectQueueSend, type QueueRequest } from './protocol';
+import { desktopQueueView, modelResponseUpdate, requiresDirectQueueSend, type QueueRequest } from './protocol';
 import { handleQueueAttachment } from './desktopAttachments';
 import { attachmentRowId, bindAttachments, cacheAttachmentRow, canBindAttachments } from './attachmentProjection';
 import { QueueAttachmentError } from './attachments';
@@ -90,15 +91,18 @@ async function resolveCurrent(loc:MainLocation,sid?:string):Promise<MainBinding>
     return resolveMainBinding(loc,sid,{legacyEpoch});
 }
 /** Check real occupancy (including an unfinished remote command), never equate idleness with terminal evidence. */
-function ready(ownPreparing = false):boolean {
-    return !isCliUpdateInProgress() && !isAnyRouteBusy() && !pendingAskUserRequests.size && !queuePermissionPending() && !AutoContinueScheduler.hasPendingWork()
-        && !requestRecoveryController.hasPendingRecovery() && !getTokenBudgetServiceRef()?.isCompactionInFlight(routes.normal.sessionId)
+function ready(ownPreparing = false,replaceWait=false):boolean {
+    return !isCliUpdateInProgress() && !isAnyRouteBusy() && !pendingAskUserRequests.size && !queuePermissionPending()
+        && (replaceWait || (!AutoContinueScheduler.hasPendingWork() && !requestRecoveryController.hasPendingRecovery()))
+        && !getTokenBudgetServiceRef()?.isCompactionInFlight(routes.normal.sessionId)
         && (!mainRemoteToken.commandId || mainRemoteToken.completed === true)
         && (ownPreparing || !hasConversationSend(mainRemoteToken)) && !mainQueueBackgroundBusy();
 }
 /** Idle cleanup requires the original in-memory writer, not merely a missing run ID. */
 function idleMain(h:Host,w=h.waiting){
     return {
+        session:()=>here(h) && (!routes.normal.sessionId || routes.normal.sessionId===h.sid) ? h.sid : undefined,
+        confirmSession:async (sid:string)=>await mainResumeId(h.location.cwd).catch(()=>undefined)===sid,
         outcome:(id:string)=>w && h.waiting===w && mainLease()===w.lease && w.grant.executionId===id && !h.abort && !h.stopping
             && here(h) && ready() && !getLlsTaskService()?.hasActiveWorkflow() && w.lease.terminal!=='stopped'
             ? w.lease.terminal ?? 'unknown' as const : undefined,
@@ -123,7 +127,7 @@ function idleMain(h:Host,w=h.waiting){
 function publish(h:Host):void {
     if (!here(h)) return;
     const source=h.queue.snapshot();
-    const snapshot = desktopQueueView(source,id=>idleMain(h).outcome(id),h.waiting?.grant);
+    const snapshot = desktopQueueView(source,id=>idleMain(h).outcome(id),h.waiting?.grant,!!h.sid);
     const editors = new Set(source.items.filter(i=>i.state==='editing' && i.editor==='main-view').map(i=>i.itemId));
     for (const row of snapshot.items) if (row.state==='editing') row.editableHere=editors.has(row.itemId);
     void getChatViewHost()?.postMessage({type:'queue/snapshot',snapshot});
@@ -149,6 +153,25 @@ async function acquire(loc:MainLocation,binding:MainBinding,sid:string|undefined
         admissionBlocked:()=>changing>0 || resendPending() || !!h.conflict,
         stopping:()=>!!h.stopping,
         canReview:()=>!h.waiting && !h.abort && !mainLease(),
+        followUp:item=>{
+            const w=h.waiting,id=item.execution?.id;
+            if (!id || h.abort || h.stopping || changing || resendPending() || !here(h) || !ready(false,true)) return;
+            const timer=AutoContinueScheduler.followUpWait(), scheduler=getAutoContinueScheduler();
+            if (!timer || (timer!=='idle' && !scheduler)) return;
+            const wait=requestRecoveryController.followUpWait(id,timer!=='idle');
+            if (!wait) return;
+            if (item.state==='running') {
+                const outcome=w && terminalOutcome(w);
+                if (!w || mainLease()!==w.lease || w.grant.executionId!==id || !w.lease.owner || !routes.normal.adapter
+                    || w.grant.continuationId!==item.execution?.continuationId || staleQueueResult(getRecoveryAdapterIdentity(routes.normal.adapter))
+                    || (outcome && outcome!=='unknown')) return;
+            } else if (w || mainLease()) return;
+            return {attempt:JSON.stringify([w?.lease.runId,w?.lease.owner?.turnId,w?.lease.owner?.cycle,wait,timer]),release:()=>{
+                if (timer!=='idle') scheduler?.cancel('explicit queue follow-up');
+                if (wait!=='idle') requestRecoveryController.cancelRecovery('explicit queue follow-up');
+                if (w && h.waiting===w) { releaseMain(w.lease); h.waiting=undefined; }
+            }};
+        },
         recovery:()=>requestRecoveryController,
         predecessor:()=>mainRemoteToken.target===h.target && !mainRemoteToken.completed ? mainRemoteToken.predecessor : undefined,
         changed:()=>{if(here(h)){publish(h);wake(h);}},
@@ -642,10 +665,16 @@ export async function receiveMainRemoteQueue(r: RemoteQueueInput, c: RemoteQueue
     h.link.observe(pinned);
     const {dispatch,...response} = await remoteQueueOperation(h.queue,r,pinned,valid => mainRemoteRuntime.stopRemote!(valid),
         () => mainRemoteRuntime.remoteRunID?.(),() => {if(active())publish(h);},idleMain(h));
-    if(!current())throw Error('STALE_TARGET');
+    if (!current()) {
+        if (dispatch?.continuationId && await h.queue.refuse(dispatch)) publish(h);
+        throw Error('STALE_TARGET');
+    }
     c.runAfterReply(() => {
-        if (!active()) return;
-        if (dispatch) void deliver(h,dispatch).catch(() => warn('队列未能安全写入。')); else wake(h);
+        if (!active() && !dispatch?.continuationId) return;
+        if (!dispatch) return wake(h);
+        void deliver(h,dispatch).then(async ok=>{
+            if (!ok && dispatch.continuationId && await h.queue.refuse(dispatch)) publish(h);
+        }).catch(()=>warn('队列未能安全写入。'));
     });
     return response;
 }
@@ -747,6 +776,15 @@ export async function receiveMainQueue(m:QueueRequest):Promise<void> {
             await h.queue.edit(m.action,m.itemId,m.revision,'main-view',m.text,m.attachments,undefined,live);
         } else if (m.type === 'queue/pick' || m.type === 'queue/preview') {
             await handleQueueAttachment(h.queue,m,'main-view',live,v=>{if(live())void presenter?.postMessage(v);});
+        } else if (m.type === 'queue/continueItem') {
+            // A continuation must resume the displayed CLI session, never a new or fallback conversation.
+            const sid = h.sid;
+            const selected = () => !!sid && !!view && h === owner && live() && !presenter?.mainHistoryReadOnly
+                && h.sid === sid && (!routes.normal.sessionId || routes.normal.sessionId === sid);
+            if (!selected() || await mainResumeId(h.location.cwd) !== sid) throw Error('STALE_TARGET');
+            const grant = await h.queue.continueUnknown(m, selected);
+            publish(h);
+            if (!selected() || !await deliver(h,grant)) await h.queue.refuse(grant);
         } else if (m.type==='queue/stopItem' || m.type==='queue/reviewStop') {
             if(!m.executionId)throw Error('QUEUE_CONFLICT');
             if(m.type==='queue/stopItem'){
@@ -769,7 +807,7 @@ export async function receiveMainQueue(m:QueueRequest):Promise<void> {
         }
         if(!sameView())return;
         if (m.type === 'queue/read') void getChatViewHost()?.postMessage({type:'queue/snapshot',snapshot:null});
-        warn(e instanceof Error && !('code' in e) ? queueMessage(e.message) : '本地队列不可写，请核对工作区或其他窗口；草稿未清除。');
+        warn(desktopQueueError(e));
         if (host) publish(host);
     } finally {
         if (submission) incomingSubmissions--;

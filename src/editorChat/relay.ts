@@ -10,7 +10,7 @@ import { readRequestBody, parseModelField } from '../relay/router';
 import { isClaudeCompactCommandRequest } from '../relay/summCommand';
 import { isClaudeCodeSideTrackRequest } from '../relay/taskRequestInjection';
 import type { RequestArchiveTarget } from '../relay/requestArchive';
-import { CompactionFailureGuard, forwardDedicatedCompaction, writeCompactionFailure } from '../relay/compactionFailure';
+import { CompactionFailureGuard, forwardDedicatedCompaction } from '../relay/compactionFailure';
 import { isLlsCcaiTaskTriggered } from '../llsTask/detector';
 import { relayDiagnosticSecrets } from '../relay/failureDiagnostics';
 import { RequestOutcomeReporter, type RelayRequestOutcome } from '../relay/requestOutcome';
@@ -87,7 +87,7 @@ export class EditorRelay {
      */
     private rejectRequest(res: http.ServerResponse, code: 'EDITOR_RELAY_REJECTED' | 'EDITOR_RELAY_INACTIVE' | 'EDITOR_RELAY_REVOKED'): void {
         if (res.destroyed || res.writableEnded) return;
-        Logger.warn(`[editor-relay] rejected code=${code}`);
+        if (code !== 'EDITOR_RELAY_REJECTED') Logger.warn(`[editor-relay] rejected code=${code}`);
         res.writeHead(403, { 'content-type': 'application/json', 'x-should-retry': 'false' });
         res.end(JSON.stringify({ type: 'error', error: { type: 'permission_error', code,
             message: `Local independent-chat relay rejected this request (${code}); this is not an account-login endpoint.` } }));
@@ -140,21 +140,21 @@ export class EditorRelay {
                 res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(result)); return;
             }
             const compact = isClaudeCompactCommandRequest(body);
-            const triggered = !compact && !this.service.hasActiveWorkflow() && isLlsCcaiTaskTriggered(body.messages);
+            const isChat = compact || !isClaudeCodeSideTrackRequest(body);
+            const triggered = isChat && !compact && !this.service.hasActiveWorkflow() && isLlsCcaiTaskTriggered(body.messages);
             if (triggered) this.service.markWorkflowCreationPending();
             const dedicatedCompaction = compact && !!settings.compactionModel;
             const model = parseModelField({ model: dedicatedCompaction ? settings.compactionModel : settings.normalModel });
             /** Surface configuration failures as terminal outcomes before returning the non-retryable API error. */
-            const failCompaction = (reason: string): void => {
-                this.compactionFailures.fail(sessionId);
+            const failCompaction = (reason?: string): void => {
                 const usageContext = createRequestUsageContext({ metadata: { session_id: sessionId } }, 'normal', model?.providerId ?? '', model?.modelId ?? '', true);
                 const outcome = new RequestOutcomeReporter(usageContext, this.onOutcome);
                 this.onRequest?.(usageContext.requestId);
-                try { writeCompactionFailure(res, reason, outcome); }
+                try { this.compactionFailures.reject(sessionId, res, outcome, reason); }
                 finally { outcome.end(res.statusCode); }
             };
             if (dedicatedCompaction && this.compactionFailures.hasFailed(sessionId)) {
-                failCompaction('This compaction already failed; automatic upstream retries are disabled.'); return;
+                failCompaction(); return;
             }
             if (!model) {
                 if (dedicatedCompaction) { failCompaction('The configured compaction model is invalid.'); return; }
@@ -204,10 +204,10 @@ export class EditorRelay {
                 if (!compact) body = await refreshImageToolsForRequest(body) as Record<string, unknown>;
                 if (!current()) { outcome.fail(undefined, 'client_aborted', true); return rejectStaleModel(); }
                 const context = { req, res, provider, modelId: model.modelId, rawBody: JSON.stringify(body), parsedBody: body,
-                    archiveTarget: compact || !isClaudeCodeSideTrackRequest(body) ? archive : undefined,
+                    archiveTarget: isChat ? archive : undefined,
                     llsTaskCreateTriggered: triggered, compactCommandTriggered: compact, reasoningEffort: compact || settings.reasoningEffort === 'auto' ? undefined : settings.reasoningEffort,
                     usageContext, usageRegistry: this.usageRegistry, usageGeneration, outcome };
-                const dispatch = authorizedAdapter(adapter, compact || !isClaudeCodeSideTrackRequest(body) ? cloud : undefined,this.continuation);
+                const dispatch = authorizedAdapter(adapter, isChat ? cloud : undefined,this.continuation);
                 if (dedicatedCompaction) await this.compactionFailures.forward(sessionId, res, outcome, () => forwardDedicatedCompaction(dispatch, context));
                 else await dispatch.handle(context);
             } catch (error) { outcome.fail('upstream_connect', (error as NodeJS.ErrnoException).code, false, error instanceof Error ? error.message : undefined); throw error; }

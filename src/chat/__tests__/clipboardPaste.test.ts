@@ -101,7 +101,7 @@ test('混合图文保留原生文本粘贴，多张图片独立上传且不记�
     assert.equal(h.event.propagationStopped, true);
     assert.deepEqual(h.uploads, [{ files: [first, second], source: 'paste' }]);
     assert.equal(h.composer.value, '原有内容');
-    assert.equal(JSON.stringify(h.logs).includes('私密正文'), false);
+    assert.equal(h.logs.length, 0);
 });
 
 test('只有图片时阻止默认插入，不重复上传 items 和 files 中的同一图片', async () => {

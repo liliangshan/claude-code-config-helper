@@ -182,6 +182,7 @@ export class RemoteWorkspaceService {
   private resultsServer = false;
   private recentResultsServer = false;
   private forceNextServer = false;
+  private continueItemServer = false;
   private queueConnection = '';
   private queueRequests: Promise<void> = Promise.resolve();
   private readonly queueEdits = new Map<string,{prefix:string; detach:()=>Promise<void>; timer:NodeJS.Timeout}>();
@@ -964,6 +965,7 @@ export class RemoteWorkspaceService {
         this.resultsServer = this.unifiedQueue && frame.remoteResultsV1 === true;
         this.recentResultsServer = this.resultsServer && frame.recentResultsV1 === true;
         this.forceNextServer = this.unifiedQueue && frame.queueForceNextV1 === true;
+        this.continueItemServer = this.unifiedQueue && frame.queueContinueItemV1 === true;
         this.queueConnection = this.queueServer ? frame.connectionId : '';
         diagnostics.hello(frame.connectionId);
         this.epoch = String(frame.epoch);
@@ -1064,7 +1066,7 @@ export class RemoteWorkspaceService {
       this.queueAuthority.reset();this.unifiedQueue=false;
       this.queueConnection = '';
       this.queueServer = false;
-      this.modelServer = false; this.flowServer = false; this.resultsServer = false; this.recentResultsServer = false; this.forceNextServer = false;
+      this.modelServer = false; this.flowServer = false; this.resultsServer = false; this.recentResultsServer = false; this.forceNextServer = false; this.continueItemServer = false;
       this.releaseQueueEdits();
       this.socket = undefined;
       this.scheduleReconnect(() => this.connect());
@@ -1293,6 +1295,7 @@ export class RemoteWorkspaceService {
             seq: statusSeq,requestId,
             isRunning: running,
             inputImages: ready, maxInputImages: ready ? 5 : 0,
+            inputMarkdown: !!same && vscode.workspace.isTrusted,
             artifactGrant:this.artifactServer && same && binding.directoryBinding && binding.artifactOptIn && vscode.workspace.isTrusted ? this.artifactScope(binding):undefined,
             isGenerating: runtime?.remoteRunID ? !!runId : undefined,
             runId: runId || undefined,
@@ -1584,10 +1587,12 @@ export class RemoteWorkspaceService {
         ? remoteModelPicker(this.manager,runtime,JSON.stringify([prefix,grant]),()=>this.projectionSecrets(account),
             ()=>this.directoryQueueBinding(runtime)===grant && !this.stopping.has(runtime) && !this.restarting.has(runtime)
               && !runtime.remoteBusy() && !runtime.remotePreparing?.() && !runtime.remoteWaitingApproval()) : undefined;
+      const currentDirectory=()=>current() && binding?.directoryBinding===true && this.directoryQueueBinding(runtime)===grant
+        && !this.stopping.has(runtime) && !this.restarting.has(runtime) && !runtime.remoteWaitingApproval();
       result = await runtime.receiveRemoteQueue(intent,{
         recentResults:this.recentResultsServer,
-        forceAllowed:()=>this.forceNextServer && current() && binding?.directoryBinding===true && this.directoryQueueBinding(runtime)===grant
-          && !this.stopping.has(runtime) && !this.restarting.has(runtime) && !runtime.remoteWaitingApproval(),
+        forceAllowed:()=>this.forceNextServer && currentDirectory(),
+        continueAllowed:()=>this.continueItemServer && currentDirectory() && this.queueAuthority.allowed(runtime,grant),
         resultsAllowed:()=>this.resultsServer && current() && this.directoryQueueBinding(runtime)===grant,
         models,unified:this.unifiedQueue,
         taskFlow:this.flowServer && binding?.directoryBinding === true ? () =>
@@ -1596,7 +1601,7 @@ export class RemoteWorkspaceService {
         binding:grant,
         desktopSecrets:binding?.directoryBinding === true ? () => this.projectionSecrets(account) : undefined,
         editor:`remote:${prefix}`,current,liveGrant,runAfterReply:fn => {start=fn;},endEdit,
-        sendPreview:bytes=>sendQueuePreview(account,frame.relayId,frame.deadline,bytes),
+        sendPreview:bytes=>sendQueuePreview(account,frame.relayId,frame.deadline,bytes,intent.resourceId?.endsWith('.md')),
         downloadImage:(ref,index) => downloadQueueImage(account,frame.relayId,ref,index,frame.deadline),
         trackEdit:detach => {
           if (!liveGrant()) { void detach().catch(() => {}); return; }
@@ -1613,7 +1618,7 @@ export class RemoteWorkspaceService {
     }
     try {
       if (frame.type === 'queue.preview') {
-        if (code && transportCurrent()) await sendQueuePreview(account,frame.relayId,frame.deadline).catch(()=>{});
+        if (code && transportCurrent()) await sendQueuePreview(account,frame.relayId,frame.deadline,undefined,frame.queue?.resourceId?.endsWith('.md')).catch(()=>{});
         return;
       }
       if (transportCurrent()) this.send({type:'queue.reply',...route,browserId:frame.browserId,requestId:frame.requestId,relayId:frame.relayId,code,queue:result});
@@ -1835,7 +1840,7 @@ export class RemoteWorkspaceService {
     this.queueAuthority.reset();this.unifiedQueue=false;
     this.artifactServer=false;
     this.queueServer = false;
-    this.modelServer = false; this.flowServer = false; this.resultsServer = false; this.recentResultsServer = false; this.forceNextServer = false;
+    this.modelServer = false; this.flowServer = false; this.resultsServer = false; this.recentResultsServer = false; this.forceNextServer = false; this.continueItemServer = false;
     this.queueConnection = '';
     this.generation++;
     this.epoch = "";

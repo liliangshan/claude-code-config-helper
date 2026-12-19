@@ -60,12 +60,56 @@ for(const [index,protocol] of ['anthropic','chat','responses'].entries()) {
         const f=await fixture(t,index);const r=await f.send({...common,system:[{type:'text',text:'# currentDate\n当前时间：fixture'}],
             metadata:{user_id:'fixture',trace:'trace',nested:{x:'ignored'}},messages:[text('user','first'),thinking,text('system','reminder'),text('user','last')]});
         await r.arrayBuffer();assert.equal(r.status,200);assert.equal(f.sent.length,1);const wire=f.sent[0];const turns=wire.messages??wire.input;
-        assert.deepEqual(turns.filter((m:any)=>m.role!=='system'||JSON.stringify(m.content).includes('reminder')).map((m:any)=>m.role),['user','system','user']);
+        const roles=turns.filter((m:any)=>m.role!=='system'||JSON.stringify(m.content).includes('reminder')).map((m:any)=>m.role);
+        assert.deepEqual(roles,index===2 ? ['developer','user','developer','user'] : ['user','system','user']);
         assert.ok(JSON.stringify(turns).includes('reminder'));assert.ok(!JSON.stringify(wire.system??[]).includes('"text":""'));
         if(index===2) assert.deepEqual(wire.metadata,{user_id:'fixture',trace:'trace'});
         if(index===1) {assert.equal(wire.user,'fixture');assert.equal(wire.metadata,undefined);}
     });
 }
+
+test('Responses: send a trailing developer once, then append only actual conversation turns',async t=>{
+    const f=await fixture(t,2);
+    const messages=[text('user','first'),text('system','[SYSTEM NOTIFICATION] fixture')];
+    for (let i=0;i<3;i++) {
+        const r=await f.send({...common,system:'fixture rules',messages});
+        await r.arrayBuffer();assert.equal(r.status,200);
+        assert.equal(f.sent.length,i+1);
+        assert.deepEqual(f.lifecycle(),[i+1,i+1]);
+        const input=f.sent[i].input;
+        if (i===0) {
+            assert.deepEqual(input.map((m:{role:string})=>m.role),['developer','user','developer']);
+            assert.deepEqual(input[2].content,[{type:'input_text',text:messages[1].content}]);
+        } else {
+            assert.deepEqual(input.slice(0,-2),f.sent[i-1].input);
+            assert.deepEqual(input.slice(-2),[
+                {role:'assistant',content:[{type:'output_text',text:'ok'}]},
+                {role:'user',content:[{type:'input_text',text:`next ${i}`}]}
+            ]);
+        }
+        messages.push(text('assistant','ok'),text('user',`next ${i+1}`));
+    }
+});
+
+test('Responses: mixed system tool updates preserve the top-level prefix on the wire',async t=>{
+    const f=await fixture(t,2);
+    const messages: unknown[]=[text('user','first')];
+    for (let i=0;i<2;i++) {
+        const r=await f.send({...common,system:'fixture rules',messages,
+            tools:[{name:'Read',input_schema:{type:'object'}}]});
+        await r.arrayBuffer();assert.equal(r.status,200);
+        assert.equal(f.sent.length,i+1);
+        messages.push({role:'system',content:[{type:'text',text:'catalog update'},
+            {type:'tool_addition',tool:{name:'Read'}}]},text('user','next'));
+    }
+    const [first,later]=f.sent;
+    assert.equal(first.instructions,'Follow the developer instructions.');
+    assert.equal(later.instructions,first.instructions);
+    assert.deepEqual(later.tools,first.tools);
+    assert.deepEqual(later.input,[...first.input,
+        {role:'developer',content:[{type:'input_text',text:'catalog update'}]},
+        {role:'user',content:[{type:'input_text',text:'next'}]}]);
+});
 
 test('R16 OpenAI converters explain unsupported metadata without echoing values',()=>{
     for(const convert of [convertAnthropicToOpenAIChat,convertAnthropicToOpenAIResponses]) {

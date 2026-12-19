@@ -163,6 +163,7 @@ test('recheck after async beforeSubmit prevents stale sends', async () => {
         AutoContinueScheduler.setBeforeSubmit(() => new Promise<void>(resolve => { release = resolve; }));
         const version = (AutoContinueScheduler as any).version;
         const run = (scheduler as any).runIfCurrent(version);
+        assert.equal(AutoContinueScheduler.followUpWait(),undefined,'a fired timer is no longer a dormant wait');
         if (cancel) scheduler.cancel('user_cancel'); else blocked = true;
         release(); await run;
         assert.equal(sent, 0);

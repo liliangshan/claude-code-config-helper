@@ -2,8 +2,6 @@
  * @file OpenAI 风格显式 Prompt Cache 的纯请求处理函数。
  */
 
-import type { OpenAIResponsesInputItem } from './converters/anthropicToOpenAIResponses';
-
 /** 显式缓存写入结果。 */
 export interface ExplicitPromptCacheResult {
     /** 是否写入了完整显式缓存参数。 */
@@ -87,10 +85,7 @@ export function applyChatExplicitPromptCache(
 
 /** 可写入显式缓存字段的最小 Responses 请求结构。 */
 export interface ResponsesExplicitCacheBody {
-    /** 仅已验证的目标模型使用 developer 前缀，其他模型保持原样。 */
-    model?: unknown;
-    input?: OpenAIResponsesInputItem[];
-    /** 原始顶层系统指令；缓存网关要求此字段非空。 */
+    /** 网关要求此字段非空，但缓存策略不决定其位置或内容。 */
     instructions?: string;
     /** 会话级缓存分组键。 */
     prompt_cache_key?: string;
@@ -98,63 +93,16 @@ export interface ResponsesExplicitCacheBody {
     prompt_cache_options?: { mode: 'explicit'; ttl: '30m' };
 }
 
-// The gateway requires non-empty instructions even when reusable text is in input.
-const RESPONSES_GATEWAY_INSTRUCTIONS = 'Follow the developer instructions.';
-
-/** Only recognize the CLI's initial environment + deferred-tool catalog, never a later reminder. */
-function isStartupEnvironment(text: string): boolean {
-    return /^# Environment\r?\nYou have been invoked in the following environment:[ \t]*\r?\n - Primary working directory: /.test(text)
-        && /^ - Platform: /m.test(text)
-        && /^The following deferred tools are now available via ToolSearch\./m.test(text)
-        && /\nToday's date is \d{4}-\d{2}-\d{2}\.\s*$/.test(text)
-        && !/<(?:system-reminder|task-notification)\b/i.test(text);
-}
-
-/**
- * Place only the two known instruction sources ahead of the first user item for the Astra routes.
- * Work on a fresh wire array. Never sort history, split tool pairs, or use user text as instructions.
- * The leading developer item also makes repeated application a no-op.
- */
-function arrangeResponsesPrefix(body: ResponsesExplicitCacheBody, instructions: string, includeEnvironment: boolean): void {
-    if (body.model !== 'gpt-6.3-astra' && body.model !== 'gpt-astra-last') return;
-    const input = body.input;
-    if (!input?.length) return;
-    const first = input[0], second = input[1];
-    if (!('role' in first) || first.role !== 'user') return;
-    const prefix: OpenAIResponsesInputItem = { role: 'developer', content: [{ type: 'input_text', text: instructions }] };
-    const ordered = [prefix, ...input];
-    if (includeEnvironment && second && 'role' in second && second.role === 'system' && second.content.length === 1) {
-        const part = second.content[0];
-        if (part.type === 'input_text' && isStartupEnvironment(part.text)) {
-            ordered[1] = { role: 'developer', content: second.content };
-            ordered[2] = first;
-        }
-    }
-    body.input = ordered;
-    body.instructions = RESPONSES_GATEWAY_INSTRUCTIONS;
-}
-
-/**
- * 为 OpenAI Responses 请求原地写入显式缓存字段。
- *
- * 仅在会话与指令校验成功后调整目标模型的前缀，不生成 Chat 专用断点。
- *
- * @param body 已转换的 Responses 请求体。
- * @param sessionId 严格提取的会话 ID。
- * @param layout 内部请求保留原布局；只有确认了原始位置才允许移动 CLI 环境块。
- * @returns 是否成功应用及未应用原因。
- */
+/** 仅写入 Responses 缓存参数；指令布局由协议转换器独立决定。 */
 export function applyResponsesExplicitPromptCache(
     body: ResponsesExplicitCacheBody,
-    sessionId: string,
-    layout: 'original' | 'instructions' | 'cli-startup' = 'instructions'
+    sessionId: string
 ): ExplicitPromptCacheResult {
     const normalizedSessionId = sessionId.trim();
     if (!normalizedSessionId) return { applied: false, reason: 'missing_session_id' };
     if (typeof body.instructions !== 'string' || !body.instructions.trim()) {
         return { applied: false, reason: 'missing_instructions' };
     }
-    if (layout !== 'original') arrangeResponsesPrefix(body, body.instructions, layout === 'cli-startup');
     body.prompt_cache_key = normalizedSessionId;
     body.prompt_cache_options = { mode: 'explicit', ttl: '30m' };
     return { applied: true };

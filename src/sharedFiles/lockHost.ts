@@ -73,7 +73,11 @@ let chatEvidence:Promise<LockHost>|undefined;
 /** Ordinary locks retain the original boot/namespace-only probe; only chat requests machine identity. */
 export function lockHost(chat:boolean):Promise<LockHost> {
     if (!chat) return ordinary ??= detect(false).catch(()=>({scope:'unknown'}));
-    return chatEvidence ??= detect(true).catch(()=>({scope:'unknown'}));
+    // A transient startup probe failure must not disable legacy recovery until the next reload.
+    return chatEvidence ??= detect(true).catch(():LockHost=>({scope:'unknown'})).then(result=>{
+        if (!result.host || !result.boot || !result.started) chatEvidence=undefined;
+        return result;
+    });
 }
 
 /** Bind both digests to this acquisition so a truncated or damaged boot field never implies a reboot. */

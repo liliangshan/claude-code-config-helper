@@ -100,7 +100,7 @@ export class ConfirmedQueues implements QueueAuthority {
             timer.unref();
             this.flights.set(binding,{owner,queue,event,timer});
             this.send(fitMailFrame({...owner.route,type:'queue.ended',queueId:queue.id,itemId:event.itemId,
-                runId:event.executionId,status:event.status,occurredAt:event.occurredAt,
+                runId:event.receiptId ?? event.executionId,status:event.status,occurredAt:event.occurredAt,
                 result:reply?.text,truncated:!!event.truncated||!!reply?.truncated},'result','truncated'));
         })().catch(()=>{/* The original checkpoint owns retries, even after an interrupted connection. */})
             .finally(()=>{this.sending.delete(binding);});
@@ -109,7 +109,7 @@ export class ConfirmedQueues implements QueueAuthority {
     async saved(f:QueueRoute & {queueId:string;itemId:string;runId:string;status:string}):Promise<void>{
         for(const [binding,flight] of this.flights){
             const {owner,event,queue}=flight;
-            if(f.queueId!==queue.id||event.executionId!==f.runId||event.itemId!==f.itemId||event.status!==f.status||!this.matches(owner,f))continue;
+            if(f.queueId!==queue.id||(event.receiptId ?? event.executionId)!==f.runId||event.itemId!==f.itemId||event.status!==f.status||!this.matches(owner,f))continue;
             clearTimeout(flight.timer);
             try { await queue.ackResult(event); }
             finally {if(this.flights.get(binding)===flight)this.flights.delete(binding);}

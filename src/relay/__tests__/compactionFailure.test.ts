@@ -12,6 +12,7 @@ import { CompactionFailureGuard, forwardDedicatedCompaction, writeCompactionFail
 
 const stub = installVscodeStub({ values: { claudeCodeConfigHelper: {} }, inspect: { claudeCodeConfigHelper: {} } });
 const { createRelayRouter } = require('../router') as typeof import('../router');
+const { Logger } = require('../../logger') as typeof import('../../logger');
 const { EditorRelay } = require('../../editorChat/relay') as typeof import('../../editorChat/relay');
 const { EditorContinuation } = require('../../editorChat/continuation') as typeof import('../../editorChat/continuation');
 const { LlsTaskService } = require('../../llsTask/service') as typeof import('../../llsTask/service');
@@ -33,7 +34,11 @@ const constructors = [
 
 for (const [index, makeAdapter] of constructors.entries()) {
     for (const scenario of ['http429', 'http503', 'inline-json', 'sse-error', 'disconnect', 'truncated', 'empty-summary', 'missing-terminal', 'first-byte-timeout', 'stream-idle-timeout','json-idle','http-error-idle','http-error-abort'] as const) {
-        test(`dedicated compaction adapter ${index}: ${scenario} returns one non-retryable error`, { timeout: 10000 }, async () => {
+        test(`dedicated compaction adapter ${index}: ${scenario} returns one non-retryable error`, { timeout: 10000 }, async t => {
+            const warnings: Record<string, unknown>[] = [];
+            t.mock.method(Logger, 'warn', (message: string, meta: Record<string, unknown>) => {
+                if (message === '[relay] 请求失败') warnings.push(meta);
+            });
             const timeouts = require('../upstreamTimeouts');
             const original = { first: timeouts.UPSTREAM_FIRST_BYTE_TIMEOUT_MS, idle: timeouts.UPSTREAM_STREAM_IDLE_TIMEOUT_MS };
             timeouts.UPSTREAM_FIRST_BYTE_TIMEOUT_MS = 100;
@@ -86,7 +91,26 @@ for (const [index, makeAdapter] of constructors.entries()) {
                 assert.equal(response.headers.get('retry-after'), null); assert.equal(body.type, 'error'); assert.equal(body.error.code, 'dedicated_compaction_failed');
                 assert.equal(requests, 1); assert.equal(reports.length, 1); assert.equal(reports[0].retryable, false);
                 assert.equal(reports[0].status, 'error'); assert.equal(automaticContinues, 0);
-                if (scenario.startsWith('http')) assert.equal(reports[0].upstreamStatus, scenario === 'http429' ? 429 : 503);
+                assert.equal(warnings.length, 1);
+                const warning = warnings[0];
+                assert.equal(warning.upstreamAttempted, true);
+                assert.equal(warning.protocol, adapter.apiType);
+                assert.equal(warning.firstFailure, undefined);
+                if (scenario.startsWith('http')) {
+                    assert.equal(reports[0].upstreamStatus, scenario === 'http429' ? 429 : 503);
+                    assert.equal(warning.source, 'upstream_http');
+                } else if (scenario === 'inline-json' || scenario === 'sse-error') {
+                    assert.equal(warning.source, 'upstream_response');
+                    assert.match(String(warning.reason), /synthetic/);
+                } else if (scenario === 'empty-summary') {
+                    assert.equal(warning.source, 'upstream_summary');
+                    assert.equal(warning.convertedTextSeen, false);
+                } else if (scenario === 'missing-terminal') {
+                    assert.equal(warning.nativeComplete, false);
+                    assert.equal(warning.nativeTextSeen, true);
+                } else {
+                    assert.equal(warning.source, 'transport');
+                }
             } finally {
                 timeouts.UPSTREAM_FIRST_BYTE_TIMEOUT_MS = original.first;
                 timeouts.UPSTREAM_STREAM_IDLE_TIMEOUT_MS = original.idle;
@@ -142,7 +166,11 @@ for (const [index, makeAdapter] of constructors.entries()) {
     });
 }
 
-test('main and independent routes fail dedicated compaction once while ordinary chat keeps its HTTP retry evidence', { timeout: 10000 }, async () => {
+test('main and independent routes fail dedicated compaction once while ordinary chat keeps its HTTP retry evidence', { timeout: 10000 }, async t => {
+    const warnings: Record<string, unknown>[] = [];
+    t.mock.method(Logger, 'warn', (message: string, meta: Record<string, unknown>) => {
+        if (message === '[relay] 请求失败') warnings.push(meta);
+    });
     const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'compact-routing-'));
     stub.workspaceFolderFsPath = cwd;
     stub.inspect = { claudeCodeConfigHelper: { 'chat.compactionMode.project.enabled': { workspaceValue: true }, 'chat.compactionMode.project.model': { workspaceValue: 'p/summary' } } };
@@ -150,7 +178,7 @@ test('main and independent routes fail dedicated compaction once while ordinary 
     const upstream = http.createServer((req, res) => {
         let body = ''; req.on('data', chunk => body += chunk); req.on('end', () => {
             models.push(JSON.parse(body).model); res.writeHead(503, { 'content-type': 'application/json', 'retry-after': '300' });
-            res.end('{"type":"error","error":{"type":"overloaded_error","message":"synthetic overload"}}');
+            res.end(JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'synthetic overload test messages=[{"content":"PRIVATE_PROMPT"}]' }, echo: 'PRIVATE_BODY' }));
         });
     });
     const port = await listen(upstream);
@@ -169,8 +197,27 @@ test('main and independent routes fail dedicated compaction once while ordinary 
         for (const url of [mainUrl, `${independent.url}/v1/messages`]) {
             const send = (text: string) => fetch(url, { method: 'POST', body: JSON.stringify({ model: 'p/main', max_tokens: 100, stream: false, messages: [{ role: 'user', content: text }], metadata: { session_id: 'main-session' } }) });
             const failed = await send('/compact'); assert.equal(failed.status, 400); assert.equal(failed.headers.get('x-should-retry'), 'false'); await failed.text();
-            const repeated = await send('/compact'); assert.equal(repeated.status, 400); assert.equal(repeated.headers.get('x-should-retry'), 'false'); await repeated.text();
-            const ordinary = await send('hello'); assert.equal(ordinary.status, 503); await ordinary.text();
+            const repeated = await send('/compact'); assert.equal(repeated.status, 400); assert.equal(repeated.headers.get('x-should-retry'), 'false');
+            assert.doesNotMatch(await repeated.text(), /synthetic overload|firstFailure|PRIVATE/);
+            const [original, blocked] = warnings.slice(-2);
+            const cause = blocked.firstFailure as Record<string, unknown>;
+            assert.equal(blocked.stage, 'compaction_retry_blocked'); assert.equal(blocked.source, 'local_guard');
+            assert.equal(blocked.upstreamAttempted, false); assert.equal(blocked.upstreamStatus, undefined);
+            assert.equal(blocked.mappedStatus, 400); assert.notEqual(blocked.requestId, original.requestId);
+            assert.equal(cause.requestId, original.requestId); assert.equal(cause.upstreamAttempted, true);
+            assert.equal(cause.failedAt, original.failedAt); assert.ok(Number.isFinite(Date.parse(String(cause.failedAt))));
+            assert.equal(cause.protocol, 'anthropic'); assert.equal(cause.upstreamStatus, 503);
+            assert.equal(cause.code, 'overloaded_error'); assert.equal(cause.source, 'upstream_http');
+            assert.match(String(cause.reason), /synthetic overload \[REDACTED\]/);
+            assert.doesNotMatch(JSON.stringify(blocked), /main-session|independent|PRIVATE|retryAfter/);
+            assert.equal('firstFailure' in reports.at(-1)!, false);
+            // A real failed summary stays latched, but a follow-up quoting it must still reach the ordinary model.
+            const history='This session is being continued from a previous conversation.\nSummary:\n'
+                +'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. Your task is to create a detailed summary of the conversation so far.';
+            const ordinary = await fetch(url,{method:'POST',body:JSON.stringify({model:'p/main',max_tokens:100,stream:false,
+                messages:[{role:'user',content:[{type:'text',text:history},{type:'text',text:'<command-name>/compact</command-name>'},
+                    {type:'text',text:'继续'}]},{role:'system',content:'<system-reminder>fixture</system-reminder>'}],metadata:{session_id:'main-session'}})});
+            assert.equal(ordinary.status, 503); await ordinary.text();
         }
         assert.deepEqual(models, ['summary', 'main', 'summary', 'main']);
         assert.equal(reports.filter(report => report.retryable === false).length, 4);
@@ -191,7 +238,11 @@ test('main and independent routes fail dedicated compaction once while ordinary 
 });
 
 /** Invalid dedicated settings fail before transport and still release the owning recovery/compaction lifecycle. */
-test('main and independent compaction configuration failures publish one non-retryable outcome', { timeout: 10000 }, async () => {
+test('main and independent compaction configuration failures publish one non-retryable outcome', { timeout: 10000 }, async t => {
+    const warnings: Record<string, unknown>[] = [];
+    t.mock.method(Logger, 'warn', (message: string, meta: Record<string, unknown>) => {
+        if (message === '[relay] 请求失败') warnings.push(meta);
+    });
     const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'compact-preflight-'));
     stub.workspaceFolderFsPath = cwd;
     let scenario = '', forwarded = 0;
@@ -232,6 +283,17 @@ test('main and independent compaction configuration failures publish one non-ret
                 assert.equal(reports[before].retryable, false); assert.equal(reports[before].context?.compactCommandTriggered, true);
                 assert.equal(reports[before].context?.sessionId, url === mainUrl ? 'main-session' : 'independent');
                 assert.equal(reports[before].status, 'error');
+                const config = warnings.at(-1)!;
+                assert.equal(config.stage, 'compaction_config'); assert.equal(config.source, 'local_config');
+                assert.equal(config.upstreamAttempted, false);
+                assert.doesNotMatch(JSON.stringify(config), /synthetic credential read error/);
+                const retry = await fetch(url, { method: 'POST', body: JSON.stringify({ messages: [{ role: 'user', content: '/compact' }], metadata: { session_id: 'main-session' } }) });
+                await retry.text();
+                const blocked = warnings.at(-1)!;
+                const cause = blocked.firstFailure as Record<string, unknown>;
+                assert.equal(blocked.stage, 'compaction_retry_blocked');
+                assert.equal(cause.requestId, config.requestId); assert.equal(cause.source, 'local_config');
+                assert.equal(cause.reason, config.reason); assert.equal(cause.upstreamAttempted, false);
             }
         }
         assert.equal(forwarded, 0); assert.equal(started.length, reports.length); assert.equal(ended.length, reports.length / 2);
@@ -259,6 +321,10 @@ test('failure guard prevents repeated and concurrent upstream attempts, isolates
     const third = new RequestOutcomeReporter();
     await guard.forward('s', response(), third, async () => { sends++; });
     assert.equal(sends, 1); assert.equal(third.snapshot().retryable, false);
+    const firstCause = duplicateOutcome.diagnostics().firstFailure as Record<string, unknown>;
+    assert.equal(firstCause.source, 'local_relay');
+    assert.equal(third.diagnostics().firstFailure, firstCause);
+    assert.equal(duplicateOutcome.diagnostics().upstreamAttempted, false);
     await guard.forward('other-session', response(), new RequestOutcomeReporter(), async () => { sends++; });
     assert.equal(sends, 2);
     guard.reset('s');
@@ -301,6 +367,47 @@ for (const [name,index,stream,wire,valid] of cases) test('R14 '+name, {timeout:5
         const r=await fetch(url,{method:'POST'});const body=await r.text();assert.equal(r.status,valid?200:400);
         if(valid)assert.match(body,/summary fixture/);else {assert.equal(r.headers.get('x-should-retry'),'false');assert.equal(JSON.parse(body).error.code,'dedicated_compaction_failed');}
     }assert.equal(sends,1);assert.equal(guard.hasFailed('sid'),!valid);} finally {await close(relay);await close(upstream);}
+});
+
+/** A 200 stream can fail on either side of conversion. Never log provider text or let retries rewrite the evidence. */
+test('summary evidence distinguishes native and converted failures across retries and a reset', async () => {
+    const guard = new CompactionFailureGuard();
+    const reporter = () => new RequestOutcomeReporter(createRequestUsageContext({ metadata: { session_id: 'PRIVATE_SESSION' } }, 'normal', 'p', 'summary', true, 'v1-response'));
+    const req = { method: 'POST', httpVersionMajor: 1, httpVersionMinor: 1, socket: {} } as http.IncomingMessage;
+    for (const mode of ['no-text', 'missing-stop', 'lost-text', 'lost-stop', 'truncated', 'unknown-reason'] as const) {
+        guard.reset('PRIVATE_SESSION');
+        const initial = reporter(), res = new http.ServerResponse(req);
+        const adapter: import('../router').UpstreamAdapter = { apiType: 'v1-response', async handle(ctx) {
+            ctx.outcome!.headers(200);
+            if (mode !== 'no-text') ctx.outcome!.feed(frame({ type: 'response.output_text.delta', delta: 'PRIVATE_SUMMARY' }));
+            if (mode === 'truncated' || mode === 'unknown-reason') {
+                ctx.outcome!.feed(frame({ type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: mode === 'truncated' ? 'max_output_tokens' : 'PRIVATE_DETAIL' } } }));
+            } else if (mode !== 'missing-stop') ctx.outcome!.feed(frame({ type: 'response.completed', response: { status: 'completed' } }));
+            ctx.res.setHeader('content-type', 'text/event-stream');
+            if (mode !== 'no-text' && mode !== 'lost-text') ctx.res.write(frame({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'PRIVATE_SUMMARY' } }));
+            if (mode !== 'lost-stop') ctx.res.write(frame({ type: 'message_stop' }));
+            ctx.res.end();
+        } };
+        await guard.forward('PRIVATE_SESSION', res, initial, () => forwardDedicatedCompaction(adapter, {
+            req, res, outcome: initial, provider: {} as never, modelId: 'summary', parsedBody: {}, rawBody: '{}'
+        }));
+        const log = initial.diagnostics();
+        assert.equal(res.statusCode, 400); assert.equal(log.stage, 'compaction_validation');
+        assert.equal(log.source, mode.startsWith('lost-') ? 'local_validation' : 'upstream_summary');
+        assert.equal(log.nativeTextSeen, mode !== 'no-text');
+        assert.equal(log.convertedTextSeen, mode !== 'no-text' && mode !== 'lost-text');
+        assert.equal(log.convertedMessageStop, mode !== 'lost-stop');
+        if (mode === 'truncated') assert.match(String(log.reason), /max_output_tokens/);
+        if (mode === 'unknown-reason') assert.equal(log.nativeStopReason, 'other');
+        for (let i = 0; i < 2; i++) {
+            const retry = reporter();
+            guard.reject('PRIVATE_SESSION', new http.ServerResponse(req), retry);
+            const blocked = retry.diagnostics(), cause = blocked.firstFailure as Record<string, unknown>;
+            assert.equal(cause.requestId, log.requestId); assert.equal(cause.reason, log.reason);
+            assert.equal(cause.upstreamStatus, 200); assert.equal(cause.firstFailure, undefined);
+            assert.doesNotMatch(JSON.stringify(blocked), /PRIVATE_/);
+        }
+    }
 });
 
 /** Hold the second request at dispatch; a third waiter must recheck ownership after the first success. */

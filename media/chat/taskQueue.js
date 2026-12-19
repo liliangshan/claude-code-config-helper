@@ -141,6 +141,12 @@ window.createChatQueuePanel = function (root, post, language, stopLabel, copyTex
 };
     /** Short text on the live stop control; its tooltip retains the full response-specific label. */
     const stopLabels = {en:'Stop task',zh:'停止任务',tw:'停止任務',ja:'タスクを停止',ko:'작업 중지',fr:'Arrêter la tâche',de:'Aufgabe stoppen'};
+    const continueHints = {
+        zh:'继续当前任务：只发送「继续」，不重发原文或附件', tw:'繼續目前任務：只傳送「继续」，不重送原文或附件',
+        en:'Continue the current task without resending its prompt or files', ja:'元の指示や添付ファイルを再送せずに現在のタスクを再開',
+        ko:'원문이나 첨부 파일을 다시 보내지 않고 현재 작업 계속', fr:'Reprendre la tâche en cours sans renvoyer la demande ni les fichiers',
+        de:'Aktuelle Aufgabe fortsetzen, ohne Text oder Anhänge erneut zu senden'
+    };
     const copyLabels = {en:'Copy',zh:'复制',tw:'複製',ja:'コピー',ko:'복사',fr:'Copier',de:'Kopieren'};
     /** Use the existing chat language, including Simplified/Traditional Chinese. */
     function locale() { const k = String(language()).toLowerCase(); return /zh-(tw|hant)/.test(k) ? 'tw' : k.split('-')[0]; }
@@ -326,8 +332,15 @@ window.createChatQueuePanel = function (root, post, language, stopLabel, copyTex
         const held = !running && items.find(i => i.state === (s?.unknownId ? 'unknown' : 'running'));
         if (held && (s.unknownId || s.idleId)) {
             const executionId = s.unknownId || s.idleId;
-            actions.append(button(reason.stop, () => post({type:s.unknownId?'queue/reviewStop':'queue/stopItem',
-                queueId:s.queueId,version:s.version,itemId:held.itemId,revision:held.revision,executionId}), 'hold'));
+            const target = {queueId:s.queueId,version:s.version,itemId:held.itemId,revision:held.revision,executionId};
+            if (s.unknownId && s.canContinue) {
+                const follow = button(w[3], () => post({type:'queue/continueItem',...target}), 'continue');
+                follow.className = 'task-queue__resume';
+                follow.title = continueHints[locale()] || continueHints.en;
+                actions.append(follow);
+            } else {
+                actions.append(button(reason.stop, () => post({type:s.unknownId?'queue/reviewStop':'queue/stopItem',...target}), 'hold'));
+            }
         }
         if (running) {
             const text = stopLabel();

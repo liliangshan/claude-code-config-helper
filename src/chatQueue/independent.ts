@@ -5,7 +5,7 @@ import type { ChatComposerAttachment, ChatMessage } from '../chat/protocol';
 import { ChatQueue, type Completion } from './queue';
 import type { Dispatch, Outcome, QueueIdentity } from './model';
 import { queueKey } from './model';
-import { QueuePreparationError, queueMessage, desktopQueueView, modelResponseUpdate, requiresDirectQueueSend, type QueueMessage, type QueueRequest, type QueueView } from './protocol';
+import { QueuePreparationError, desktopQueueView, modelResponseUpdate, requiresDirectQueueSend, type QueueMessage, type QueueRequest, type QueueView } from './protocol';
 import { handleQueueAttachment } from './desktopAttachments';
 import { QueueAttachmentError } from './attachments';
 import { isResultRead, remoteQueueOperation, type RemoteQueueInput, type RemoteQueueContext } from './remote';
@@ -15,7 +15,7 @@ import type { CliWriteObserver } from '../chat/cli/types';
 import { QueueLink } from './link';
 import { captureHistory, historyPage, readQueueResult, replyQueueResult } from './historyHost';
 import { readRemoteResults } from './remoteResults';
-import { readDesktopQueue } from './legacyLock';
+import { desktopQueueError, readDesktopQueue } from './legacyLock';
 
 interface Hooks {
     runtime:RemoteRuntime;
@@ -34,6 +34,8 @@ interface Hooks {
     /** Forget only the original logical dispatch after its durable stop. */
     settled(grant:Dispatch):void;
     ready(ownWrite:boolean):boolean;
+    /** Resolve only a dormant task-flow timer or a pending retry of this runtime. */
+    followUp?(id:string,grant?:Dispatch):{attempt:string;release:()=>void}|undefined;
     /** An explicit stop in progress is a temporary write gate, not an untracked predecessor. */
     stopping():boolean;
     send(grant:Dispatch,text:string,attachments?:ChatComposerAttachment[],observe?:CliWriteObserver):Promise<void>;
@@ -77,6 +79,18 @@ export class IndependentQueue {
                 admissionBlocked:()=>this.fenced>0,
                 stopping:this.hooks.stopping,
                 canReview:()=>!this.active && !this.atWrite,
+                followUp:item=>{
+                    const a=this.active,id=item.execution?.id;
+                    if (!id || this.atWrite || this.fenced || !this.current(s)) return;
+                    if (item.state==='running' ? (!a || a.slot!==s || !a.invoked || a.grant.executionId!==id
+                        || a.grant.continuationId!==item.execution?.continuationId) : !!a) return;
+                    const wait=this.hooks.followUp?.(id,a?.grant);
+                    if (!wait) return;
+                    return {attempt:wait.attempt,release:()=>{
+                        wait.release();
+                        if(a && this.active===a){this.active=undefined;this.hooks.settled(a.grant);}
+                    }};
+                },
                 recovery:this.hooks.recovery,
                 predecessor:this.hooks.predecessor, changed:()=>{if(this.current(s)){this.publish(s);this.wake();}},
                 desktopBinding:this.hooks.desktopBinding,
@@ -89,7 +103,9 @@ export class IndependentQueue {
     }
     /** Reuse identical idle evidence for local and remote stop requests. */
     private idle(s:Slot,a=this.active){
+        const generation=this.generation;
         return {
+            session:()=>!this.fenced && generation===this.generation && this.current(s) ? this.hooks.runtime.data.cliSessionId : undefined,
             outcome:(id:string)=>a && a===this.active && a.slot===s && a.invoked && a.grant.executionId===id && this.current(s)
                 ? this.hooks.idleOutcome(a.grant) : undefined,
             forceTarget:(id:string)=>a && a===this.active && a.slot===s && a.invoked && a.grant.executionId===id
@@ -106,7 +122,7 @@ export class IndependentQueue {
         if(!this.current(s))return;
         const v=s.q.snapshot();
         const editors=new Map(v.items.filter(i=>i.state==='editing').map(i=>[i.itemId,i.editor]));
-        this.hooks.publish(desktopQueueView(v,this.idle(s).outcome,this.active?.grant),item=>editors.get(item));
+        this.hooks.publish(desktopQueueView(v,this.idle(s).outcome,this.active?.grant,!!this.hooks.runtime.data.cliSessionId),item=>editors.get(item));
         notifyRemoteChange();
     }
     /** Route an authenticated remote operation through the existing independent dispatcher. */
@@ -122,7 +138,12 @@ export class IndependentQueue {
         if(this.fenced||!this.current(s)||!c.current())throw Error('STALE_TARGET');
         s.link.observe(c);
         const {dispatch,...response}=await remoteQueueOperation(s.q,r,c,stop,runId,()=>this.publish(s),this.idle(s));
-        c.runAfterReply(()=>{if(dispatch)void this.deliver(s,dispatch).catch(()=>{});else this.wake();});
+        c.runAfterReply(()=>{
+            if (!dispatch) return this.wake();
+            void this.deliver(s,dispatch).then(async ok=>{
+                if (!ok && dispatch.continuationId && await s.q.refuse(dispatch)) this.publish(s);
+            }).catch(()=>{});
+        });
         return response;
     }
     /** Restore pending receipts for this exact independent generation without showing its editor. */
@@ -194,6 +215,13 @@ export class IndependentQueue {
                 await s.q.edit(m.action,m.itemId,m.revision,view,m.text,m.attachments);
             }else if(m.type==='queue/pick'||m.type==='queue/preview'){
                 await handleQueueAttachment(s.q,m,view,()=>live()&&this.current(s),v=>this.hooks.reply(view,v));return;
+            }else if(m.type==='queue/continueItem'){
+                // An independent runtime can be shared by two views; only the clicked session may continue.
+                const sid=this.hooks.runtime.data.cliSessionId;
+                const selected=()=>!!sid && current() && this.hooks.runtime.data.cliSessionId===sid;
+                const grant=await s.q.continueUnknown(m,selected);
+                this.publish(s);
+                if(!selected() || !await this.deliver(s,grant))await s.q.refuse(grant);
             }else if(m.type==='queue/stopItem'||m.type==='queue/reviewStop'){
                 if(!m.executionId)throw Error('QUEUE_CONFLICT');
                 if(m.type==='queue/stopItem'){
@@ -214,7 +242,7 @@ export class IndependentQueue {
             }
             if(!live() || this.closed || epoch!==this.generation)return;
             if(m.type==='queue/read')this.hooks.reply(view,{type:'queue/snapshot',snapshot:null});
-            this.hooks.reply(view,{type:'toast',level:'warn',text:error instanceof Error && !('code' in error)?queueMessage(error.message):'队列不可写，请核对其他窗口；草稿已保留。'});
+            this.hooks.reply(view,{type:'toast',level:'warn',text:desktopQueueError(error)});
         }
     }
     /** Reserve the original runtime before any async preparation; pre-write failure and ambiguity are distinct. */

@@ -1,5 +1,5 @@
 /** @file Desktop-only Webview intents. The opaque queue ID is a fence, never a path or a routing instruction. */
-import type { Dispatch, QueueItem, QueueSnapshot, PauseReason } from './model';
+import { canContinueItem, type Dispatch, type QueueItem, type QueueSnapshot, type PauseReason } from './model';
 import { projectBatch, type BatchView } from './batch';
 import type { ChatComposerAttachment, ChatSegment } from '../chat/protocol';
 import type { QueueAttachmentInput } from './attachments';
@@ -17,10 +17,12 @@ export type QueueRequest = {viewGeneration?:string} & ({type:'queue/read'}
     | (QueueAttachmentTarget & {type:'queue/edit'; action:'begin'|'cancel'|'save'|'remove'; text?:string; attachments?:QueueAttachmentInput[]})
     | (QueueAttachmentTarget & {type:'queue/pick'; requestId:string})
     | (QueueAttachmentTarget & {type:'queue/preview'; resourceId:string; requestId:string})
-    | (QueueAttachmentTarget & {type:'queue/stopItem'|'queue/reviewStop';version:number;executionId:string})
+    | (QueueAttachmentTarget & {type:'queue/stopItem'|'queue/reviewStop'|'queue/continueItem';version:number;executionId:string})
     | {type:'queue/pause'|'queue/resume'; queueId:string; version:number; acknowledgeUnknown?:string});
 export interface QueueView {
     queueId:string; version:number; paused:PauseReason|null; items:QueueViewItem[]; unknownId?:string; idleId?:string;
+    /** Only the current desktop host can confirm that an original CLI session is available. */
+    canContinue?:boolean;
     /** Live desktop observation, never committed as queue data. */
     response?: {itemId:string; receivedAt:number};
     /** Current desktop display only; items keeps the actionable FIFO and its live numbering. */
@@ -57,7 +59,7 @@ export function pendingQueueItems(snapshot: QueueSnapshot): QueueItem[] {
 
 /** Build a desktop snapshot for all presentations. Retained failures follow live work, as on mobile,
  * so an old receipt cannot take the current task's #1. Only the view is numbered, never the checkpoint. */
-export function desktopQueueView(snapshot: QueueSnapshot, idle?:(id:string)=>unknown, grant?:Dispatch): QueueView {
+export function desktopQueueView(snapshot: QueueSnapshot, idle?:(id:string)=>unknown, grant?:Dispatch, hasSession=true): QueueView {
     const {queueId,queueVersion,pausedReason,activeItemId,items} = snapshot;
     const pending = pendingQueueItems(snapshot);
     const marker = (pausedReason === 'cancelled' || pausedReason === 'failed')
@@ -70,7 +72,8 @@ export function desktopQueueView(snapshot: QueueSnapshot, idle?:(id:string)=>unk
     return {queueId,version:queueVersion,paused:pausedReason,
         ...(active && receivedAt ? {response:{itemId:active.itemId,receivedAt}} : {}),
         idleId:active?.state==='running' && execution?.stage==='written' && idle?.(execution.id) ? execution.id : undefined,
-        unknownId:pending.find(i => i.itemId === activeItemId && i.state === 'unknown')?.execution?.id,
+        unknownId:active?.state === 'unknown' ? execution?.id : undefined,
+        ...(active?.state === 'unknown' ? {canContinue:hasSession && canContinueItem(active)} : {}),
         items:pending.concat(retained).map(queueViewItem),batch:projectBatch(snapshot)};
 }
 

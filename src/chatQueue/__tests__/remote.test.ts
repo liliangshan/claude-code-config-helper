@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { encode } from 'jpeg-js';
-import { QueueJPEG } from '../attachments';
+import { QueueJPEG, QueueMarkdown } from '../attachments';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ChatQueue } from '../queue';
@@ -374,6 +374,45 @@ test('idle stop binds queue, item, revision, owner and live execution and holds 
     assert.equal(await q.claim(),undefined);
 });
 
+/** The continuation target belongs to one committed version, session, binding and physical attempt. */
+test('continueItem: no fallback to skip, no stale or unnegotiated write, no original payload',async t=>{
+    const root=await mkdtemp(join(tmpdir(),'queue-follow-'));
+    const q=await ChatQueue.open(root,identity,{isCurrent:()=>true,canWrite:()=>true,canDispatchRemote:()=>true});
+    t.after(async()=>{await q.close();await rm(root,{recursive:true,force:true});});
+    let sid='original', live='', allowed=true;
+    const c:RemoteQueueContext={account:'a'.repeat(64),binding:'b'.repeat(64),editor:'phone',current:()=>true,liveGrant:()=>true,
+        unified:true,continueAllowed:()=>allowed,trackEdit(){},endEdit(){},runAfterReply(){}};
+    const apply=(r:RemoteQueueInput,ctx=c)=>remoteQueueOperation(q,parseRemoteQueueInput({queueId:q.id,...r}),ctx,
+        async()=>assert.fail('no process stop'),()=>live,()=>{},{outcome:()=>undefined,release(){},session:()=>sid});
+    const first=(await apply({op:'submit',submissionId,prompt:'A',draftRevision:1})).dispatch!;
+    await q.write(first,()=>({runId:first.executionId}));
+    await apply({op:'submit',submissionId:'successor-submission',prompt:'B',draftRevision:1});
+    await q.finish(first,'unknown',first.executionId);
+    const read=async(ctx=c)=>(await apply({op:'read'},ctx)).snapshot!.items[0];
+    const action={op:'continueItem' as const,queueVersion:q.version,itemId:first.itemId,itemRevision:first.revision,continueId:(await read()).continueId};
+    assert.match(action.continueId!,/^[a-f0-9]{64}$/);
+    for(const patch of [{prompt:''},{images:[]},{runId:'other'},{forceId:action.continueId},{reviewId:first.executionId},
+        {op:'reviewResume'},{op:'resume'},{op:'forceNext'},{continueId:'bad'},{itemRevision:0},{queueVersion:-1}]) {
+        assert.throws(()=>parseRemoteQueueInput({queueId:q.id,...action,...patch}),/INVALID_REQUEST/);
+    }
+    for (const ctx of [{...c,unified:false},{...c,continueAllowed:undefined},{...c,binding:'c'.repeat(64)}]) {
+        assert.equal((await read(ctx)).continueId,undefined);
+        await assert.rejects(apply(action,ctx),/STALE_TARGET|NOT_FOUND/);
+    }
+    sid='';assert.equal((await read()).continueId,undefined);assert.equal((await read()).reviewId,first.executionId);
+    sid='replacement';await assert.rejects(apply(action),/STALE_TARGET/);sid='original';
+    live='other';await assert.rejects(apply(action),/STALE_TARGET/);live='';
+    const withdrawn=(await apply(action)).dispatch!;allowed=false;
+    assert.equal(await q.write(withdrawn,()=>assert.fail('revoked before write')),false);allowed=true;
+    assert.equal(q.snapshot().pausedReason,'unknown');await assert.rejects(apply(action),/QUEUE_CONFLICT/);
+    const next={...action,queueVersion:q.version,continueId:(await read()).continueId};
+    assert.notEqual(next.continueId,action.continueId);
+    const grant=(await apply(next)).dispatch!;await assert.rejects(apply(next),/QUEUE_CONFLICT/);
+    assert.equal(grant.text,'继续');assert.equal(grant.attachments,undefined);assert.equal(grant.itemId,first.itemId);
+    await q.write(grant,()=>({runId:grant.executionId}));assert.equal(await q.claim(),undefined);
+    await q.finish(grant,'succeeded',grant.executionId);assert.equal((await q.claim())?.text,'B');
+});
+
 /** A recovered checkpoint has no live lease; decisions must bind the exact original execution and never replay it. */
 for (const op of ['reviewStop','reviewResume'] as const) test(`${op}: only the current owner may resolve a restarted unknown; preserve its receipt`,async t=>{
     const root=await mkdtemp(join(tmpdir(),'review-queue-'));
@@ -459,15 +498,16 @@ test('live stop checks the run and queue revision; desktop-only unknowns remain 
     assert.equal(q.snapshot().pausedReason,'unknown');
 });
 
-test('queue JPEGs commit as one revision, survive expired staging, and deduplicate before downloading', async t => {
+test('queue JPEG and Markdown commit together, support scoped preview, and deduplicate before downloading', async t => {
     const root = await mkdtemp(join(tmpdir(),'queue-jpegs-'));
     let authorized = true;
     let expired = false;
     let calls = 0;
     const jpeg = (r: number) => Buffer.from(encode({width:1,height:1,data:Buffer.from([r,0,0,255])},88).data);
-    const files = [jpeg(60),jpeg(210)];
+    const name='更新说明.MD';
+    const files = [jpeg(60),Buffer.from('# Markdown\n\n说明')];
     const ref = (bytes: Buffer) => `2026-12-11/${createHash('sha256').update(bytes).digest('hex')}`;
-    const images = files.map(b => ({ref:ref(b)}));
+    const images = files.map((b,i) => ({ref:ref(b)+(i ? `.${Buffer.from(name).toString('hex')}.md` : '')}));
     const gate = {isCurrent:()=>true,canWrite:()=>true,canDispatchRemote:()=>authorized};
     let q = await ChatQueue.open(root,identity,gate);
     t.after(async () => { await q.close(); await rm(root,{recursive:true,force:true}); });
@@ -475,7 +515,7 @@ test('queue JPEGs commit as one revision, survive expired staging, and deduplica
         liveGrant:()=>authorized,runAfterReply:()=>{},trackEdit:()=>{},endEdit:()=>{},downloadImage:async (id,index)=>{
             calls++;
             if (expired || id !== images[index]?.ref) throw Error('INPUT_IMAGE_UNAVAILABLE');
-            return new QueueJPEG(files[index],`image-${index+1}.jpg`);
+            return index ? new QueueMarkdown(files[index],name) : new QueueJPEG(files[index],`image-${index+1}.jpg`);
         }};
     const queueId = q.snapshot().queueId;
     const apply = (intent: RemoteQueueInput, context = c) => remoteQueueOperation(q,parseRemoteQueueInput({...intent,queueId}),context,
@@ -497,7 +537,17 @@ test('queue JPEGs commit as one revision, survive expired staging, and deduplica
     const item = (await apply({op:'read'})).snapshot!.items[0];
     const itemId = receipt.itemId;
     assert.equal(item.images?.length,2);
+    assert.equal(item.hasLocalAttachments,undefined);
+    const doc=item.images![1];
+    assert.equal(doc.name,name);
+    assert.match(doc.resourceId,/\.md$/);
+    let preview: Buffer|undefined;
+    const previewInput: RemoteQueueInput={op:'preview',itemId,itemRevision:item.revision,resourceId:doc.resourceId};
+    const viewer={...c,sendPreview:async(bytes: Buffer)=>{preview=bytes;}};
+    await apply(previewInput,viewer);
+    assert.deepEqual(preview,files[1]);
     const itemRevision = (await apply({op:'begin',itemId,itemRevision:item.revision})).itemRevision!;
+    await assert.rejects(apply(previewInput,viewer),/NOT_FOUND|QUEUE_CONFLICT/);
     const editing = q.snapshot();
     const save: RemoteQueueInput = {op:'save',itemId,itemRevision,prompt:'updated',images:[images[0]]};
     await assert.rejects(apply(save),/INPUT_IMAGE_UNAVAILABLE/);

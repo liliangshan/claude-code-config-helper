@@ -233,8 +233,8 @@ export class CompactionClient {
             system: this.composeSystem(originalSystem),
             messages: [this.buildSingleUserContextMessage(messages)]
         };
-        // 仅用于压缩摘要请求，走默认 cacheMode：无需透传缓存断点。
-        const converted = convertAnthropicToOpenAIResponses(anthropicBody);
+        // 摘要不是聊天续轮：不移动指令，也不生成显式缓存字段。
+        const converted = convertAnthropicToOpenAIResponses(anthropicBody, { preserveInstructionLayout: true });
         const body = JSON.stringify(converted.body);
         const headers = buildOpenAIForwardHeaders(provider, {});
         headers['content-length'] = String(Buffer.byteLength(body, 'utf-8'));

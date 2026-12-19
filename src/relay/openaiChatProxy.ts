@@ -268,6 +268,7 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
             ctx.res.once('close', () => {
                 if (!settled) { ctx.outcome?.fail(undefined, 'client_aborted', true); requestUsage.end('aborted'); finish(); }
             });
+            ctx.outcome?.markUpstreamAttempt();
             upstreamReq.write(upstreamBodyText);
             // 客户端中途断开时销毁上游请求（替代已废弃的 req 'aborted'）。
             unbindClientAbort = bindClientAbortToUpstream(ctx.res, upstreamReq, 'OpenAI Chat');

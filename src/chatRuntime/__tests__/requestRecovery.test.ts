@@ -171,6 +171,20 @@ test('dedicated compaction failure stops automatic recovery even after retryable
     c.dispose();
 });
 
+/** Mobile continuation can replace a dormant timer only for its own dispatch. */
+test('manual queue continuation cannot take a native retry, relay request, blocker or different execution',()=>{
+    const h=harness(),c=h.controller,id=c.beginTurn(c.getSnapshot()!,'first');
+    c.onRelayRequestStarted(id,'active');assert.equal(c.followUpWait('first'),undefined);
+    c.onRelayRequestFinished(id,'active');c.onCliApiRetry(id,{status:503});assert.equal(c.followUpWait('first'),undefined);
+    c.onCliTurnFinished(id,true,{status:503});assert.ok(h.delay());
+    assert.equal(c.followUpWait('other'),undefined);const attempt=c.followUpWait('first');assert.ok(attempt && attempt!=='idle');
+    c.setBlocked(id,'permission',true);assert.equal(c.followUpWait('first'),undefined);
+    c.setBlocked(id,'permission',false);assert.equal(c.followUpWait('first'),attempt);
+    c.stopAutomaticRetry(id,{stage:'compaction'});assert.notEqual(c.followUpWait('first'),attempt);
+    const commit=c.reserveRetryEnd('first',c.failedAttempt('first')!);assert.equal(c.followUpWait('first'),undefined);
+    commit(true);assert.equal(c.followUpWait('first'),'idle');c.dispose();
+});
+
 test('a reserved queue decision fences retry, releases on failed save, and never cancels another turn',()=>{
     const h=harness(), c=h.controller, initial=c.getSnapshot()!;
     const failed=c.beginTurn(initial,'execution');

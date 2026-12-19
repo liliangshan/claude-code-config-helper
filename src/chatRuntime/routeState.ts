@@ -16,7 +16,6 @@ import type { CliProcess } from '../chat/cli/cliProcess';
 import type { ChatCliConfig } from '../chat/cli/types';
 import type { ChatRoute } from '../chat/protocol';
 import { notifyRemoteChange } from '../remoteWorkspace/registry';
-import { Logger } from '../logger';
 import { getChatViewHost } from '../runtime';
 
 /** 单条路由的全部运行期状态。 */
@@ -184,7 +183,6 @@ export function noteCliTurn(delta: 1 | -1, input = '', finished = true): void {
     routes.normal.pendingTurns = Math.max(0, routes.normal.pendingTurns + delta);
     if (delta === 1) { composerRunId = randomUUID(); composerInput = input; }
     else if (routes.normal.pendingTurns === 0) { composerRunId = ''; composerInput = ''; settleCliTurn(finished); }
-    Logger.debug(`[task-flow] CLI turn ${delta === 1 ? 'sent' : finished ? 'finished' : 'aborted'}, pending=${routes.normal.pendingTurns}`);
     publishComposerRunning();
 }
 

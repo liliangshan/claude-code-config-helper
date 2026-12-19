@@ -10,6 +10,7 @@ import { EditorConversationStore, type EditorConversation } from '../store';
 installVscodeStub({ values: {} });
 const { EditorChatRuntime } = require('../runtime') as typeof import('../runtime');
 const { EditorContinuation } = require('../continuation') as typeof import('../continuation');
+const { LlsTaskService } = require('../../llsTask/service') as typeof import('../../llsTask/service');
 const { LeftChatSession } = require('../leftSession') as typeof import('../leftSession');
 
 /** Yield only to queued microtasks and I/O callbacks; no polling of real work or model calls. */
@@ -20,10 +21,12 @@ function fixture() {
     const owner = Object.create(EditorChatRuntime.prototype) as any;
     const saves: Array<() => void> = [], posts: any[] = [], sent: string[] = [];
     const data = { conversationId: 'fixture', cwd: '/fixture', settings: {}, messages: [], draft: { text: '', attachments: [] }, revision: 0 };
+    const manager = { getResolvedUiLanguage: () => 'en' } as import('../../configManager').ConfigManager;
+    const service = new LlsTaskService(manager);
     Object.assign(owner, { data, wakeupQueue: [], closed: false, busy: false, restarting: false, sendInProgress: false, sendEpoch: 0,
-        generation: 1, draftRevision: 0, settingsQueue: Promise.resolve(), manager: { getResolvedUiLanguage: () => 'en' },
+        generation: 1, draftRevision: 0, settingsQueue: Promise.resolve(), manager, service,
         requestIdentities: new Map(), recovery: { beginTurn: () => ({}), cancelRecovery() {} }, notificationRuns: { begin() {}, unknown() {}, end() {} },
-        relay: { active: false, compactionFailures: { reset() {} } }, continuation: new EditorContinuation({} as never), background: new Set(),
+        relay: { active: false, compactionFailures: { reset() {} } }, continuation: new EditorContinuation(service), background: new Set(),
         post: (message: unknown) => posts.push(message), ensureCli: async () => {},
         store: { save: () => new Promise<void>(resolve => saves.push(resolve)) },
         adapter: { sendUserMessage: async (prompt: string) => { sent.push(prompt); } },
@@ -59,6 +62,8 @@ test('left cancellation bypasses an in-flight checkpoint and never resumes the c
 
 test('cancellation invalidates sends queued before admission and leaves another conversation untouched', async () => {
     const f = fixture(), other = fixture();
+    f.owner.service.markWorkflowCreationPending();
+    other.owner.service.markWorkflowCreationPending();
     let release!: () => void;
     f.left.operations = new Promise<void>(resolve => { release = resolve; });
     const send = f.left.receive({ type: 'user/send', text: 'queued', attachments: [] });
@@ -67,6 +72,8 @@ test('cancellation invalidates sends queued before admission and leaves another 
     release(); await send;
     assert.deepEqual(f.sent, []); assert.equal(f.owner.data.messages.length, 0);
     assert.equal(other.owner.sendEpoch, 0); assert.equal(other.saves.length, 0);
+    assert.equal(f.owner.service.hasPendingWorkflowCreation(), false);
+    assert.equal(other.owner.service.hasPendingWorkflowCreation(), true);
 });
 
 test('cancellation during CLI readiness cannot create a submitted checkpoint or restart sending', async () => {

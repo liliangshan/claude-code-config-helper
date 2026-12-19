@@ -8,7 +8,8 @@ import { assertExited, compareStamp, lockHost, stamp, type LockHost } from './lo
 /** Returned instead of deleting an occupied, legacy, damaged or unverifiable lock. */
 export class LockOwnershipError extends Error {
     public readonly code = 'EEXIST';
-    public constructor(public readonly legacy?: {file:string; recover:(current:()=>boolean)=>Promise<void>}) {
+    public constructor(public readonly legacy?: {file:string; recover:(current:()=>boolean)=>Promise<void>},
+        public readonly reason: 'busy' | 'unverified' | 'retained' = 'retained') {
         super('Lock retained. Retry after the owning operation finishes. If it persists, confirm all writers on all hosts have stopped before inspecting the lock.');
         // Do not serialize the private pathname, recovery closure or host evidence in diagnostics.
         if (legacy) Object.defineProperty(this,'legacy',{enumerable:false});
@@ -77,30 +78,47 @@ export class OwnedFileLock {
         if (!marker.isFile() || marker.nlink!==1n || marker.size !== 0n || !sameFile(marker,owner.marker)) throw new LockOwnershipError();
     }
 
+    /** Migrate only the named chat directory. An interrupted empty directory holds no published
+     * writer; rmdir is atomic and fails if a concurrent legacy writer has added its marker. */
+    public async retireChatDirectory():Promise<void> {
+        if(this.purpose!=='chat' || this.owner || this.acquiring || this.releasing)throw new LockOwnershipError();
+        const dir=await fs.lstat(this.file,{bigint:true});
+        if(!dir.isDirectory() || dir.ino===0n)throw new LockOwnershipError();
+        if(!(await fs.readdir(this.file)).length) {
+            await this.removeEmptyDirectory(dir);
+            return;
+        }
+        await this.recover(await lockHost(true));
+    }
+
     /** Only an intact chat stamp proves cross-boot ownership. Legacy scopes still require a dead PID. */
     private async recover(host:LockHost): Promise<void> {
         try {
             const directory = await fs.lstat(this.file,{bigint:true});
-            if (host.scope==='unknown' || !directory.isDirectory() || directory.ino===0n) throw new LockOwnershipError();
+            if (!directory.isDirectory() || directory.ino===0n) throw new LockOwnershipError();
+            if (host.scope==='unknown' && this.purpose!=='chat') throw new LockOwnershipError();
             const names = await fs.readdir(this.file);
             if (names.length!==1) throw new LockOwnershipError();
             const name=names[0], v2=this.purpose==='chat' ? chatPattern.exec(name) : null;
             const match=v2 ?? markerPattern.exec(name);
-            if (!match || !uuid.test(match[5]) || match[3]!==String(directory.dev) || match[4]!==String(directory.ino)) throw new LockOwnershipError();
+            if (!match || !uuid.test(match[5]) || match[4]!==String(directory.ino)) throw new LockOwnershipError();
+            // Mount device numbers can be reassigned at boot. Only the verified previous-boot
+            // case may differ; the inode must match and the original dev is covered by the stamp.
+            const age=v2 ? compareStamp(host,match[1],match.slice(2).join('-')) : undefined;
+            if (match[3]!==String(directory.dev) && age!=='previous') throw new LockOwnershipError();
             const pid=Number(match[2]);
             if (!Number.isSafeInteger(pid) || pid<=0 || pid>0x7fffffff || String(pid)!==match[2]) throw new LockOwnershipError();
             const marker=await fs.lstat(path.join(this.file,name),{bigint:true});
             const owner={directory,marker,name};
             if (v2) {
-                const age=compareStamp(host,match[1],match.slice(2).join('-'));
-                if (age==='unknown') throw new LockOwnershipError();
+                if (age==='unknown') throw new LockOwnershipError(undefined,'unverified');
                 if (age==='current') assertExited(pid);
             } else {
-                if (match[1]!==host.scope) {
-                    // A v1 digest from another boot contains no machine proof. Retain it unless the
-                    // desktop user confirms private storage, and revalidate this exact orphan afterwards.
-                    if (this.purpose!=='chat' || !host.started || marker.mtimeMs<=0n
-                        || marker.mtimeMs>=BigInt(host.started) || directory.mtimeMs>=BigInt(host.started)) throw new LockOwnershipError();
+                if (match[1]==='unknown' || match[1]!==host.scope) {
+                    // A failed v1 probe is never a scope match, even when both sides say unknown.
+                    // Only an explicit local confirmation and two dead-PID checks can migrate it.
+                    if (this.purpose!=='chat' || (match[1]!=='unknown' && (!host.started || marker.mtimeMs<=0n
+                        || marker.mtimeMs>=BigInt(host.started) || directory.mtimeMs>=BigInt(host.started)))) throw new LockOwnershipError();
                     await this.inspect(owner);
                     assertExited(pid);
                     throw new LockOwnershipError({file:this.file,recover:async current=>{

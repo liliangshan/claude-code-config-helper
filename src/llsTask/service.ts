@@ -103,6 +103,7 @@ export class LlsTaskService implements vscode.Disposable {
         if (allCompleted) return false;
         this.restoring = true;
         try {
+            this.workflowCreationPending = false;
             this.workflowUpdateMissing = false;
             this.updateHint = '';
             this.snapshot = loaded;
@@ -162,7 +163,12 @@ export class LlsTaskService implements vscode.Disposable {
      * @returns 是否需要继续注入创建工具与创建提示。
      */
     public hasPendingWorkflowCreation(): boolean {
-        return this.workflowCreationPending && !this.snapshot.workflow;
+        return this.workflowCreationPending && !this.hasActiveWorkflow();
+    }
+
+    /** Only abandon the in-flight creation, never delete a completed or running workflow. */
+    public cancelWorkflowCreation(): void {
+        this.workflowCreationPending = false;
     }
 
     /**
@@ -184,21 +190,22 @@ export class LlsTaskService implements vscode.Disposable {
         planningDocumentPath = '',
         originalUserPrompt = ''
     ): void {
+        if (this.hasActiveWorkflow()) return;
+        // The relay also admits a new trigger after completion. Keep the old checkpoint intact
+        // until a valid replacement arrives; waiting for tool results is instance-local state.
+        this.workflowCreationPending = true;
+        if (this.snapshot.workflow) return;
         const normalizedPath = planningDocumentPath.trim();
         const normalizedPrompt = originalUserPrompt.trim();
-        const justStarted = !this.snapshot.workflow && !this.workflowCreationPending;
         const pathChanged = !!normalizedPath && normalizedPath !== this.snapshot.planningDocumentPath;
         const promptChanged = !!normalizedPrompt && normalizedPrompt !== this.snapshot.originalUserPrompt;
-        if (!justStarted && !pathChanged && !promptChanged) return;
-        this.workflowCreationPending = true;
-        if (pathChanged || promptChanged) {
-            this.snapshot = {
-                ...this.snapshot,
-                ...(pathChanged ? { planningDocumentPath: normalizedPath } : {}),
-                ...(promptChanged ? { originalUserPrompt: normalizedPrompt } : {}),
-                updatedAt: Date.now()
-            };
-        }
+        if (!pathChanged && !promptChanged) return;
+        this.snapshot = {
+            ...this.snapshot,
+            ...(pathChanged ? { planningDocumentPath: normalizedPath } : {}),
+            ...(promptChanged ? { originalUserPrompt: normalizedPrompt } : {}),
+            updatedAt: Date.now()
+        };
         this.emitChange();
     }
 
@@ -406,14 +413,14 @@ export class LlsTaskService implements vscode.Disposable {
         planningDocumentPath = '',
         originalUserPrompt = ''
     ): LlsTaskUpdateResult {
-        this.workflowCreationPending = false;
         try {
             const normalized = this.normalizeWorkflow(workflow as Partial<LlsTaskWorkflow>);
-            this.createdGeneration = randomUUID();
-            this.workflowUpdateMissing = false;
-            this.updateHint = '';
             const trimmedPath = planningDocumentPath.trim();
             const trimmedPrompt = originalUserPrompt.trim();
+            this.createdGeneration = randomUUID();
+            this.workflowCreationPending = false;
+            this.workflowUpdateMissing = false;
+            this.updateHint = '';
             this.snapshot = {
                 workflow: normalized,
                 planningDocumentPath: trimmedPath || undefined,
@@ -429,7 +436,8 @@ export class LlsTaskService implements vscode.Disposable {
             };
         } catch (err) {
             const message = `Workflow create failed: ${err instanceof Error ? err.message : String(err)}`;
-            this.setError(message);
+            // A failed replacement belongs to the attempted creation, not to the finished checkpoint.
+            if (!this.isWorkflowCompleted()) this.setError(message);
             return { ok: false, updated: 0, progress: '0/0', message };
         }
     }

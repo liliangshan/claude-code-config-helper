@@ -195,10 +195,10 @@ export class EditorChatRuntime {
         const host=this.presentations.get(view);if(!this.closed&&host)void Promise.resolve(host.webview.postMessage({type:'from-extension',message})).catch(()=>{});
     }
     /** Recheck physical occupancy at claim and just before stdin; ignore only our own preparation. */
-    private queueReady(own:boolean):boolean {
+    private queueReady(own:boolean,replaceWait=false):boolean {
         return !this.closed&&!this.cancelling&&!this.restarting&&!this.compacting&&!this.settlingQueue&&!isCliUpdateInProgress()
             && (own||(!this.busy&&!this.sendInProgress&&!this.initialization&&!this.starting))&&!this.remoteWaitingApproval()&&!this.relay.inFlight
-            && !this.wakeupQueue.length&&!this.continuationTimer&&!this.recovery.hasPendingRecovery()&&!this.remoteCommand
+            && !this.wakeupQueue.length && (replaceWait || (!this.continuationTimer && !this.recovery.hasPendingRecovery())) && !this.remoteCommand
             && [...this.background].every(id=>this.detachedShells.has(id));
     }
     /** Bind immutable identity, owned tools, activity observation and turn-scoped remote result provenance. */
@@ -219,6 +219,19 @@ export class EditorChatRuntime {
             if (this.queueTurn !== grant || !this.queueReady(false) || this.composerRunId || this.background.size) return undefined;
             if (!this.turnFinished || (!this.flowPaused && this.service.hasActiveWorkflow() && !this.service.isWorkflowCompleted())) return 'unknown';
             return this.queueEvidence ?? 'unknown';
+        },followUp:(id,grant)=>{
+            if (!this.queueReady(false,true) || this.composerRunId || (grant && this.queueTurn!==grant)) return;
+            const wait=this.recovery.followUpWait(id,!!this.continuationTimer);
+            if (!wait || (grant && this.turnFinished && this.queueEvidence==='succeeded' && !this.continuationTimer
+                && !this.service.hasActiveWorkflow())) return;
+            const owner=grant && this.recoveryIdentity;
+            if (grant && !owner) return;
+            return {attempt:JSON.stringify([this.generation,owner?.turnId,owner?.cycle,wait,Number(this.continuationTimer ?? 0)]),release:()=>{
+                if (this.continuationTimer) clearTimeout(this.continuationTimer);
+                this.continuationTimer=undefined;
+                this.continuation.cancel('explicit queue follow-up');
+                if (wait!=='idle') this.recovery.cancelRecovery('explicit queue follow-up');
+            }};
         },recovery:()=>this.recovery,forceTarget:grant=>this.forceTarget(grant),forceNext:grant=>this.cancel(true,undefined,grant),settled:grant => {
             if (this.queueTurn === grant) this.queueTurn = undefined;
         },predecessor:()=>this.remoteCommand ? this.legacyTurn : undefined,ready:own=>this.queueReady(own),stopping:()=>!!this.cancelling,
@@ -842,7 +855,7 @@ export class EditorChatRuntime {
         if (this.restarting) throw new Error('CLI restart in progress');
         if (this.closed || this.busy) throw new Error('会话忙碌或已关闭');
         if (!text.trim() && !attachments?.length) return;
-        const managed=!!grant?.attachments?.length || !!resend;
+        const managed=!!grant?.attachments?.length || !!resend || (!!remoteCommandId && !!attachments?.length);
         const prompt = buildPromptWithAttachments(text, attachments, managed); if (!continuation) this.flowPaused = false;
         const displaySegments = imageResult ? undefined : await buildUserDisplaySegments(managed ? text : prompt, attachments, managed);
         if (resend) {
@@ -1189,8 +1202,10 @@ export class EditorChatRuntime {
         this.recovery.cancelRecovery('editor cancel');
         this.flowPaused = true; if (this.continuationTimer) clearTimeout(this.continuationTimer); this.continuationTimer = undefined;
         this.continuation.cancel('editor cancel'); await this.stopProcess(); this.busy = false; this.background.clear();
-        if (reportCancellation) this.notificationRuns.end('cancelled');
-        else this.notificationRuns.unknown();
+        if (reportCancellation) {
+            this.service.cancelWorkflowCreation();
+            this.notificationRuns.end('cancelled');
+        } else this.notificationRuns.unknown();
         this.data.lastRunState = 'interrupted';
         this.interruptTools();
         this.post({ type: 'chat/running', running: false });
@@ -1320,6 +1335,7 @@ export class EditorChatRuntime {
         if(m.type?.startsWith('queue/')){
             const presentation=this.presentations.get(view),epoch=this.viewEpochs.get(view);
             if(!presentation || view==='*')return;
+            if(m.type==='queue/continueItem' && (!epoch || m.viewGeneration!==epoch))return;
             if((m.type==='queue/submissionStatus' || m.type==='queue/submit') && (m.viewGeneration!==undefined || m.receiptKey!==undefined)
                 && m.viewGeneration!==epoch)return;
             await this.taskQueue.receive(m as QueueRequest,view,()=>!this.closed && this.presentations.get(view)===presentation && epoch===this.viewEpochs.get(view));

@@ -285,6 +285,17 @@ export class RequestRecoveryController {
         return this.manual && id.cycle===1 && this.matches(id) && this.context?.state==='recovering';
     }
 
+    /** Only a dormant retry of this exact dispatch may yield to an explicit follow-up. */
+    public followUpWait(executionId:string, requireTurn=false):string|undefined {
+        const c=this.context;
+        if (this.disposed || this.retiring || this.execution || this.requests.size || this.blockers.size) return;
+        // A workflow timer can outlive the queue lease when the CLI reports an unknown result.
+        if (requireTurn && (!c || this.queueExecution!==executionId)) return;
+        if (!c || !this.hasPendingRecovery()) return 'idle';
+        if (this.queueExecution!==executionId || !this.terminal || !['waiting_recovery','exhausted','non_retryable'].includes(c.state)) return;
+        return JSON.stringify([c.generation,c.turnId,c.cycle,c.cliInstanceId,c.state,c.nextRetryAt]);
+    }
+
     /** Bind a terminal retry to its original write, not to a queue position or a message body. */
     public failedAttempt(executionId:string):string|undefined {
         const c=this.context;

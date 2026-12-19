@@ -179,7 +179,7 @@ export async function handleChatWebviewMessage(message: WebviewToExtension): Pro
         }
         return;
     }
-    if (getChatViewHost()?.mainHistoryReadOnly && (message.type==='user/send' || message.type==='user/resend' || message.type==='queue/submit')) return;
+    if (getChatViewHost()?.mainHistoryReadOnly && (message.type==='user/send' || message.type==='user/resend' || message.type==='queue/submit' || message.type==='queue/continueItem')) return;
     if (message.type==='composer/pendingDraft' || message.type==='composer/recoverDraft') return receiveMainDraft(message);
     if (message.type.startsWith('queue/')) return receiveMainQueue(message as QueueRequest);
     const host = getChatViewHost();
@@ -437,6 +437,7 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
             requireDeps().clearHttpExpectation('user_cancel');
             requireDeps().cancelPendingResend('user_cancel');
             requireDeps().cancelAutoContinue('user_cancel');
+            getLlsTaskService()?.cancelWorkflowCreation();
             getTokenBudgetServiceRef()?.releaseCliCompactions(currentChatCliSessionIdSync(), 'user cancelled');
             // Queued sends have already been aborted. No admitted turn exists to signal or mark stopped.
             await appendAssistantSegments([{ kind: 'markdown', text: '\n（已请求取消当前输出）\n' }], true);
@@ -450,6 +451,8 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
                 office.cancelOfficeDialog('main');
                 await stopSidebarForHistorySwitch();
             },()=>resetImageIdentity(cwd,'main'));
+            // The workflow is workspace-owned, but an unfulfilled creation belongs to the departing conversation.
+            getLlsTaskService()?.cancelWorkflowCreation();
             requestUsageRegistry.clearRequestUsageBindings();
             routes.normal.sessionId = '';
             routes.taskFlow.sessionId = '';
@@ -515,6 +518,7 @@ async function dispatchChatWebviewMessage(message: WebviewToExtension): Promise<
                 if (!leaving) requestUsageRegistry.restoreSegmentUsage(targetSessionId, historyMessages, chatSessionState.messages);
                 await resetImageIdentity(cwd, 'main');
             });
+            if (leaving) getLlsTaskService()?.cancelWorkflowCreation();
             requestUsageRegistry.clearRequestUsageBindings();
             routes.normal.sessionId = targetSessionId;
             routes.taskFlow.sessionId = targetSessionId;

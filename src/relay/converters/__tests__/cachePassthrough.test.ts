@@ -77,20 +77,22 @@ test('Responses 缺省 cacheMode：写 instructions、丢弃 cache_control 且 w
     const withAuto = convertAnthropicToOpenAIResponses(makeAnthropicBody(), { cacheMode: 'auto' });
 
     assert.equal(JSON.stringify(withAuto.body), JSON.stringify(withoutOptions.body));
-    assert.equal(withoutOptions.body.instructions, '系统提示');
+    assert.equal(withoutOptions.body.instructions, 'Follow the developer instructions.');
+    assert.deepEqual(withoutOptions.body.input[0], { role: 'developer', content: [{ type: 'input_text', text: '系统提示' }] });
     assert.equal(JSON.stringify(withoutOptions.body).includes('cache_control'), false);
     assert.ok(withAuto.warnings.some((warning) => warning.code === 'unsupported_cache_control'));
 });
 
-test('Responses passthrough：system 移入 input 首项且不写 instructions', () => {
+test('Responses passthrough：developer 前缀、用户消息和工具均保留原断点', () => {
     const { body, warnings } = convertAnthropicToOpenAIResponses(makeAnthropicBody(), { cacheMode: 'passthrough' });
     const input = body.input as unknown as Array<Record<string, unknown>>;
     const systemParts = input[0].content as unknown as Array<Record<string, unknown>>;
     const userParts = input[1].content as unknown as Array<Record<string, unknown>>;
     const tools = body.tools as unknown as Array<Record<string, unknown>>;
 
-    assert.equal(body.instructions, undefined);
-    assert.equal(input[0].role, 'system');
+    assert.equal(body.instructions, 'Follow the developer instructions.');
+    assert.equal(input[0].role, 'developer');
+    assert.equal(systemParts[0].text, '系统提示');
     assert.equal(systemParts[0].type, 'input_text');
     assert.deepEqual(systemParts[0].cache_control, { type: 'ephemeral' });
     assert.deepEqual(userParts[0].cache_control, { type: 'ephemeral' });

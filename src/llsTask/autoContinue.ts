@@ -174,6 +174,14 @@ export class AutoContinueScheduler {
         );
     }
 
+    /** Identify the exact dormant timer. A fired callback preparing a send cannot yield to a phone click. */
+    public static followUpWait(): string | undefined {
+        if (this.runningVersion !== undefined) return;
+        if (!this.hasPendingWork() && !this.deferredByRecovery) return 'idle';
+        return JSON.stringify([this.version, Number(this.timer ?? 0), Number(this.idleWatchdogTimer ?? 0),
+            this.idleWatchdogPending, this.deferredByRecovery]);
+    }
+
     /**
      * 注入续推提交回调。
      *

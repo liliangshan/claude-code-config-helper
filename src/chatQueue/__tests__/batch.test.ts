@@ -252,6 +252,33 @@ test('T05: reopening a finished batch is read-only; direct-only commands do not 
     assert.deepEqual(writes,['A','B','C','/compact']);
 });
 
+/** Multiple physical follow-ups keep one task, one original receipt and one final result. */
+test('Continue survives a restart, late evidence, double clicks and a second interrupted turn',async t=>{
+    const {q,write,writes,finish,reopen,disk}=await fixture(t,'a'.repeat(64));
+    const first=await write((await q.submit('first','original')).dispatch), next=(await q.submit('next','second')).receipt;
+    await q.finish(first,'unknown',first.executionId);
+    const owner=await reopen(), target={...first,version:owner.version}, current=()=>true;
+    for (const bad of [{itemId:next.itemId},{revision:2},{executionId:'old'},{version:0},{queueId:'old'}]) {
+        await assert.rejects(owner.continueUnknown({...target,...bad},current),/QUEUE_CONFLICT|STALE_TARGET/);
+    }
+    const [one,two]=await Promise.allSettled([owner.continueUnknown(target,current),owner.continueUnknown(target,current)]);
+    assert.ok(one.status==='fulfilled' && two.status==='rejected');
+    const follow=one.value;assert.equal(follow.itemId,first.itemId);assert.ok(follow.continuationId);
+    assert.equal(await owner.write(first,()=>assert.fail('stale write')),false);
+    assert.equal(await owner.refuse(first),false);assert.equal(await owner.claim(),undefined);
+    await write(follow);assert.equal(await owner.finish(first,'succeeded',first.executionId),false);
+    assert.equal(await owner.finish(follow,'unknown',follow.executionId),true);
+    const second=await owner.continueUnknown({...target,version:owner.version},current);
+    assert.notEqual(second.continuationId,follow.continuationId);await write(second);
+    assert.equal(await owner.finish(follow,'failed',follow.executionId),false);
+    assert.deepEqual((await disk()).pendingResults?.map(e=>e.status),['unknown']);
+    assert.deepEqual(projectBatch(await disk())?.rows.map(r=>[r.title,r.state]),[['original','running'],['second','waiting']]);
+    await finish(second);const saved=await disk();expectBatch(saved,[first.itemId,next.itemId]);
+    assert.deepEqual(saved.pendingResults?.map(e=>e.status),['unknown','succeeded']);
+    assert.equal(projectBatch(saved)?.completed,1);await write(await owner.claim());
+    assert.deepEqual(writes,['original','继续','继续','second']);
+});
+
 for (const written of [false,true]) test(`T05: reopening ${written?'running':'claimed'} work keeps finished rows and review ownership`, async t => {
     const {q,write,finish,reopen,disk,writes} = await fixture(t);
     const a = await write((await q.submit('a','A')).dispatch);

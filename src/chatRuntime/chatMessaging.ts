@@ -639,12 +639,9 @@ async function sendUserMessageToCliOwned(text: string, options: MainSendOptions,
     const suppressResponse = options.suppressResponse === true;
     if (suppressResponse) hiddenCliResponseTurnsByRoute[cliRoute] += 1;
 
-    Logger.info(`Chat 输入已准备(${route}, hidden=${hidden})：length=${outgoingText.length}`);
-
     const assistantMessage = hidden ? undefined : options.resend?.assistant ?? await createActiveAssistantMessage(route);
-    if (assistantMessage) {
-        if (hasMainRemoteToken(options.remoteCommandId)) assistantMessage.remoteCommandId = options.remoteCommandId;
-        Logger.info(`Chat 已创建 ${route} assistant 输出区域：id=${assistantMessage.id}`);
+    if (assistantMessage && hasMainRemoteToken(options.remoteCommandId)) {
+        assistantMessage.remoteCommandId = options.remoteCommandId;
     }
     try {
         await ensureChatCliStarted();
@@ -652,7 +649,6 @@ async function sendUserMessageToCliOwned(text: string, options: MainSendOptions,
         if (!adapter) {
             throw new Error(`${cliRoute} Chat CLI adapter 未就绪`);
         }
-        Logger.info(`发送消息到 ${route} Chat CLI：length=${outgoingText.length}, hidden=${hidden}, forceRoute=${options.forceRoute ?? ''}`);
         options.signal?.throwIfAborted();
         if (options.recovery && getSessionIdForRoute('normal') !== options.recovery.sessionId) throw new Error('Recovery session changed');
         if (options.isTargetCurrent && !options.isTargetCurrent()) throw new Error('Automatic notification target changed');

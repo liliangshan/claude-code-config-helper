@@ -13,7 +13,7 @@ const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 export const unavailable = '附件不可用，请重新选择。已保留编辑稿。';
 /** Larger submissions still dispatch normally, but must not create unbounded history evidence. */
 export function canBindAttachments(files:readonly QueueAttachment[]):boolean {
-    return files.length>0 && files.length<=128 && files.every(a=>!a.remoteImage && a.name.length<=255);
+    return files.length>0 && files.length<=128 && files.every(a=>!a.remoteImage && !a.remoteMarkdown && a.name.length<=255);
 }
 export const attachmentRowId = (grant:Pick<Dispatch,'queueId'|'executionId'|'itemId'|'revision'>) => `msg-${digest([grant.queueId,grant.executionId,grant.itemId,grant.revision])}`;
 

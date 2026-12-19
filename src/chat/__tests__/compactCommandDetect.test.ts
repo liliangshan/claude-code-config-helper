@@ -64,6 +64,30 @@ const SUMMARY_PROMPT = 'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.
     + '- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n\n'
     + 'Your task is to create a detailed summary of the conversation so far, paying close attention to the user\'s explicit requests.';
 
+// A summary can quote the CLI's original compaction instructions verbatim. The next input shares its user message.
+const HISTORY = `This session is being continued from a previous conversation.\nSummary:\n${SUMMARY_PROMPT}`;
+const block = (text:string) => ({type:'text',text});
+
+test('compact: 历史摘要复述完整压缩指令，普通输入和任务续推仍走主模型', () => {
+    for (const tail of ['继续','ordinary input','请继续执行当前任务流']) {
+        const body={messages:[{role:'user',content:[block(HISTORY),block('<command-name>/compact</command-name>'),
+            block('<local-command-stdout>Compacted</local-command-stdout>'),block(tail),block('  ')]},
+            {role:'system',content:'<system-reminder>fixture</system-reminder>'}]};
+        assert.equal(isClaudeCompactCommandRequest(body),false);
+    }
+});
+
+test('compact: 摘要引用或分散在旧块里的提示词不是当前压缩指令', () => {
+    assert.equal(isClaudeCompactCommandRequest(userBody(HISTORY)),false);
+    assert.equal(isClaudeCompactCommandRequest(userBody(`${HISTORY}\n<command-name>/compact</command-name>`)),false);
+    assert.equal(isClaudeCompactCommandRequest(userBody(`quoted example: ${SUMMARY_PROMPT}`)),false);
+    assert.equal(isClaudeCompactCommandRequest(userBody([block('<command-name>/compact</command-name>'),
+        {type:'tool_result',tool_use_id:'fixture',content:'result'}])),false);
+    assert.equal(isClaudeCompactCommandRequest(userBody([block('CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.'),
+        block('Your task is to create a detailed summary of the conversation so far.')])),false);
+    assert.equal(isClaudeCompactCommandRequest(userBody([block(HISTORY),block('ordinary input'),block(`  ${SUMMARY_PROMPT}`)])),true);
+});
+
 test('compact: CLI 2.1.260 末尾带 system 消息的压缩摘要请求判为压缩请求', () => {
     // 新版 CLI 把摘要 prompt 追加为最后一条 user 消息的末尾 text block，
     // 并在其后再追加一条 role=system 的 system-reminder。

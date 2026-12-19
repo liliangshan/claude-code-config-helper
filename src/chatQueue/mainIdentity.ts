@@ -3,7 +3,7 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {homedir} from 'node:os';
 import {createHash,randomUUID} from 'node:crypto';
-import {OwnedFileLock} from '../sharedFiles/ownedFileLock';
+import { QueueWriter } from './writer';
 import {replaceCheckpoint} from '../sharedFiles/checkpoint';
 import {directoryKey,physicalDirectory} from '../sharedFiles/workspaceRoots';
 import {syncQueueDirectory} from './attachments';
@@ -94,7 +94,7 @@ export async function resolveMainBinding(location:MainLocation, sid?:string, evi
     await fs.mkdir(dir,{recursive:true,mode:0o700});
     if(!(await fs.lstat(dir)).isDirectory())throw new MainIdentityConflict();
     const file=path.join(dir,'main-bindings.v1.json');
-    const lock=new OwnedFileLock(file+'.lock','chat');
+    const lock=new QueueWriter(file+'.lock');
     await lock.acquire();
     try {
         const index=await readIndex(file);

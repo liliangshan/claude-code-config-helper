@@ -61,9 +61,10 @@ function previousRows(s:QueueSnapshot, rows:DisplayBatchRow[]):DisplayBatchRow[]
 }
 
 /** Called on the private next snapshot before the new item enters the FIFO. */
-export function appendBatchItem(s: QueueSnapshot, item: QueueItem): void {
+export function appendBatchItem(s: QueueSnapshot, item: QueueItem, retryExecution?:string): void {
     if (item.directOnly) return;
-    if (!s.displayBatch || !s.items.some(i => openItem(s,i))) {
+    // A new waiting submission must not move a still-owned retry into a closed batch.
+    if (!s.displayBatch || !s.items.some(i => openItem(s,i) || (retryExecution && i.state==='failed' && i.execution?.id===retryExecution))) {
         if (s.displayBatch) {
             const prior=previousRows(s,[...(s.priorResults ?? []),...s.displayBatch.rows]);
             if (prior.length) s.priorResults=prior;

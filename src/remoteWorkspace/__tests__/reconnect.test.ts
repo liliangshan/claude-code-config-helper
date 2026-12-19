@@ -42,6 +42,39 @@ test('offline restore and handshake 503 recover without re-binding; 401 stops re
     } finally { await host.close(); }
 });
 
+/** A host that supports follow-ups still needs this socket's controller hello and exact owner ACK. */
+test('mobile continuation is negotiated per connection and revoked with the directory grant',async t=>{
+    const {host,state}=fixture();
+    const workspace=require('vscode').workspace;
+    Object.defineProperty(workspace,'isTrusted',{value:true,configurable:true});
+    const binding=Object.assign(state.bindings[0],{directoryBinding:true,chatArea:'main',conversationId:'main',target:'A',targetVersion:4,queueGrant:'synthetic'});
+    state.account.computer.identityVersion=1;
+    state.ensure=async()=>{};state.journal={pending:()=>[],flush:async()=>{}};
+    let allowed!:()=>boolean,approval=false;
+    const runtime={data:{cwd:binding.cwd,conversationId:'main',messages:[]},remoteTarget:()=>binding.target,
+        remoteBusy:()=>false,remoteReady:()=>true,remoteQueueReady:()=>true,remoteWaitingApproval:()=>approval,
+        receiveRemoteQueue:async (_intent:unknown,c:import('../../chatQueue/remote').RemoteQueueContext)=>{allowed=c.continueAllowed!;return {};}};
+    state.bindingRuntime=()=>runtime;
+    const socket=Object.assign(new EventEmitter(),{readyState:1,bufferedAmount:0,send(){},close(){}});
+    t.mock.method(client,'remoteSocket',()=>socket);
+    const emit=(frame:object)=>socket.emit('message',Buffer.from(JSON.stringify(frame)));
+    try {
+        await state.resumeConnection(state.account,state.generation,state.bindings);
+        for(const supported of [false,true,false]){
+            const route={computerId:'pc',workspacePath:binding.workspacePath,chatArea:'main',conversationId:'main',target:'A',targetVersion:4,epoch:'fixture'};
+            emit({type:'hello',epoch:route.epoch,connectionId:'c'.repeat(48),identityVersion:1,remoteQueueV1:true,unifiedQueueV1:true,
+                ...(supported?{queueContinueItemV1:true}:{})});
+            emit({...route,type:'queue.request',browserId:'b'.repeat(32),requestId:'r'.repeat(32),relayId:'a'.repeat(32),
+                identityVersion:1,deadline:Date.now()+10000,queue:{op:'read'}});
+            await state.queueRequests;assert.equal(allowed(),false);
+            const requestId=state.queueAuthority.probe({runtime,binding:state.queueBinding(state.account,binding),route});
+            emit({...route,type:'queue.registered',requestId});assert.equal(allowed(),supported);
+            approval=true;assert.equal(allowed(),false);approval=false;
+            state.queueAuthority.invalidate(route);assert.equal(allowed(),false);
+        }
+    }finally{await host.close();}
+});
+
 /** A live socket is not an ownership ACK. Probe on the existing heartbeat, not on editor churn. */
 test('a transient receiver conflict recovers on the same socket; a different owner is never treated as ours', async t => {
     t.mock.timers.enable({apis:['setInterval']});

@@ -271,6 +271,88 @@ test('R03 main history switch admission and settlement',{timeout:40000},async t=
         assert.equal(snapshot.batch?.id,previous.batch?.id);assert.deepEqual(snapshot.items.map(x=>x.state),['unknown','waiting']);
         assert.equal(await (await queue.boundMainQueue()).claim(),undefined);assert.equal(cli.inputs.length,n);
     });
+    await t.test('Continue after returning to a reviewed session writes only one follow-up before the next task',{timeout:9000},async()=>{
+        const a=await fresh(),b=randomUUID();await history(b);await submit();await submit();
+        const first=snapshot.items[0],next=snapshot.items[1],previous=host.mainHistoryGeneration,n=cli.inputs.length;
+        await resume(b);await resume(a);
+        assert.equal(snapshot.canContinue,true);assert.equal(snapshot.paused,'unknown');
+        const target={type:'queue/continueItem' as const,queueId:snapshot.queueId,version:snapshot.version,
+            itemId:first.itemId,revision:first.revision,executionId:snapshot.unknownId!,viewGeneration:host.mainHistoryGeneration};
+        await handle({...target,viewGeneration:previous});assert.equal(cli.inputs.length,n);
+        await handle(target);await handle(target);
+        assert.deepEqual(cli.inputs.slice(n),[{prompt:'继续',files:[]}]);
+        assert.equal(snapshot.paused,null);assert.equal(snapshot.items[0].itemId,first.itemId);
+        assert.deepEqual(snapshot.items.map(i=>i.state),['running','waiting']);
+        await chat.appendAssistantSegments([{kind:'markdown',text:'continued result'}],false);
+        await finish();await wait(()=>snapshot.items[0]?.itemId===next.itemId && snapshot.items[0]?.state==='running');
+        assert.equal(snapshot.batch?.rows[0].state,'succeeded');assert.equal(snapshot.batch?.rows[0].resultPreview,'continued result');
+        assert.deepEqual(cli.writes.slice(n),['继续','sample']);await finish();await idle();
+    });
+    await t.test('A remote continuation waits for its receipt and returns to the same main task',{timeout:9000},async sub=>{
+        const registry=require('../../remoteWorkspace/registry') as typeof import('../../remoteWorkspace/registry');
+        const binding='b'.repeat(64);
+        sub.after(registry.registerQueueDirectoryOwner(()=>binding));
+        let start!:()=>void;
+        const c:import('../remote').RemoteQueueContext={binding,account:'a'.repeat(64),editor:'phone',unified:true,
+            current:()=>true,liveGrant:()=>true,continueAllowed:()=>true,desktopSecrets:async()=>[],trackEdit(){},endEdit(){},runAfterReply:fn=>{start=fn;}};
+        const a=await fresh(),b=randomUUID();await history(b);await submit();await submit();
+        const n=cli.inputs.length;await resume(b);await resume(a);
+        const s=(await queue.receiveMainRemoteQueue({op:'read'},c)).snapshot!, first=s.items[0];
+        assert.ok(first.continueId);assert.equal(first.desktop,true);
+        const decision={op:'continueItem' as const,queueId:s.queueId,queueVersion:s.version,itemId:first.itemId,itemRevision:first.revision,continueId:first.continueId};
+        assert.deepEqual(await queue.receiveMainRemoteQueue(decision,c),{});assert.equal(cli.inputs.length,n);
+        start();await wait(()=>snapshot.items[0].state==='running');
+        assert.deepEqual(cli.inputs.slice(n),[{prompt:'继续',files:[]}]);assert.equal(snapshot.items[0].itemId,first.itemId);
+        await finish();await wait(()=>snapshot.items[0]?.itemId===s.items[1].itemId && snapshot.items[0]?.state==='running');
+        assert.deepEqual(cli.writes.slice(n),['继续','sample']);await finish();await idle();
+    });
+    await t.test('Phone can continue a folded unknown with a pending workflow timer and no review ID',{timeout:9000},async sub=>{
+        const registry=require('../../remoteWorkspace/registry') as typeof import('../../remoteWorkspace/registry');
+        const flow=require('../../taskFlow/taskFlowCommands') as typeof import('../../taskFlow/taskFlowCommands');
+        const {AutoContinueScheduler}=require('../../llsTask/autoContinue') as typeof import('../../llsTask/autoContinue');
+        const scheduler=new AutoContinueScheduler({hasActiveWorkflow:()=>true,isWorkflowCompleted:()=>false} as never);
+        const binding='b'.repeat(64);
+        sub.after(registry.registerQueueDirectoryOwner(()=>binding));
+        const old=flow.getAutoContinueScheduler();flow.setAutoContinueScheduler(scheduler);
+        sub.after(()=>{scheduler.disposeAll();flow.setAutoContinueScheduler(old);});
+        const c:import('../remote').RemoteQueueContext={binding,account:'a'.repeat(64),editor:'phone',unified:true,
+            current:()=>true,liveGrant:()=>true,continueAllowed:()=>true,desktopSecrets:async()=>[],trackEdit(){},endEdit(){},runAfterReply:fn=>fn()};
+        await fresh();await submit();await submit();const n=cli.inputs.length,stopCount=stops;
+        const read=async()=> (await queue.receiveMainRemoteQueue({op:'read'},c)).snapshot!;
+        scheduler.armIdleWatchdog();
+        await events.handleParsedCliEvent({type:'done',turnFinished:true,turnResult:{}},'normal',healing.getRecoveryAdapterIdentity(cli.adapter));
+        await wait(()=>snapshot.items[0]?.state==='unknown' && !mainLease());
+        const view=await read(),row=view.items[0];assert.equal(view.paused,'unknown');assert.equal(row.reviewId,undefined);assert.ok(row.continueId);
+        const intent={op:'continueItem' as const,queueId:view.queueId,queueVersion:view.version,itemId:row.itemId,itemRevision:row.revision,continueId:row.continueId};
+        scheduler.armIdleWatchdog();await assert.rejects(queue.receiveMainRemoteQueue(intent,c),/STALE_TARGET/);
+        assert.equal(cli.inputs.length,n);assert.ok(AutoContinueScheduler.hasPendingWork());
+        const freshTarget=(await read()).items[0].continueId;assert.ok(freshTarget && freshTarget!==row.continueId);
+        await queue.receiveMainRemoteQueue({...intent,continueId:freshTarget},c);
+        await wait(()=>snapshot.items[0]?.state==='running' && cli.inputs.length===n+1);
+        assert.equal(AutoContinueScheduler.hasPendingWork(),false);assert.equal(stops,stopCount);
+        assert.deepEqual(cli.inputs.slice(n),[{prompt:'继续',files:[]}]);assert.equal(snapshot.items[1].state,'waiting');
+        await finish();await wait(()=>snapshot.items[0]?.itemId===view.items[1].itemId && snapshot.items[0]?.state==='running');
+        await finish();await idle();
+    });
+    await t.test('Phone takes over an idle main workflow without stop, review or successor dispatch',{timeout:9000},async sub=>{
+        const registry=require('../../remoteWorkspace/registry') as typeof import('../../remoteWorkspace/registry');
+        const binding='b'.repeat(64);
+        sub.after(registry.registerQueueDirectoryOwner(()=>binding));
+        const c:import('../remote').RemoteQueueContext={binding,account:'a'.repeat(64),editor:'phone',unified:true,
+            current:()=>true,liveGrant:()=>true,continueAllowed:()=>true,desktopSecrets:async()=>[],trackEdit(){},endEdit(){},runAfterReply:fn=>fn()};
+        await fresh();await submit();await submit();const n=cli.inputs.length,stopCount=stops;
+        const read=async()=> (await queue.receiveMainRemoteQueue({op:'read'},c)).snapshot!;
+        assert.equal((await read()).items[0].continueId,undefined);
+        const prior=healing.getRecoveryAdapterIdentity(cli.adapter)!;
+        route.resetAllRouteBusy();
+        const s=await read(),first=s.items[0];assert.equal(first.state,'running');assert.ok(first.continueId);assert.ok(!first.reviewId);
+        const intent={op:'continueItem' as const,queueId:s.queueId,queueVersion:s.version,itemId:first.itemId,itemRevision:first.revision,continueId:first.continueId};
+        await queue.receiveMainRemoteQueue(intent,c);await wait(()=>snapshot.items[0].state==='running' && cli.inputs.length===n+1);
+        await assert.rejects(queue.receiveMainRemoteQueue(intent,c));await finish(prior);
+        assert.deepEqual(cli.inputs.slice(n),[{prompt:'继续',files:[]}]);assert.equal(stops,stopCount);assert.equal(snapshot.items[0].itemId,first.itemId);
+        await finish();await wait(()=>snapshot.items[0]?.itemId===s.items[1].itemId && snapshot.items[0]?.state==='running');
+        assert.deepEqual(cli.writes.slice(n),['继续','sample']);await finish();await idle();
+    });
     await t.test('R02: an old detail, edit and submit cannot follow the same queue across A to B to A',{timeout:9000},async sub=>{
         const historyStore=require('../history') as typeof import('../history');
         const a=await fresh(),b=randomUUID();await history(b);

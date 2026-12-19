@@ -11,6 +11,7 @@ import {ConfirmedQueues} from '../../remoteWorkspace/queueAuthority';
 import type {RemoteRuntime} from '../../remoteWorkspace/registry';
 import {desktopQueueView} from '../protocol';
 import {QueueStore} from '../store';
+import {RequestRecoveryController} from '../../chatRuntime/requestRecovery';
 
 const binding='b'.repeat(64),identity={workspaceId:'isolated',conversationId:'main',generation:'first'};
 const phone=(editor:string):RemoteQueueContext=>({binding,account:'a'.repeat(64),current:()=>true,liveGrant:()=>true,unified:true,
@@ -58,6 +59,59 @@ test('restored remote head: no viewer read, original owner confirms once; stale 
     const before=q.version;await auth.saved(wire[1]);await until(()=>wire.length===3);assert.equal(wire[2].itemId,c.itemId);
     await auth.saved(wire[2]);assert.equal(q.version,before);assert.equal(q.nextResult(binding),undefined);
     assert.equal(q.snapshot().pausedReason,'failed');assert.deepEqual(writes,['B','C']);
+});
+
+/** A repeat failure is its own terminal receipt even when the first one is still awaiting ACK. */
+for (const mode of ['refuse','revoked','repeat','manual','private','restart','raced'] as const) test(`force continue from a failed retry: ${mode}`,async t=>{
+    const root=await storage(),wire:any[]=[],writes:string[]=[];
+    const recovery=new RequestRecoveryController({now:Date.now,setTimer(){assert.fail('unexpected timer');},clearTimer(){},async recover(){assert.fail('automatic retry');}});
+    let q:ChatQueue,valid=true,stamp='one',releases=0;
+    const runtime={boundQueue:async()=>q} as RemoteRuntime;
+    const route={epoch:'fixture',computerId:'pc',workspacePath:'file:///isolated',chatArea:'main' as const,conversationId:'main',target:'main:first',targetVersion:1};
+    const auth=new ConfirmedQueues(()=>binding,()=>true,()=>{},f=>wire.push(f),async()=>[]);
+    const gate={isCurrent:()=>true,canWrite:()=>!recovery.hasPendingRecovery(),desktopBinding:()=>binding,recovery:()=>recovery,
+        followUp:()=>({attempt:stamp,release:()=>{releases++;recovery.cancelRecovery('manual');}}),committed:(queue:ChatQueue)=>auth.flush(runtime,queue)};
+    q=await ChatQueue.open(root,identity,gate);cleanup(t,root,async()=>{recovery.dispose();auth.reset();await q.close();});
+    auth.registered({...route,requestId:auth.probe({runtime,binding,route})});
+    const first=(await q.submit('first','A')).dispatch!;
+    if(mode==='private')await q.submit('next','B',false,[],{owner:{binding:'e'.repeat(64),account:'a'.repeat(64),fingerprint:'c'.repeat(64)},current:()=>true});
+    else if(mode!=='manual')await q.submit('next','B');
+    const write=(g:typeof first)=>q.write(g,(d,files)=>{assert.deepEqual(files,[]);writes.push(d.text);return {runId:d.executionId};});
+    await write(first);
+    const id=recovery.beginTurn({turnId:'turn',sessionId:'sid',cliInstanceId:'one',route:'normal',originalPrompt:'A',deliveryState:'accepted'},first.executionId);
+    recovery.stopAutomaticRetry(id,{stage:'compaction'});
+    if(mode==='manual')await q.pause();
+    await q.finish(first,'failed',first.executionId);await until(()=>wire.length===1);
+    if(mode==='manual')await q.submit('next','B');
+    const before=q.snapshot();assert.equal(before.displayBatch?.rows[0].itemId,first.itemId);
+    const reserve=()=>q.continueRemote(first.itemId,first.revision,q.version,binding,'one',()=>valid,()=>undefined);
+    if(mode==='raced'){
+        const save=QueueStore.prototype.save;
+        t.mock.method(QueueStore.prototype,'save',async function(this:QueueStore,s:Parameters<typeof save>[0]){
+            await save.call(this,s);stamp='replacement';
+        });
+        await assert.rejects(reserve(),/STALE_TARGET/);assert.equal(releases,0);assert.ok(recovery.hasPendingRecovery());
+        assert.deepEqual(q.snapshot().items,before.items);assert.deepEqual(writes,['A']);return;
+    }
+    const grant=await reserve();assert.equal(releases,1);assert.equal(await q.claim(),undefined);
+    if(mode==='restart'){
+        await q.close();q=await ChatQueue.open(root,identity,gate);assert.equal(q.snapshot().pausedReason,'unknown');
+        assert.equal(await write(grant),false);assert.equal(await q.claim(),undefined);assert.deepEqual(writes,['A']);return;
+    }
+    if(mode==='refuse'||mode==='revoked'){
+        if(mode==='refuse')assert.ok(await q.refuse(grant));else {valid=false;assert.equal(await write(grant),false);}
+        const after=q.snapshot();assert.equal(after.pausedReason,'failed');assert.equal(after.activeItemId,null);
+        assert.deepEqual(after.items,before.items);assert.deepEqual(after.pendingResults,before.pendingResults);
+        assert.deepEqual(after.displayBatch?.rows,before.displayBatch?.rows);assert.deepEqual(writes,['A']);return;
+    }
+    assert.ok(await write(grant));assert.equal(await q.finish(first,'succeeded',first.executionId),false);
+    await q.finish(grant,mode==='repeat'?'failed':'succeeded',first.executionId);
+    assert.deepEqual(writes,['A','继续']);assert.equal(q.snapshot().pausedReason,mode==='repeat'?'failed':'manual');
+    assert.equal(await q.claim(),undefined);assert.equal(wire.length,1);
+    const saved=await new QueueStore(root,q.id).read();assert.equal(saved.pendingResults?.length,2);
+    await auth.saved(wire[0]);await until(()=>wire.length===2);assert.notEqual(wire[0].runId,wire[1].runId);
+    assert.equal(wire[0].itemId,wire[1].itemId);await auth.saved(wire[0]);assert.ok(q.nextResult(binding));
+    await auth.saved(wire[1]);assert.equal(q.nextResult(binding),undefined);
 });
 
 test('delayed registration does not strand an idle submission; crash recovery emits one review and never replays',async t=>{

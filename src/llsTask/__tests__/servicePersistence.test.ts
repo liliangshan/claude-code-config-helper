@@ -128,6 +128,56 @@ test('wrong ordinal, malformed status and net-zero batches preserve the checkpoi
     service.dispose();
 });
 
+test('a replacement stays pending without overwriting a completed checkpoint until creation succeeds', async t => {
+    const store = new FakeStore();
+    const service = new LlsTaskService(makeConfigManager(), asStore(store));
+    t.after(() => service.dispose());
+    service.createWorkflow({ tasks: [{ id: 'old' }] }, 'old.md', 'old request');
+    service.markWorkflowCreationPending('ignored.md');
+    service.updateTaskStatuses([{ taskId: 'old', status: 'completed' }]);
+    await service.flush();
+    const completed = service.getSnapshot();
+    assert.equal(service.hasPendingWorkflowCreation(), false);
+    assert.equal(completed.planningDocumentPath, 'old.md');
+    service.markWorkflowCreationPending();
+    service.markWorkflowCreationPending();
+    assert.equal(service.createWorkflow({ tasks: [] }).ok, false);
+    assert.equal(service.hasPendingWorkflowCreation(), true);
+    assert.deepEqual(service.getSnapshot(), completed);
+    await service.flush();
+    assert.deepEqual(store.saved, [completed]);
+    assert.equal(store.clearCount, 0);
+    assert.equal(service.createWorkflow({ tasks: [{ id: 'next' }] }, 'new.md').ok, true);
+    assert.equal(service.hasPendingWorkflowCreation(), false);
+    assert.equal(service.hasActiveWorkflow(), true);
+    await service.flush();
+    assert.equal(store.saved.length, 2);
+    assert.equal(store.saved[1].planningDocumentPath, 'new.md');
+    assert.equal(store.saved[1].originalUserPrompt, undefined);
+    service.updateTaskStatuses([{ taskId: 'next', status: 'completed' }]);
+    assert.equal(service.hasPendingWorkflowCreation(), false);
+    service.markWorkflowCreationPending();
+    service.clear();
+    assert.equal(service.hasPendingWorkflowCreation(), false);
+});
+
+test('an invalid first create leaves the tool available and the retry action remains single-use', t => {
+    const service = new LlsTaskService(makeConfigManager());
+    t.after(() => service.dispose());
+    service.markWorkflowCreationPending('plan.md');
+    assert.equal(service.createWorkflow({ tasks: [] }).ok, false);
+    assert.equal(service.hasPendingWorkflowCreation(), true);
+    assert.match(service.retryWorkflowCreation(), /plan\.md/);
+    assert.equal(service.retryWorkflowCreation(), '');
+    assert.equal(service.hasPendingWorkflowCreation(), true);
+    service.failWorkflowCreationRetry('fixture');
+    assert.equal(service.hasPendingWorkflowCreation(), false);
+    assert.match(service.retryWorkflowCreation(), /plan\.md/);
+    assert.equal(service.hasPendingWorkflowCreation(), true);
+    assert.equal(service.createWorkflow({ tasks: [{ id: 'first' }] }).ok, true);
+    assert.equal(service.hasPendingWorkflowCreation(), false);
+});
+
 test('clear delegates to store.clear', () => {
     const store = new FakeStore();
     const service = new LlsTaskService(makeConfigManager(), asStore(store));
