@@ -113,7 +113,7 @@ function completeContainer(bytes: Buffer, extension: ScannedImage['extension']):
 }
 
 /** Check the raster header and declared format without decompressing pixels or changing the file. */
-function raster(bytes: Buffer, declared: unknown): Pick<ScannedImage, 'mime' | 'extension'> {
+export function raster(bytes: Buffer, declared: unknown): Pick<ScannedImage, 'mime' | 'extension'> {
     try {
         const { mime } = validateClipboardImage(bytes);
         if (mime !== declared || (mime !== 'image/png' && mime !== 'image/jpeg' && mime !== 'image/gif' && mime !== 'image/webp')) {

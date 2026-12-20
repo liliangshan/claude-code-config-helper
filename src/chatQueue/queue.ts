@@ -1,4 +1,5 @@
 /** @file Single-writer desktop queue. Only the runtime adapter supplies readiness, stdin and terminal evidence. */
+import type { FileInput } from '../fileAssistant/host';
 import { randomUUID } from 'node:crypto';
 import { Binding, canContinueItem, Dispatch, nonempty, Outcome, PauseReason, QueueIdentity, QueueItem, queueKey, QueueSnapshot, RemoteQueueOwner, SubmissionReceipt } from './model';
 import { attachmentRowId, bindAttachments, canBindAttachments, frozenFiles } from './attachmentProjection';
@@ -24,6 +25,7 @@ export class LegacyTurn {
 }
 
 type Gate = {
+    captureFile?(text:string,remoteBinding?:string):FileInput|undefined;
     predecessor?: () => LegacyTurn | undefined; changed?: () => void; isCurrent: () => boolean; canWrite: () => boolean;
     /** History validation blocks new work without invalidating an already admitted grant. */
     admissionBlocked?: () => boolean;
@@ -137,6 +139,14 @@ function advanceVersion(s: QueueSnapshot): void {
 
 /** Host-owned FIFO for one immutable conversation identity. All state changes commit before resolving. */
 export class ChatQueue {
+    /** Never serialized. Only this instance's original user submission or explicit edit can grant a file turn. */
+    private readonly fileInputs=new Map<string,{revision:number;input:FileInput}>();
+    takeFileInput(grant:Dispatch):FileInput|undefined {
+        const entry=this.fileInputs.get(grant.itemId);
+        if (!entry || !this.ownsClaim(grant) || grant.continuationId) return;
+        this.fileInputs.delete(grant.itemId);
+        return entry.revision===grant.revision && (!entry.input.text || entry.input.text===grant.text) ? entry.input : undefined;
+    }
     private serial: Promise<void> = Promise.resolve();
     private closing?: Promise<void>;
     private faulted = false;
@@ -432,9 +442,10 @@ export class ChatQueue {
     }
 
     /** Freeze input before publishing a receipt; a duplicate never prepares files or receives another grant. */
-    public submit(submissionId: string, text: string, directOnly = false, input: readonly QueueAttachmentInput[] = [], remote?: RemoteMutation, viewCurrent?:()=>boolean, desktopReceipt?:string): Promise<Submission> {
+    public submit(submissionId: string, text: string, directOnly = false, input: readonly QueueAttachmentInput[] = [], remote?: RemoteMutation, viewCurrent?:()=>boolean, desktopReceipt?:string, localFileSource=false): Promise<Submission> {
         const preceding = this.gate.predecessor?.();
         // Capture before asynchronous preparation. Never give an offline draft to a later login.
+        const fileInput=!directOnly && (remote || localFileSource) && this.gate.captureFile?.(text,remote?.owner.binding);
         const desktop = !remote && !directOnly ? this.gate.desktopBinding?.() : undefined;
         const checkAdmission = () => {
             if (this.closing || this.gate.admissionBlocked?.() || !this.gate.isCurrent() || (remote && !remote.current()) || (viewCurrent && !viewCurrent())) {
@@ -480,6 +491,7 @@ export class ChatQueue {
             const retry=empty && this.invoked && this.gate.recovery?.().failedAttempt(this.invoked);
             appendBatchItem(s, item, retry ? this.invoked : undefined);
             s.items.push(item);
+            if (fileInput) this.fileInputs.set(item.itemId,{revision:item.revision,input:fileInput});
             return {changed:true, value:{receipt:receipt(item, false), dispatch:direct ? bind(s, item) : undefined}};
         }).finally(() => { this.pendingSubmissions--; });
     }
@@ -752,8 +764,9 @@ export class ChatQueue {
 
     /** Begin, save, cancel or remove with compare-and-swap semantics on the same lane as claim(). */
     public edit(action: 'begin'|'save'|'cancel'|'remove', itemId: string, revision: number, editor: string, text?: string,
-        input?: readonly QueueAttachmentInput[], remote?: RemoteEdit, viewCurrent?:()=>boolean): Promise<number> {
+        input?: readonly QueueAttachmentInput[], remote?: RemoteEdit, viewCurrent?:()=>boolean,localFileSource=false): Promise<number> {
         // A desktop save can publish an older draft. Never silently move it to an account selected mid-save.
+        const fileInput=action==='save' && (remote || localFileSource) && typeof text==='string' && this.gate.captureFile?.(text,remote?.binding);
         const savingFor = !remote && action==='save' ? this.gate.desktopBinding?.() : undefined;
         return this.change(async s => {
             if (!this.gate.isCurrent() || !nonempty(editor) || (remote && !remote.current()) || (viewCurrent && !viewCurrent())) throw new Error('STALE_TARGET');
@@ -806,6 +819,8 @@ export class ChatQueue {
                 delete i.historyManifest;
             }
             else throw new Error('QUEUE_CONFLICT');
+            this.fileInputs.delete(i.itemId);
+            if (fileInput) this.fileInputs.set(i.itemId,{revision:i.revision+1,input:fileInput});
             if (action === 'save' || action === 'remove') updateBatchRow(s, i);
             return {changed:true, value:++i.revision, collect:!!previous && previous !== i.attachments,
                 retryEnd:removed && attempt ? this.gate.recovery!().reserveRetryEnd(removed.id,attempt) : undefined};

@@ -4,6 +4,8 @@ import * as fs from 'fs/promises';
 import * as vscode from 'vscode';
 import { createWebviewNonce } from '../views/webviewNonce';
 
+import { fileResults } from '../cloudStorage/entry';
+import { FilePresentation,type CopyFile } from '../fileAssistant/results';
 import { postChatAd } from './topAd';
 import { cancelOfficeDialog } from '../remoteWorkspace/officeDialog';
 import { watchOfficeGuide } from '../remoteWorkspace/officeGuide';
@@ -49,7 +51,9 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
     /** 当前已解析的 Chat Webview 宿主。 */
     private target: ChatWebviewTarget | undefined;
     private history?: MainHistoryWindow;
+    private files?: FilePresentation;
     private readyView?: vscode.Webview;
+    private rendererId?:string;
     /** Fence only the retiring generation. A just-restored window may page while CLI startup finishes. */
     private readonly historySwitches = new Map<MainHistoryWindow, number>();
 
@@ -129,6 +133,7 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
                 vscode.Uri.joinPath(this.context.extensionUri, 'media')
             ]
         };
+        this.files?.dispose();this.files=undefined;
         this.history = undefined;
         this.readyView = undefined;
         const target = this.target = { view: webviewView, webview: webviewView.webview };
@@ -151,9 +156,12 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
                 return;
             }
             if (message.type === 'webview/ready') {
-                if (this.readyView !== target.webview) {
-                    // The first delivery before JS registered its listener may have been lost.
+                const renderer=typeof message.rendererId==='string' && /^[a-f0-9-]{36}$/.test(message.rendererId) ? message.rendererId : undefined;
+                if (this.readyView !== target.webview || (renderer && this.rendererId!==renderer)) {
+                    // A Webview object may outlive its document. Only a new renderer needs the bounded page again.
+                    this.files?.dispose();this.files=undefined;
                     this.history = undefined;
+                    this.rendererId=renderer;
                     this.readyView = target.webview;
                 }
                 this.releaseOfficeGuide?.();
@@ -161,6 +169,10 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
             }
             if (message.type === 'leftSessions/show' || message.type === 'leftSessions/list' || message.type === 'editorSession/new' || message.type === 'editorSession/list') {
                 void vscode.commands.executeCommand('claudeRouter.chat.openParallelSessions'); return;
+            }
+            if (message.type==='fileAssistant/copy') {
+                void this.files?.copy(message as CopyFile,value=>vscode.env.clipboard.writeText(value));
+                return;
             }
             if (message.type === 'clipboard/write') {
                 void this.writeClipboard(webviewView.webview, message as Record<string, unknown>);
@@ -177,6 +189,7 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
                 this.releaseOfficeGuide?.(); this.releaseOfficeGuide = undefined;
                 this.imageSubscription?.dispose(); this.imageSubscription = undefined;
                 this.target = undefined;
+                this.files?.dispose();this.files=undefined;
                 this.history = undefined;
                 this.readyView = undefined;
             }
@@ -314,6 +327,13 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
             return this.deliver(webview, message);
         });
         this.history = history;
+        this.files?.dispose();
+        const ledger=fileResults();
+        this.files=ledger && new FilePresentation(ledger,require('../remoteWorkspace/mainRuntime').mainRemoteRuntime,'main',
+            id=>current() && history.owns(chatSessionState.messages) && history.displays(id),async frame=>{
+                if (!current() || !history.owns(chatSessionState.messages)) return false;
+                try {return await webview.postMessage({type:'from-extension',message:frame});} catch {return false;}
+            });
         return history;
     }
 
@@ -438,8 +458,10 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
         try {
             // React 前端监听 message 事件并仅处理 type === "from-extension" 的消息
             // 参考实现：window.addEventListener("message", (G) => { if (G.data.type === "from-extension") ... })
-            const wrappedMessage = { type: 'from-extension', message: message.type.startsWith('queue/') && this.history
-                ? {...message,viewGeneration:this.history.generation} : projectAttachmentFrame(message) };
+            const projected=message.type.startsWith('queue/') && this.history
+                ? {...message,viewGeneration:this.history.generation} : projectAttachmentFrame(message);
+            const fileView=this.files?.observe(projected as Parameters<FilePresentation['observe']>[0]);
+            const wrappedMessage = {type:'from-extension',message:fileView ? {...projected,fileView} : projected};
             return await webview.postMessage(wrappedMessage);
         } catch (err) {
             Logger.error('Chat Webview postMessage 失败', err);
@@ -465,6 +487,7 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
         if (this.patchFlushTimer) clearTimeout(this.patchFlushTimer);
         this.patchFlushTimer = undefined;
         this.target = undefined;
+        this.files?.dispose();this.files=undefined;
         this.history = undefined;
         this.readyView = undefined;
         this.messageEmitter.dispose();
@@ -548,6 +571,7 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
                 }
                 if (!history.includes(message.id,retainPrefix ? chatSessionState.messages : undefined)) continue;
             }
+            this.files?.observe(message);
             void webview.postMessage({ type: 'from-extension', message }).then(undefined, (err: unknown) => {
                 Logger.error('Chat Webview 合并 patch 发送失败', err);
             });
@@ -578,6 +602,7 @@ export class ChatViewHost implements vscode.WebviewViewProvider, vscode.Disposab
             .replace(/{{remoteOfficeStyleUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'remoteOffice.css'))))
             .replace(/{{remoteOfficeScriptUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'remoteOffice.js'))))
             .replace(/{{imageStyleUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'imageGeneration.css'))))
+            .replace(/{{fileResultsScriptUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'fileResults.js'))))
             .replace(/{{imageScriptUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'imageGeneration.js'))))
             .replace(/{{chatPolishStyleUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'chatPolish.css'))))
             .replace(/{{thinkingScriptUri}}/g, String(webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'thinking.js'))))

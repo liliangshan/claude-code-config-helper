@@ -32,6 +32,8 @@ import {
     type ChatParserState
 } from '../parser/chatParser';
 import type { ChatSegment } from '../protocol';
+import {FILE_TOOL,fileArguments} from '../../fileAssistant/bridge';
+import {displayFileInput} from '../../fileAssistant/source';
 import { CliProcess } from './cliProcess';
 import type { CliChunk, CliWriteObserver } from './types';
 import { JsonObjectScanner } from './jsonObjectScanner';
@@ -286,6 +288,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
     private replyTrace = new ReplyTrace();
     private stdoutReceivedAt = 0;
     private nestedStream = false;
+    private unownedFileStream=false;
     /** 当前正在累积的 assistant message 状态机；null 表示当前没有进行中的消息。 */
     private currentMessage: MessageParseState | null = null;
 
@@ -388,6 +391,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
     public async sendUserMessage(text: string, observe?: CliWriteObserver, turn?: symbol): Promise<void> {
         this.currentMessage = null;
         this.nestedStream = false;
+        this.unownedFileStream=false;
         this.replyTrace = new ReplyTrace(turn);
         this.parserState = createChatParserState(); // An unclosed fence belongs only to the preceding turn.
         this.hasEmittedAssistantContent = false;
@@ -748,8 +752,10 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
         if (streamEvent && streamIdentity) {
             if (streamIdentity.type === 'message_start') {
                 this.nestedStream = !!record.parent_tool_use_id || !!record.isApiErrorMessage;
+                this.unownedFileStream=!!record.isSidechain || !!record.agent_id || !!record.isReplay;
                 if (!this.nestedStream) this.replyTrace.start(responseId);
             }
+            if (record.parent_tool_use_id || record.isSidechain || record.agent_id || record.isReplay || record.isApiErrorMessage) this.unownedFileStream=true;
             this.attachResponseIdentity(streamEvent, responseId);
             if (this.nestedStream || record.parent_tool_use_id) {
                 if (streamEvent.type === 'segments') markDisplayOnly(streamEvent.segments);
@@ -763,15 +769,37 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
                     (streamIdentity.type === 'content_block_delta' && this.hasModelContent(delta)))) {
                     markModelResponse(streamEvent,this.stdoutReceivedAt);
                 }
+                if (streamIdentity.type==='content_block_stop' && streamEvent.type==='segments' && !this.unownedFileStream) {
+                    for (const part of streamEvent.segments) if (part.id?.startsWith('tool:') && part.tool) {
+                        this.process.fileChannel?.observe(part.id.slice(5),part.tool.name,part.tool.input);
+                    }
+                }
                 if (streamIdentity.type === 'content_block_start' && block?.type === 'tool_use') this.replyTrace.boundary();
                 if (streamIdentity.type === 'message_delta') this.replyTrace.stopped(this.asRecord(streamIdentity.delta)?.stop_reason);
                 if (streamEvent.type === 'segments') this.replyTrace.add(streamEvent.segments);
+            }
+            if (streamEvent.type==='segments') for (const part of streamEvent.segments) {
+                if (part.tool?.name!==FILE_TOOL) continue;
+                part.tool.input=displayFileInput(part.tool.input);
+                part.sourceText=part.tool.detail=JSON.stringify(part.tool.input);
             }
             if (streamIdentity.type === 'message_stop') this.nestedStream = false;
             return streamEvent;
         }
 
         // 3. SDK 包装（{ type: "assistant", message: {...} } / { type: "user", message: {...} }）
+        // Native wrappers can arrive even when all display segments were emitted as deltas.
+        const channel=this.process.fileChannel;
+        if (channel && !record.parent_tool_use_id && !record.isApiErrorMessage && !record.isReplay && !record.isSidechain && !record.agent_id) {
+            const message=this.asRecord(record.message);
+            if (Array.isArray(message?.content)) for (const part of message.content) {
+                const block=this.asRecord(part);
+                if (record.type==='assistant' && message.role==='assistant' && block?.type==='tool_use') channel.observe(block.id,block.name,block.input);
+                if (record.type==='user' && block?.type==='tool_result') channel.finishCall(block.tool_use_id,block.is_error===false);
+            }
+            if (record.type==='tool_use') channel.observe(record.id,record.name,record.input);
+            if (record.type==='tool_result') channel.finishCall(record.tool_use_id,record.is_error===false);
+        }
         const sdkEvent = this.parseSdkWrapperEvent(record);
         if (sdkEvent) {
             const message = record.message as Record<string, unknown> | undefined;
@@ -800,6 +828,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
                 if (this.consumedResults.has(record.uuid)) return {type:'done'};
                 this.consumedResults.add(record.uuid);
             }
+            if (!record.parent_tool_use_id && !record.agent_id && !record.isReplay) channel?.finishTurn(record.subtype==='success' && record.is_error!==true);
             const result = this.parseResultEvent(record);
             // Only CLI result ends a turn. Preserve the parsed object's local receipt metadata.
             if (result.type === 'segments' || result.type === 'done') result.turnFinished = true;
@@ -864,7 +893,8 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
             description: this.readFirstString(request, request, ['description']),
             decisionReason: this.readFirstString(request, request, ['decision_reason', 'decisionReason']),
             blockedPath: this.readFirstString(request, request, ['blocked_path', 'blockedPath']),
-            rawRequest: request
+            rawRequest: toolName===FILE_TOOL && (record.parent_tool_use_id || record.agent_id || record.isSidechain || record.isReplay)
+                ? {...request,unowned:true} : request
         };
     }
 
@@ -1307,6 +1337,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
         if (state.type === 'tool_use') {
             state.toolUseId = typeof blockRecord.id === 'string' ? blockRecord.id : undefined;
             state.toolName = typeof blockRecord.name === 'string' ? blockRecord.name : 'tool';
+            if (state.toolName===FILE_TOOL && fileArguments(blockRecord.input)) state.toolInputJson=JSON.stringify(blockRecord.input);
             this.registerBlockState(index, state);
             if (this.isHiddenChatToolName(state.toolName)) {
                 if (state.toolUseId) this.hiddenToolUseIds.add(state.toolUseId);
@@ -1484,6 +1515,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
         const segment = block.toolUseId ? this.toolSegment(block.toolUseId) : undefined;
         if (!segment) return { type: 'segments', segments: [], done: false };
 
+        if (block.toolName===FILE_TOOL) return { type:'segments',segments:[],done:false };
         // Parse only at a complete boundary; throttle partial presentation by time and growing size.
         const complete = (block.inputScanner ??= new JsonObjectScanner()).scan(block.toolInputJson);
         const now = Date.now(), lastSize = block.inputPublishedSize ?? 0;
@@ -2194,7 +2226,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
     private buildSegmentFromCompleteToolUse(block: Record<string, unknown>): ChatSegment {
         const name = typeof block.name === 'string' ? block.name : 'tool';
         const id = typeof block.id === 'string' ? block.id : undefined;
-        const inputValue = block.input;
+        const inputValue = name===FILE_TOOL ? displayFileInput(block.input) : block.input;
         const inputPretty = this.tryStringifyValue(inputValue);
         const segment: ChatSegment = {
             id: this.buildToolSegmentId(id),
@@ -2250,7 +2282,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
                 this.onArtifact?.({call:paired.id,name:actual,input:paired.tool?.input,content:actual.endsWith('browser_screenshot')?block.content:undefined});
             }
         }
-        const resultText = actual === 'mcp__llsccaiBrowser__browser_screenshot' && !isError && Array.isArray(block.content) && block.content.some(v=>v?.type==='image') ? '[screenshot]' : this.stringifyToolResultContent(block.content);
+        const resultText = actual===FILE_TOOL ? '' : actual === 'mcp__llsccaiBrowser__browser_screenshot' && !isError && Array.isArray(block.content) && block.content.some(v=>v?.type==='image') ? '[screenshot]' : this.stringifyToolResultContent(block.content);
         const isPermissionDenied = isError && this.isPermissionDeniedMessage(resultText);
         const status: 'success' | 'failed' | 'permission_denied' = isPermissionDenied
             ? 'permission_denied'
@@ -2411,6 +2443,10 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
         if (!isToolEvent) return undefined;
 
         const name = this.extractLooseToolName(record);
+        if (name===FILE_TOOL) {
+            const status=this.extractLooseToolStatus(record);
+            return {kind:'tool',text:name,tool:{name,status,summary:this.buildToolSummary(name,status)}};
+        }
         if (this.isHiddenChatToolName(name)) {
             const looseId =
                 typeof record.id === 'string' ? record.id :

@@ -83,6 +83,8 @@ let chatCliSessionStore: ChatCliSessionStore | undefined;
 let cliStartQueue: Promise<void> = Promise.resolve();
 /** Per-adapter output barrier; exit callbacks wait for the final synchronous parser flush to enter this queue. */
 const outputBarriers = new WeakMap<StreamJsonCliAdapter, Promise<void>>();
+/** Wait for the parser's preceding display patches only, never for CLI completion or permission UI. */
+export async function flushMainOutput(adapter:StreamJsonCliAdapter) {await outputBarriers.get(adapter);}
 
 /** 已应用策略与待重启状态；仅当前 CLI 实例生效，配置不强杀活动工具链。 */
 let appliedNativePolicy: NativeCompactionPolicy | undefined;

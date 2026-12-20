@@ -22,7 +22,9 @@ export interface McpToolSchema<TName extends string = string> {
         properties: Record<string, unknown>;
         /** 必填字段列表。 */
         required: string[];
+        additionalProperties?: boolean;
     };
+    annotations?: {readOnlyHint?:boolean; openWorldHint?:boolean; idempotentHint?:boolean; destructiveHint?:boolean};
 }
 
 /** MCP tools/call 返回的单个内容块。 */

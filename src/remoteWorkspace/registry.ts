@@ -6,6 +6,12 @@ export interface RemoteRuntime {
   /** cwd is the canonical owning workspace for remote authorization, not a tool's current directory. */
   readonly data: { cwd: string; conversationId: string; cliSessionId?: string; messages: ChatMessage[] };
   remoteTarget(): string;
+  /** Only for the first local file instruction, before the CLI reports a session. Not a remote binding. */
+  localFileRoot?():string;
+  /** Stable across a native-history switch back to this conversation, unlike remoteTarget(). */
+  fileGeneration?():string;
+  /** The outbox cannot be made visible on recovery without a durable tool position. */
+  persistFileAnchor?(call:string,current:()=>boolean):Promise<boolean>;
   remoteReady(): boolean;
   /** Remote queue uses the existing owned dispatcher; availability is independent of a running turn. */
   remoteQueueReady?(): boolean;
@@ -45,7 +51,7 @@ export interface RemoteRuntime {
   runCompletions?(): import('./runNotifications').RunCompletion[];
   acknowledgeRun?(id:string):void;
   /** Deliver one admitted command; main CLI sends recheck the grant after asynchronous preparation. */
-  sendRemote(text: string, commandId: string, stillAuthorized?: () => boolean, images?: import('../chat/protocol').ChatComposerAttachment[]): Promise<void>;
+  sendRemote(text: string, commandId: string, stillAuthorized?: () => boolean, images?: import('../chat/protocol').ChatComposerAttachment[],fileInput?:import('../fileAssistant/host').FileInput): Promise<void>;
   /** Older remote command whose outcome must be journaled before admitting a different explicit turn. */
   previousRemoteCommand?(): string | undefined;
   /** Detach only this command, after its result is durable or after a superseding send has recorded uncertainty. */
@@ -65,7 +71,11 @@ export function registerQueueDirectoryOwner(resolve: (runtime: RemoteRuntime) =>
 export function desktopQueueBinding(runtime: RemoteRuntime): string | undefined {
   return directoryOwner?.(runtime);
 }
-const listeners = new Set<() => void>();
+export interface TranscriptChange {
+  owner: RemoteRuntime | 'main';
+  reason: 'content' | 'tool' | 'usage' | 'final';
+}
+const listeners = new Set<(change?: TranscriptChange) => void>();
 /** Register one live owned runtime and return an exact-owner cleanup callback. */
 export function registerRemoteRuntime(runtime: RemoteRuntime): () => void {
   runtimes.set(runtime.data.conversationId, runtime);
@@ -81,17 +91,22 @@ export function remoteRuntime(id: string): RemoteRuntime | undefined {
   return runtimes.get(id);
 }
 /** Publish lifecycle changes without transmitting any content until explicit binding. */
-export function notifyRemoteChange(): void {
+export function notifyRemoteChange(): void { invalidate(); }
+/** Invalidate by owner, never by active editor or by passing message content to observers. */
+export function notifyTranscriptChange(owner: TranscriptChange['owner'], reason: TranscriptChange['reason']): void {
+  invalidate({owner,reason});
+}
+function invalidate(change?: TranscriptChange): void {
   for (const listener of listeners) {
     try {
-      listener();
+      listener(change);
     } catch {
       /* Optional presentation observers cannot fail CLI persistence. */
     }
   }
 }
 /** Subscribe to state invalidation without polling remote services or spawning processes. */
-export function onRemoteChange(listener: () => void): () => void {
+export function onRemoteChange(listener: (change?: TranscriptChange) => void): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
 }

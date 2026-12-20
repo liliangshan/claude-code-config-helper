@@ -13,6 +13,8 @@ import { mainLease, observeQueueResult, staleQueueResult, holdQueuePermission } 
 import { holdResendOutput } from './resendStage';
 import { randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
+import { FILE_TOOL } from '../fileAssistant/bridge';
+import { filePermission } from '../fileAssistant/host';
 import { isBuiltinBrowserPermissionTool } from '../browserTools/tools';
 import { getImageService, imageScope } from '../imageTools/entry';
 import { getRecoveryAdapterIdentity } from './selfHealing';
@@ -171,8 +173,7 @@ async function applyParsedEvent(event: ParsedCliEvent, source: ChatRoute, recove
                 await patch;
                 if (event.turnFinished && ownerId) await finishActiveAssistantMessage(ownerId);
             } else if (event.turnFinished) await finishActiveAssistantMessage();
-            // Invalidate only the changed event; publishing already coalesces and deduplicates bounded snapshots.
-            if (event.segments.some(segment => segment.kind === 'tool')) notifyRemoteChange();
+            // The owner invalidates after merging, including history-only patches.
             return;
         case 'done':
             if (!event.turnFinished) return;
@@ -334,6 +335,11 @@ export async function handleToolPermissionRequest(event: ToolPermissionRequestEv
                 }
             }).catch(() => Logger.warn('主聊天问题仍待回答，可重新打开聊天。'));
         }
+        return;
+    }
+    if (event.toolName===FILE_TOOL) {
+        const decision=await filePermission(routes.normal.process?.fileChannel,event);
+        if (adapter===getStreamAdapterForRoute(source)) await adapter.respondToToolPermission(event.requestId,decision);
         return;
     }
     if (isBuiltinBrowserPermissionTool(event.toolName)) {

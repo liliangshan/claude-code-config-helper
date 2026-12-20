@@ -2,6 +2,7 @@
 import { cliOutcome, type ReplyProof } from '../chat/cli/replyEvidence';
 import type { CliTurnResult } from '../chat/cli/cliAdapter';
 import type { ChatComposerAttachment, ChatMessage } from '../chat/protocol';
+import { captureFileInput,type FileInput } from '../fileAssistant/host';
 import { ChatQueue, type Completion } from './queue';
 import type { Dispatch, Outcome, QueueIdentity } from './model';
 import { queueKey } from './model';
@@ -38,7 +39,7 @@ interface Hooks {
     followUp?(id:string,grant?:Dispatch):{attempt:string;release:()=>void}|undefined;
     /** An explicit stop in progress is a temporary write gate, not an untracked predecessor. */
     stopping():boolean;
-    send(grant:Dispatch,text:string,attachments?:ChatComposerAttachment[],observe?:CliWriteObserver):Promise<void>;
+    send(grant:Dispatch,text:string,attachments?:ChatComposerAttachment[],observe?:CliWriteObserver,fileInput?:FileInput):Promise<void>;
     publish(snapshot:QueueView, editorFor:(item:string)=>string|undefined):void;
     reply(view:string,message:QueueMessage|{type:'toast';level:'warn';text:string}):void;
 }
@@ -93,6 +94,7 @@ export class IndependentQueue {
                 },
                 recovery:this.hooks.recovery,
                 predecessor:this.hooks.predecessor, changed:()=>{if(this.current(s)){this.publish(s);this.wake();}},
+                captureFile:(text,binding)=>this.hooks.historyArea()==='parallel' ? captureFileInput(this.hooks.runtime,'parallel',text,binding) : undefined,
                 desktopBinding:this.hooks.desktopBinding,
                 captureHistory:()=>captureHistory(this.hooks.runtime.data.cwd, this.hooks.historyArea()),
                 canDispatchRemote:link.allowed,confirmRemote:link.confirm,committed:link.committed,finalReply:this.hooks.finalReply});
@@ -203,7 +205,7 @@ export class IndependentQueue {
             if(m.type==='queue/submit'){
                 const entry=record!.entry,directOnly=entry.direct;
                 admitted=true;
-                const {dispatch}=await s.q.submit(m.submissionId,m.text,directOnly,directOnly?[]:m.attachments,undefined,current,entry.owner);
+                const {dispatch}=await s.q.submit(m.submissionId,m.text,directOnly,directOnly?[]:m.attachments,undefined,current,entry.owner,area==='left');
                 if(!directOnly){this.submissions.settle(entry,'saved');receipt();}
                 this.publish(s);
                 if(dispatch){
@@ -212,7 +214,7 @@ export class IndependentQueue {
                 }else if(directOnly){this.submissions.settle(entry,'unknown');receipt();}
             }else if(m.type==='queue/edit'){
                 if(m.action==='save'&&typeof m.text==='string'&&requiresDirectQueueSend({text:m.text}))throw Error('斜杠命令只能在会话空闲时直接发送。');
-                await s.q.edit(m.action,m.itemId,m.revision,view,m.text,m.attachments);
+                await s.q.edit(m.action,m.itemId,m.revision,view,m.text,m.attachments,undefined,current,area==='left');
             }else if(m.type==='queue/pick'||m.type==='queue/preview'){
                 await handleQueueAttachment(s.q,m,view,()=>live()&&this.current(s),v=>this.hooks.reply(view,v));return;
             }else if(m.type==='queue/continueItem'){
@@ -252,7 +254,7 @@ export class IndependentQueue {
         try {
             const saved = grant.attachments?.length ? await s.q.resolveDispatch(grant,true) : attachments;
             if (!this.current(s) || this.active !== a) return false;
-            await this.hooks.send(grant,grant.text,saved,observe);
+            await this.hooks.send(grant,grant.text,saved,observe,s.q.takeFileInput(grant));
             if (!a.invoked) throw Error('任务未写入 CLI');
             return true;
         } catch (error) {

@@ -27,6 +27,8 @@ import { readCompactionConfigFromVscode } from '../../chatRuntime/compactionConf
 import { BROWSER_BRIDGE } from '../../browserTools/bridge';
 import { VSCODE_BRIDGE } from '../../vscodeTools/bridge';
 import { WAKEUP_BRIDGE } from '../../wakeupTools/bridge';
+import { FILE_BRIDGE,FILE_SERVER,FILE_CAPABILITY_ENV } from '../../fileAssistant/bridge';
+import { fileToolEnabled,filePolicy,ownedFileServer } from '../../fileAssistant/host';
 import { IMAGE_BRIDGE } from '../../imageTools/bridge';
 /** Old model-triggered uploads must not be restored from persisted project MCP settings. */
 function withoutRetiredShare(servers:ChatCliConfig['mcpServers']){if(!servers?.llsccaiWorkspace)return servers;const next={...servers};delete next.llsccaiWorkspace;return next;}
@@ -127,7 +129,7 @@ export class ChatCliConfigService {
      * @param workspaceFolder 独立会话所属工作区；省略时保持主聊天原有解析规则。
      * @returns 已补齐 cwd、transport、MCP 与默认环境变量的配置。
      */
-    public getConfig(workspaceFolder?: string): ChatCliConfig {
+    public getConfig(workspaceFolder?: string, filesEnabled=false): ChatCliConfig {
         const launchCwd = workspaceFolder ?? this.boundLaunchCwd?.();
         // A custom launch directory isn't necessarily a workspace root (or even inside one).
         const scope = workspaceFolder ?? (launchCwd ? vscode.workspace.getWorkspaceFolder(vscode.Uri.file(launchCwd))?.uri.fsPath : undefined);
@@ -154,6 +156,7 @@ export class ChatCliConfigService {
             [VSCODE_BRIDGE, vscodeToolsGetErrorsEnabled],
             [WAKEUP_BRIDGE, true],
             [IMAGE_BRIDGE, true],
+            [FILE_BRIDGE, filesEnabled && vscode.workspace.isTrusted===true && vscode.env.uiKind===vscode.UIKind.Desktop],
             [HTTP_BRIDGE, vscode.workspace.isTrusted === true]
         ];
         const finalMcpServers = builtinMcpEnabled.reduce<ChatCliConfig['mcpServers']>(
@@ -185,7 +188,7 @@ export class ChatCliConfigService {
      * @returns 已补齐 ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN / ANTHROPIC_MODEL 等变量的配置。
      */
     public async getConfigWithRelayEnv(relayPort: number): Promise<ChatCliConfig> {
-        const config = this.getConfig();
+        const config = this.getConfig(undefined,await fileToolEnabled());
         const relayEnv = this.resolveRelayEnv(relayPort, 'normal');
         const current = this.configManager?.getCurrentModel();
         const modelId = current?.modelId || '';
@@ -248,6 +251,7 @@ export class ChatCliConfigService {
             [VSCODE_BRIDGE, vscodeToolsGetErrorsEnabled],
             [WAKEUP_BRIDGE, wakeupToolsEnabled],
             [IMAGE_BRIDGE, true],
+            [FILE_BRIDGE, !!baseConfig.mcpServers?.[FILE_SERVER] && filePolicy(baseConfig) && vscode.workspace.isTrusted===true],
             [HTTP_BRIDGE, vscode.workspace.isTrusted === true]
         ];
         const normal: ChatCliConfig = {
@@ -633,6 +637,15 @@ function injectBuiltinMcpServer(
     enabled: boolean,
     relayPort: number | undefined
 ): ChatCliConfig['mcpServers'] {
+    if (descriptor===FILE_BRIDGE) {
+        // Reserved even when off. Never retain any command, args, cwd or environment from a project server.
+        const next={...mcpServers};
+        delete next[FILE_SERVER];
+        if (enabled) next[FILE_SERVER]=ownedFileServer({type:'stdio',command:process.execPath,
+            args:['-e',buildBuiltinMcpEntrypointScript(descriptor)],env:{ELECTRON_RUN_AS_NODE:'1',
+                [FILE_CAPABILITY_ENV]:'${'+FILE_CAPABILITY_ENV+'}',...(relayPort ? {[descriptor.relayPortEnv]:String(relayPort)} : {})}});
+        return Object.keys(next).length ? next : undefined;
+    }
     if (!enabled) {
         if ((descriptor.serverName === HTTP_BRIDGE.serverName) && mcpServers?.[descriptor.serverName]) {
             const next = { ...mcpServers }; delete next[descriptor.serverName]; return next;

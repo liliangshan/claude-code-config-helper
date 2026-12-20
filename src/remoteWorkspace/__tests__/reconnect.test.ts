@@ -116,7 +116,7 @@ test('publish registers the new target and never stamps old records or receipts 
     const grant=Object.assign(state.bindings[0],{directoryBinding:true,chatArea:'main',conversationId:'main',target:'A',targetVersion:4});
     let target='A'; const frames:any[]=[], registrations:any[]=[];
     state.epoch='fixture';state.ensure=async(b:any,_confirm:boolean,prior:any)=>registrations.push([prior.target,b.target,b.targetVersion]);
-    state.saveBindings=async()=>{}; state.send=(f:any)=>frames.push(f);
+    state.saveBindings=async()=>{}; state.send=(f:any)=>{frames.push(f);return 'sent';};
     state.bindingRuntime=()=>({data:{cwd:grant.cwd,conversationId:'main',messages:target==='A'?[{id:'old',role:'user',text:'history A',segments:[],createdAt:1}]:[]},
         remoteTarget:()=>target,remoteBusy:()=>false,remoteReady:()=>true,remoteWaitingApproval:()=>false});
     state.journal={pending:()=>[{id:'old-command',path:grant.workspacePath,chatArea:'main',conversationId:'main',target:'A',targetVersion:4,status:'unknown',seq:3}],flush:async()=>{}};

@@ -19,6 +19,9 @@ import { createRequestUsageContext, readRequestSessionId } from '../relay/reques
 import type { UsageReport } from '../relay/usageReporter';
 import type { LlsTaskService } from '../llsTask/service';
 import type { EditorContinuation } from './continuation';
+import { FILE_PATH, FILE_SERVER } from '../fileAssistant/bridge';
+import { serveFile } from '../fileAssistant/relay';
+import type {FileChannel} from '../fileAssistant/host';
 import { readImageRequest } from '../imageTools/transport';
 import { parseMessagesRequest, InvalidMessagesRequest, writeInvalidMessages } from '../relay/requestValidation';
 import { refreshImageToolsForRequest } from '../imageTools/entry';
@@ -46,6 +49,7 @@ export class EditorRelay {
     public onRequest?: (id: string) => void;
     public onOutcome?: (outcome: RelayRequestOutcome) => void;
     public toolHandler?: (bridge: string, name: string, args: Record<string, unknown>, requestId?: string, signal?: AbortSignal) => Promise<unknown>;
+    public fileChannel?:()=>FileChannel|undefined;
     public url = '';
     /** Changes on successful listener creation, independent of port reuse. */
     public listenerGeneration = 0;
@@ -100,7 +104,7 @@ export class EditorRelay {
      */
     private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
         const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
-        if (req.method !== 'POST' || ![`/${this.token}/v1/messages`, `/${this.token}/tools`, `/${this.token}/tools/image`, `/${this.token}/tools/http`].includes(pathname) || !this.settings) {
+        if (req.method !== 'POST' || ![`/${this.token}/v1/messages`, `/${this.token}/tools`, `/${this.token}/tools/image`, `/${this.token}/tools/http`, `/${this.token}${FILE_PATH}`].includes(pathname) || !this.settings) {
             this.rejectRequest(res, 'EDITOR_RELAY_REJECTED'); return;
         }
         if (!this.active) { this.rejectRequest(res, 'EDITOR_RELAY_INACTIVE'); return; }
@@ -116,6 +120,10 @@ export class EditorRelay {
         const usageGeneration = this.usageRegistry.generationToken();
         this.requests.add(request);
         try {
+            if (pathname.endsWith(FILE_PATH)) {
+                await serveFile(req,res,this.fileChannel?.(),`/${generationToken}`,request,current);
+                return;
+            }
             const imageRequest = pathname.endsWith('/tools/image');
             const httpRequest = pathname.endsWith('/tools/http');
             const rawBody = await (imageRequest ? readImageRequest(req) : (httpRequest) ? readHttpToolRequest(req) : readRequestBody(req));
@@ -129,6 +137,7 @@ export class EditorRelay {
             if (pathname.endsWith('/tools') || imageRequest || httpRequest) {
                 const handler = this.toolHandler;
                 if (!handler) throw new Error('Editor tools unavailable');
+                if (typeof body.bridge!=='string' || body.bridge===FILE_SERVER || body.name==='upload_file') throw Error('FILE_RELAY_DENIED');
                 if (body.bridge === 'llsccaiWorkspace') throw new Error('SHARE_DENIED');
                 if ((body.bridge === 'llsccaiHttp') !== httpRequest) throw new Error('HTTP_RELAY_REJECTED');
                 if ((body.bridge === 'llsccaiImage') !== imageRequest) throw new Error('IMAGE_PERMISSION_DENIED');

@@ -2,9 +2,8 @@
 import { clipToolText } from './toolResult';
 import { redactCloudText } from '../cloudStorage/redaction';
 
-/** Remove known credentials before cutting; match longer overlapping values first. */
-export function redactKnown(value: string, secrets: readonly string[]): string {
-    let text = redactCloudText(value);
+/** Match the same forms at a live boundary as in completed text. */
+export function secretVariants(secrets: readonly string[]): string[] {
     const variants = new Set<string>();
     for (const secret of secrets) {
         if (secret.length < 8) continue;
@@ -13,7 +12,13 @@ export function redactKnown(value: string, secrets: readonly string[]): string {
         // Invalid UTF-16 cannot be URI-encoded; still redact its raw and JSON forms.
         try { variants.add(encodeURIComponent(secret)); } catch { /* No URI form. */ }
     }
-    for (const variant of [...variants].sort((a, b) => b.length - a.length)) {
+    return [...variants].sort((a, b) => b.length - a.length);
+}
+
+/** Remove known credentials before cutting; match longer overlapping values first. */
+export function redactKnown(value: string, secrets: readonly string[]): string {
+    let text = redactCloudText(value);
+    for (const variant of secretVariants(secrets)) {
         text = text.split(variant).join('[REDACTED]');
     }
     return text.replace(/data:[^\s;]+;base64,[A-Za-z0-9+/=_-]+/gi, '[image omitted]');

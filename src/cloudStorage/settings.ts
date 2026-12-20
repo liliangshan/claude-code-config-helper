@@ -30,6 +30,8 @@ interface CatalogView {
     storageId?:string;
     retention?:{enabled:boolean;days:number;capable:boolean;report?:Report;unsafe?:boolean};
     urlFetchEnabled:boolean;
+    /** The file switch is projected separately; the image editor cannot grant file access. */
+    fileAssistant:import('./types').FileAssistantSnapshot;
 }
 export interface SettingsReply {
     type:'cloudStorage/result';requestId:string;ok:boolean;state?:CatalogView;error?:string;storageId?:string;
@@ -63,8 +65,8 @@ export class CloudSettings implements vscode.Disposable {
     }
     private async snapshot(live:()=>boolean):Promise<CatalogView> {
         const store=this.auth!.store;
-        const {revision,profiles,urlFetchEnabled,target}=await store.settingsSnapshot();
-        const state:CatalogView={revision,profiles,urlFetchEnabled,storageId:target?.storageId};
+        const {revision,profiles,urlFetchEnabled,target,fileAssistant}=await store.settingsSnapshot();
+        const state:CatalogView={revision,profiles,urlFetchEnabled,storageId:target?.storageId,fileAssistant};
         if (target && live()) {
             const retention:NonNullable<CatalogView['retention']>={enabled:target.cleanupEnabled,days:target.retentionDays,capable:target.capable};
             if (target.capable) {

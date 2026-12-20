@@ -2,9 +2,9 @@
 import { createHash } from 'node:crypto';
 import { isDigest, isId, positive } from '../config';
 import { CloudError } from '../errors';
-import type { CloudCredentials, Connection, ProbeResult } from '../types';
+import { filePrefix, type CloudCredentials, type Connection, type ProbeResult } from '../types';
 import { metadataPrefix, exactVersion, type DeleteCandidate, type Driver, type Existing, type ObjectInfo, type ObjectStorage,
-    type ProviderOptions, type SignedRead, type StorageReply, type StorageRequest, type Upload } from './contracts';
+    type FileHeaders, type ProviderOptions, type SignedRead, type StorageReply, type StorageRequest, type Upload, type WireUpload } from './contracts';
 import { checkAddress, httpsTransport, RESPONSE_LIMIT } from './transport';
 
 const formats = new Set(['image/jpeg','image/png','image/gif','image/webp']);
@@ -33,22 +33,26 @@ function rejectResponse(reply: StorageReply, put = false): never {
 }
 
 /** Existing objects require verifiable metadata. ETags are not content digests. */
-export function verifyObject(info: Existing, input: Pick<Upload,'sha256'|'bytes'|'mime'>, uploadId?:string): ObjectInfo {
+export function verifyObject(info: Existing, input: Pick<WireUpload,'sha256'|'bytes'|'mime'>, uploadId?:string): ObjectInfo {
     if (info.state !== 'present' || info.size !== input.bytes.length || info.sha256 !== input.sha256
         || info.mime !== input.mime || (uploadId !== undefined && info.uploadId !== uploadId)) return conflict();
     return info;
 }
 
-function metadata(reply: StorageReply, prefix: string): ObjectInfo {
+function metadata(reply: StorageReply, prefix: string, file?:FileHeaders): ObjectInfo {
     const h=reply.headers;
     const mime=(h['content-type']??'').split(';')[0].trim().toLowerCase();
     const sha256=h[prefix+'meta-llsoai-sha256'];
     const uploadId=h[prefix+'meta-llsoai-upload-id'];
     const size=Number(h['content-length']);
-    if (!/^\d+$/.test(h['content-length']) || !positive(size) || !formats.has(mime) || !isDigest(sha256)
+    if (!/^\d+$/.test(h['content-length']) || !positive(size) || !isDigest(sha256)
         || (uploadId!==undefined && !isId(uploadId))) return conflict();
+    if (file) {
+        if (!uploadId || mime!==file.mime || h['content-disposition']!==file.disposition) return conflict();
+    } else if (!formats.has(mime)) return conflict();
     const modified=Date.parse(h['last-modified']);
     const version=h[prefix+'version-id'];
+    if (file && version!==undefined && version!=='null' && !exactVersion(version)) return conflict();
     return {state:'present',size,mime,sha256,uploadId,
         versionId:version && version!=='null' ? version : undefined, etag:h.etag,
         serverMs:positive(Date.parse(h.date)) ? Date.parse(h.date) : undefined,
@@ -77,12 +81,13 @@ function signedWindow(url: URL, prefix:string, ttl:number): SignedRead {
 }
 
 /** One instance owns one immutable target and one explicit credential generation. */
-export class StorageClient implements ObjectStorage {
+export abstract class StorageOperations {
+    protected abstract readonly purpose:'image'|'file';
     private readonly closed = new AbortController();
-    private readonly prefix: string;
+    protected readonly prefix: string;
     private readonly transport: NonNullable<ProviderOptions['transport']>;
-    constructor(private readonly profile: Readonly<Connection>, private readonly secret: Readonly<CloudCredentials>,
-        private readonly driver: Driver, private readonly options: ProviderOptions) {
+    constructor(protected readonly profile: Readonly<Connection>, protected readonly secret: Readonly<CloudCredentials>,
+        protected readonly driver: Driver, protected readonly options: ProviderOptions) {
         this.prefix = metadataPrefix(profile.kind);
         this.transport = options.transport ?? httpsTransport;
     }
@@ -92,11 +97,13 @@ export class StorageClient implements ObjectStorage {
         this.driver.dispose();
     }
 
-    private async operation<T>(key:string, caller:AbortSignal, action:(signal:AbortSignal)=>Promise<T>):Promise<T> {
+    protected async operation<T>(key:string, caller:AbortSignal, action:(signal:AbortSignal)=>Promise<T>,putBudgetMs?:number):Promise<T> {
         if (!key.startsWith(this.profile.prefix) || key.length > 1024 || key.length <= this.profile.prefix.length
+            || (this.purpose==='image' && ('/'+key).includes('/'+filePrefix))
             || key.split('/').some(part=> !/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(part))) return unsupported();
         const timeout = new AbortController();
-        const timer = setTimeout(()=>timeout.abort(),Math.max(1,Math.min(15000,this.options.timeoutMs ?? 15000)));
+        const budget = this.purpose==='file' && putBudgetMs!==undefined ? Math.min(60000,putBudgetMs) : 15000;
+        const timer = setTimeout(()=>timeout.abort(),Math.max(1,Math.min(budget,this.options.timeoutMs ?? budget)));
         const signal = AbortSignal.any([caller,this.closed.signal,timeout.signal]);
         try {
             await this.guard(signal);
@@ -119,9 +126,16 @@ export class StorageClient implements ObjectStorage {
         if (this.secret.mode==='temporary' && this.secret.expiresAtMs<=Date.now()) throw new CloudError('CREDENTIAL_EXPIRED');
     }
 
-    private async send(key:string, request:StorageRequest, signal:AbortSignal, onSend?:()=>void):Promise<StorageReply> {
+    protected async beforePut():Promise<void> { /* File transfers add a last-moment snapshot check. */ }
+
+    protected async send(key:string, request:StorageRequest, signal:AbortSignal, onSend?:()=>void):Promise<StorageReply> {
         checkAddress(request.url,this.driver.address(key));
         await this.guard(signal);
+        if (this.purpose==='file' && request.method==='PUT') {
+            await this.beforePut();
+            signal.throwIfAborted();
+            if (this.secret.mode==='temporary' && this.secret.expiresAtMs<=Date.now()) throw new CloudError('CREDENTIAL_EXPIRED');
+        }
         onSend?.();
         let response:StorageReply;
         try { response=await this.transport(request,signal); }
@@ -135,20 +149,18 @@ export class StorageClient implements ObjectStorage {
         return response;
     }
 
-    private async inspectOwned(key:string, signal:AbortSignal):Promise<Existing> {
+    protected async inspectOwned(key:string, signal:AbortSignal, file?:FileHeaders):Promise<Existing> {
+        if ((this.purpose==='file')!==!!file) return unsupported();
         const response=await this.driver.request(key,undefined,signal,req=>this.send(key,req,signal));
-        if (response.status===200) return metadata(response,this.prefix);
+        if (response.status===200) return metadata(response,this.prefix,file);
         // A generic HEAD 404 can be a missing bucket or a gateway. Only accept explicit object absence.
         if (response.status===404 && responseCode(response)==='NoSuchKey') return {state:'missing'};
         return rejectResponse(response);
     }
-    inspect(key:string, signal:AbortSignal):Promise<Existing> {
-        return this.operation(key,signal,s=>this.inspectOwned(key,s));
-    }
-
     /** Never infer a duplicate from status alone. A race, quota error or wrong region is not reuse. */
-    private async create(input: Upload, signal: AbortSignal, onSend?:()=>void): Promise<'created' | 'exists'> {
-        if (!isId(input.uploadId) || !formats.has(input.mime) || !Buffer.isBuffer(input.bytes) || !input.bytes.length
+    protected async create(input: WireUpload, signal: AbortSignal, onSend?:()=>void, onVersion?:(id:string)=>void): Promise<'created' | 'exists'> {
+        if (this.purpose==='image' ? (!formats.has(input.mime) || input.disposition!==undefined) : !input.disposition) return conflict();
+        if (!isId(input.uploadId) || !Buffer.isBuffer(input.bytes) || !input.bytes.length
             || !isDigest(input.sha256) || !/^[0-9a-f]{32}$/.test(input.md5)) return conflict();
         if (createHash('sha256').update(input.bytes).digest('hex') !== input.sha256
             || createHash('md5').update(input.bytes).digest('hex') !== input.md5) return conflict();
@@ -158,30 +170,16 @@ export class StorageClient implements ObjectStorage {
         if (this.prefix !== 'x-amz-' && response.status === 409 && (code === 'FileAlreadyExists'
             || (this.prefix === 'x-cos-' && code === 'ObjectAlreadyExists'))) return 'exists';
         if (response.status !== 200 || code) return rejectResponse(response, true);
+        const version=response.headers[this.prefix+'version-id'];
+        if (onVersion && version!==undefined && version!=='null') {
+            if (!exactVersion(version)) return conflict();
+            onVersion(version);
+        }
         return 'created';
     }
 
-    /** A conditional rejection still requires a matching HEAD before callers may reuse the key. */
-    async putIfAbsent(input: Upload, signal: AbortSignal, verified?:(info:ObjectInfo)=>void): Promise<'created' | 'exists'> {
-        let pendingPut=false;
-        try {
-            return await this.operation(input.key, signal, async s => {
-                const result=await this.create(input,s,()=>{pendingPut=true;});
-                pendingPut=false;
-                const info=await this.inspectOwned(input.key,s);
-                const checked=verifyObject(info,input,result==='created' ? input.uploadId : undefined);
-                verified?.(checked);
-                return result;
-            });
-        } catch (error) {
-            // Never ask for a second HEAD when the first verification itself timed out.
-            if (pendingPut && error instanceof CloudError && error.code==='STORAGE_TIMEOUT') throw new CloudError('PUT_UNKNOWN');
-            throw error;
-        }
-    }
-
     /** Never derive the direct address by trimming a signed URL or by trusting a response header. */
-    publicUrl(key:string,signal:AbortSignal):Promise<string> {
+    protected directAddress(key:string,signal:AbortSignal):Promise<string> {
         return this.operation(key,signal,async()=>{
             const url=this.driver.address(key);
             checkAddress(url,url);
@@ -190,7 +188,7 @@ export class StorageClient implements ObjectStorage {
         });
     }
 
-    signRead(key: string, ttlSeconds: number, signal: AbortSignal): Promise<SignedRead> {
+    protected signedAddress(key: string, ttlSeconds: number, signal: AbortSignal): Promise<SignedRead> {
         return this.operation(key, signal, async () => {
             if (!positive(ttlSeconds) || ttlSeconds > this.profile.signedUrlTtlMinutes * 60) throw new CloudError('SIGN_FAILED');
             const seconds = this.secret.mode === 'temporary'
@@ -212,6 +210,37 @@ export class StorageClient implements ObjectStorage {
             }
         });
     }
+
+}
+
+/** Only the image client has version inspection and cleanup. */
+export class StorageClient extends StorageOperations implements ObjectStorage {
+    protected readonly purpose='image' as const;
+    inspect(key:string, signal:AbortSignal):Promise<Existing> {
+        return this.operation(key,signal,s=>this.inspectOwned(key,s));
+    }
+
+    /** A conditional rejection still requires a matching HEAD before callers may reuse the key. */
+    async putIfAbsent(input: Upload, signal: AbortSignal, verified?:(info:ObjectInfo)=>void): Promise<'created' | 'exists'> {
+        let pendingPut=false;
+        try {
+            return await this.operation(input.key, signal, async s => {
+                const result=await this.create(input,s,()=>{pendingPut=true;});
+                pendingPut=false;
+                const info=await this.inspectOwned(input.key,s);
+                const checked=verifyObject(info,input,result==='created' ? input.uploadId : undefined);
+                verified?.(checked);
+                return result;
+            });
+        } catch (error) {
+            // Never ask for a second HEAD when the first verification itself timed out.
+            if (pendingPut && error instanceof CloudError && error.code==='STORAGE_TIMEOUT') throw new CloudError('PUT_UNKNOWN');
+            throw error;
+        }
+    }
+
+    publicUrl(key:string,signal:AbortSignal):Promise<string> { return this.directAddress(key,signal); }
+    signRead(key:string,ttlSeconds:number,signal:AbortSignal):Promise<SignedRead> { return this.signedAddress(key,ttlSeconds,signal); }
 
     async inspectVersion(key:string,versionId:string,caller:AbortSignal):Promise<Existing> {
         if (!this.options.authorizeDelete || this.profile.kind==='s3-compatible' || !exactVersion(versionId))return unsupported();

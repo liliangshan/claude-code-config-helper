@@ -29,7 +29,7 @@ export class OfflineBucket {
         if (method==='GET') {
             if (!url.search && this.anonymousStatus!==200) return reply(this.anonymousStatus);
             if (!old) return reply(404,'NoSuchKey');
-            return {...reply(200),body:this.wrongBytes?Buffer.from('different'):old.bytes};
+            return {...reply(200),headers:{...old.headers},body:this.wrongBytes?Buffer.from('different'):old.bytes};
         }
         if (!h.authorization) return reply(403,'AccessDenied');
         const version=url.searchParams.get('versionId');
@@ -51,11 +51,13 @@ export class OfflineBucket {
         if (old && !this.ignoreCondition) return aws ? reply(412,'PreconditionFailed') : reply(409,'FileAlreadyExists');
         this.objects.set(path,{bytes:Buffer.from(body),headers:{
             'content-length':String(body.length),'content-type':h['content-type'],
+            ...(h['content-disposition'] ? {'content-disposition':h['content-disposition']} : {}),
             [prefix+'meta-llsoai-upload-id']:h[prefix+'meta-llsoai-upload-id'],
             [prefix+'meta-llsoai-sha256']:h[prefix+'meta-llsoai-sha256'],
             [prefix+'version-id']:this.versioned?(++this.sequence===1?'version-one':`version-${this.sequence}`):'null',
             etag:'"fixture-etag"','last-modified':new Date(this.now()).toUTCString()
         }});
-        return reply(200);
+        const versionId=this.objects.get(path)!.headers[prefix+'version-id'];
+        return {...reply(200),headers:{[prefix+'version-id']:versionId}};
     };
 }

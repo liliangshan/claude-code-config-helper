@@ -5,7 +5,7 @@ import { Readable } from 'node:stream';
 import type { CloudCredentials, Connection } from '../types';
 import type { Driver, StorageReply, Transport } from './contracts';
 import { CloudError } from '../errors';
-import { isIP } from 'node:net';
+import { s3Location } from './address';
 
 interface S3Wire {
     protocol: string;
@@ -23,14 +23,7 @@ interface S3Wire {
 export function s3Driver(profile: Connection, secret: CloudCredentials): Driver {
     const { bucket,region } = profile;
     const custom = profile.kind === 's3-compatible';
-    const origin = custom ? new URL(profile.endpoint!)
-        : new URL(`https://s3.${region}.amazonaws.com${region.startsWith('cn-') ? '.cn' : ''}`);
-    const pathStyle = custom ? profile.addressingStyle === 'path-style' : bucket.includes('.');
-    if (!pathStyle && (bucket.includes('.') || isIP(origin.hostname.replace(/^\[|\]$/g,'')))) {
-        throw new CloudError('UNSUPPORTED_TARGET');
-    }
-    const address = (key: string) => new URL(pathStyle ? `/${bucket}/${key}` : `/${key}`,
-        pathStyle ? origin : `https://${bucket}.${origin.host}`);
+    const {origin,pathStyle,address}=s3Location(profile);
     const config: S3ClientConfig = {
         credentials: { accessKeyId:secret.accessKeyId, secretAccessKey:secret.secretAccessKey,
             ...(secret.mode==='temporary' ? {sessionToken:secret.sessionToken} : {}) },
@@ -63,6 +56,7 @@ export function s3Driver(profile: Connection, secret: CloudCredentials): Driver 
                     for (const v of Array.isArray(value) ? value : [value]) url.searchParams.append(name, v ?? '');
                 }
                 if (!wire.headers.authorization || (upload && (wire.headers['if-none-match'] !== '*'
+                    || (upload.disposition!==undefined && wire.headers['content-disposition']!==upload.disposition)
                     || !(wire.body instanceof Uint8Array) || !upload.bytes.equals(wire.body)))) {
                     throw new CloudError('UNSUPPORTED_TARGET');
                 }
@@ -79,6 +73,7 @@ export function s3Driver(profile: Connection, secret: CloudCredentials): Driver 
                 if (upload) {
                     await client.send(new PutObjectCommand({...target,Body:upload.bytes,IfNoneMatch:'*',
                         ContentType:upload.mime,ContentLength:upload.bytes.length,
+                        ...(upload.disposition ? {ContentDisposition:upload.disposition} : {}),
                         ContentMD5:Buffer.from(upload.md5,'hex').toString('base64'),
                         Metadata:{'llsoai-sha256':upload.sha256,'llsoai-upload-id':upload.uploadId}
                     }),{abortSignal:signal});

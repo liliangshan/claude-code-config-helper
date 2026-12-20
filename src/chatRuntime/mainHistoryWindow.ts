@@ -664,6 +664,8 @@ export class MainHistoryWindow {
     }
 
     /** Queued historical tool patches must not change the live composer's running state. */
+    /** A display-only result can accompany a retained history row, never an unrelated native archive. */
+    displays(id:string):boolean {return !this.archive && (this.ids.includes(id) || this.proposal?.ids.includes(id)===true);}
     get readOnly():boolean {return !!this.archive;}
     get browsing(): boolean { return this.readOnly || this.end < this.next; }
 

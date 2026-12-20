@@ -9,6 +9,8 @@
  */
 import * as vscode from 'vscode';
 
+import { FILE_PATH } from '../fileAssistant/bridge';
+import { serveFile } from '../fileAssistant/relay';
 import { handleImageRelay } from '../imageTools/httpBridge';
 import { createHttpToolRelayHandler } from '../httpTools/httpBridge';
 import { HttpToolHost } from '../httpTools/httpHost';
@@ -249,6 +251,7 @@ export function setupRelayPipeline(
         if (req.method === 'GET' && req.url === '/_lls/health') { res.writeHead(204); res.end(); return; }
         // Admit message requests synchronously, before unrelated tool dispatchers can yield to a replacement turn.
         if (req.method === 'POST' && isRelayMessagesPath((req.url ?? '').split('?', 1)[0])) return chatRelayHandler(req, res);
+        if (req.url?.startsWith(FILE_PATH)) return serveFile(req,res,routes.normal.process?.fileChannel);
         if (await httpToolRelayHandler(req, res)) return;
         if (await handleImageRelay(req, res)) return;
         if (await browserToolRelayHandler(req, res)) return;

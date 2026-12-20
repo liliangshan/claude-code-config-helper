@@ -35,6 +35,8 @@ export interface ChatSegment {
     id?: string;
     /** 片段类型。 */
     kind: 'text' | 'markdown' | 'code' | 'fileRef' | 'diff' | 'tool' | 'permission' | 'error' | 'image' | 'usage' | 'task';
+    /** Host time in milliseconds when this reply segment first had visible content. Absent in older histories. */
+    firstTextAt?: number;
     /** 片段文本内容。 */
     text?: string;
     /** 图片 data URL 或 Webview 可访问 URI。 */
@@ -334,6 +336,7 @@ export type MainHistoryUpdate = Partial<WindowChange> & {
 
 /** 扩展宿主发送给 Webview 的消息。 */
 export type ExtensionToWebview =
+    | import('../fileAssistant/results').FileFrame
     | MainHistoryUpdate
     | { type: 'mainHistory/state'; mainHistory: MainHistoryState }
     | import('../chatQueue/protocol').QueueMessage
@@ -612,13 +615,14 @@ export interface LlsTaskSnapshotPayload {
 
 /** Webview 发送给扩展宿主的消息。 */
 export type WebviewToExtension =
+    | import('../fileAssistant/results').CopyFile
     | MainHistoryRequest
     | MainHistoryViewport
     | MainDraftRequest
     | import('../chatQueue/protocol').QueueRequest
     | import('../imageTools/types').ImageWebviewRequest
     | { type: 'topAd/load' }
-    | { type: 'webview/ready' }
+    | { type: 'webview/ready'; rendererId?:string }
     | { type: 'request/retry'; identity: import('../chatRuntime/requestRecovery').RecoveryIdentity }
     | { type: 'user/send'; text: string; attachments?: ChatComposerAttachment[]; submissionId?: string }
     /** Fence a queue-panel stop to its displayed item; legacy composers have no item. */

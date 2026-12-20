@@ -19,6 +19,40 @@ export type CloudCredentials = { accessKeyId: string; secretAccessKey: string } 
 export type CredentialEdit = { action: 'keep' | 'clear' } | { action: 'replace'; credentials: CloudCredentials };
 /** Measured by the host on the synthetic object, never inferred from a draft or a bucket name. */
 export interface ProbeResult {versioned:boolean; publicRead:boolean}
+
+/** A file test measures the dedicated prefix, never the image connection's publicRead flag. */
+export const filePrefix = 'file-assistant/v1/';
+export const filePolicyRevision = 1;
+export const fileExtensions = Object.freeze(['md','txt','csv','json','pdf','png','jpg','jpeg','webp','gif'] as const);
+export type FileExtension = typeof fileExtensions[number];
+export interface FileProbeResult {
+    access: 'signed' | 'public';
+    extensions: readonly FileExtension[];
+}
+export type FileTargetProbe = (target: Readonly<Connection>, secret: CloudCredentials,
+    assertCurrent: () => Promise<void>) => Promise<FileProbeResult>;
+export interface FileTargetEvidence extends FileProbeResult {
+    policyRevision: number;
+    testedAt: number;
+    ttlMinutes: number | null;
+}
+/** Public settings state. revision is the catalog CAS, not the lifetime of an admitted request. */
+export interface FileAssistantSnapshot {
+    revision: number;
+    enabled: boolean;
+    storageId?: string;
+    defaultId?: string;
+    tested?: FileTargetEvidence;
+    profiles: {id:string; name:string; kind:StorageKind; region:string; maskedBucket:string}[];
+}
+/** Host-only capability. Its profile already has the reserved file prefix, with no image or DELETE grant. */
+export interface FileGrant extends FileTargetEvidence {
+    readonly storageId: string;
+    readonly grantRevision: number;
+    readonly profile: Readonly<ConnectionSnapshot>;
+    assertCurrent(): Promise<void>;
+    credentials(): Promise<CloudCredentials>;
+}
 export interface PublicProfile extends Connection {
     publicRead?:boolean;
     id: string;

@@ -95,10 +95,15 @@ export function compareStamp(host:LockHost, value:unknown, acquisition:string):'
     return boot===host.boot ? 'current' : 'previous';
 }
 
+/** Only a successful liveness probe is a retryable owner conflict. */
+export class SessionOwnerRunningError extends Error {
+    constructor() { super('Session owner is still running'); }
+}
+
 /** A denied/unsupported process query is not evidence of death. */
 export function assertExited(pid:number):void {
     if (!Number.isSafeInteger(pid) || pid<=0 || pid>0x7fffffff) throw Error('Invalid lock PID');
     try { process.kill(pid,0); }
     catch(error) { if ((error as NodeJS.ErrnoException).code==='ESRCH') return; throw error; }
-    throw Error('Session owner is still running');
+    throw new SessionOwnerRunningError();
 }

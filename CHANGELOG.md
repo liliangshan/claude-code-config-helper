@@ -2,6 +2,34 @@
 
 All notable changes to this extension are documented in this file.
 
+## [3.2.158] - 2026-12-20
+
+### Added
+
+- File Assistant is off by default. Once enabled for a tested storage target, an explicit request to upload one workspace file runs without another confirmation. If the file is ambiguous, the assistant asks which one to upload.
+- Main and parallel chats now receive a separate result with the complete copyable link, even if the model never sends a final reply. Private links show their expiry and are not saved in chat history. Remote uploads require a controller that supports file results.
+
+## [3.2.157] - 2026-12-20
+
+### Fixed
+
+- The parallel chat now shows a loading state after a window reload and retries for up to ten seconds while the previous extension host releases the conversation. If the conversation is still in use, a Retry button replaces the blank pane without taking the lock from another window.
+
+### Changed
+
+- Remote workspaces now receive the first visible text time of each intermediate and final reply in main and parallel chats. Streaming updates keep that time. Older histories fall back to the original message time.
+
+## [3.2.156] - 2026-12-20
+
+### Added
+
+- Supported mobile workspaces can now show the latest 20 conversation entries separately from the latest 20 tool calls. Public replies from main and parallel chats update while a task is still running, so a burst of tool calls no longer pushes the conversation out of view.
+
+### Changed
+
+- The extension negotiates split records for each workspace binding. Older controllers, older clients and desktop views keep the original mixed history without unfinished replies.
+- Rapid updates are combined, and the extension retries unconfirmed snapshots after a connection or storage failure without resubmitting the task.
+
 ## [3.2.155] - 2026-12-19
 
 ### Fixed

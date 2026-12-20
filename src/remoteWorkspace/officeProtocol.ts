@@ -57,6 +57,7 @@ export type RemoteOfficeResponse =
 
 /** Host-owned UI operations allow the same binding logic to run in native or chat presentation. */
 export interface OfficePrompts {
+  readonly signal?:AbortSignal;
   assertActive(): void;
   showInputBox(options: vscode.InputBoxOptions): Thenable<string | undefined>;
   showQuickPick<T extends string | vscode.QuickPickItem>(items: readonly T[], options?: vscode.QuickPickOptions): Thenable<T | undefined>;

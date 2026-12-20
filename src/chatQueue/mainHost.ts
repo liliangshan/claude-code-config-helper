@@ -27,6 +27,8 @@ import { AutoContinueScheduler } from '../llsTask/autoContinue';
 import { getAutoContinueScheduler } from '../taskFlow/taskFlowCommands';
 import { isCliUpdateInProgress } from '../setup/gate';
 import type { ChatComposerAttachment, ChatMessage, MainDraftRequest } from '../chat/protocol';
+import { fileResults } from '../cloudStorage/entry';
+import { captureFileInput } from '../fileAssistant/host';
 import { ChatQueue } from './queue';
 import { desktopQueueError, readDesktopQueue } from './legacyLock';
 import { queueKey, type Dispatch } from './model';
@@ -70,8 +72,10 @@ function here(h:Host):boolean {
     try {return sameLocation(location(),h.location);} catch {return false;}
 }
 function remember(binding:MainBinding):void {
+    const changed=chatSessionState.queueGeneration!==binding.identity.generation;
     chatSessionState.queueGeneration=binding.identity.generation;
     chatSessionState.queueScope=binding.scope;
+    if (changed) fileResults()?.refresh();
 }
 /** Only the saved, still-selected legacy conversation may claim its exact old checkpoint. */
 async function resolveCurrent(loc:MainLocation,sid?:string):Promise<MainBinding> {
@@ -148,6 +152,7 @@ async function acquire(loc:MainLocation,binding:MainBinding,sid:string|undefined
     let h:Host;
     const link=new QueueLink(mainRemoteRuntime);
     const queue=await ChatQueue.open(loc.root,binding.identity,{
+        captureFile:(text,binding)=>captureFileInput(mainRemoteRuntime,'main',text,binding),
         isCurrent:()=>here(h) && !h.conflict,
         canWrite:()=>!h.stopping && !h.conflict && ready(!!h.abort && mainLease()===h.waiting?.lease),
         admissionBlocked:()=>changing>0 || resendPending() || !!h.conflict,
@@ -393,6 +398,7 @@ async function deliver(h:Host, grant:Dispatch, attachments?:ChatComposerAttachme
         const saved = grant.attachments?.length ? await h.queue.resolveDispatch(grant,true) : attachments;
         const prompt = buildPromptWithAttachments(composerText,saved,!!grant.attachments);
         await sendUserMessageToCli(prompt,{composerInput:composerText, queueLease:lease,signal:abort.signal,isTargetCurrent:current,sourceAttachments:saved,observe,
+            fileInput:h.queue.takeFileInput(grant),fileDispatch:grant,
             beforeSend:async () => {
                 const segments = await buildUserDisplaySegments(grant.attachments ? composerText : prompt,saved,!!grant.attachments);
                 if (!current() || !ready(true)) throw new Error('原会话暂不可写');
@@ -763,7 +769,7 @@ export async function receiveMainQueue(m:QueueRequest):Promise<void> {
             const entry=record!.entry;
             const directOnly=entry.direct;
             admitted=true;
-            const r=await h.queue.submit(m.submissionId,m.text,directOnly,directOnly?[]:m.attachments,undefined,live,entry.owner);
+            const r=await h.queue.submit(m.submissionId,m.text,directOnly,directOnly?[]:m.attachments,undefined,live,entry.owner,true);
             if(!directOnly){submissions.settle(entry,'saved');receipt();}
             publish(h);
             if(r.dispatch){
@@ -773,7 +779,7 @@ export async function receiveMainQueue(m:QueueRequest):Promise<void> {
             }else if(directOnly){submissions.settle(entry,'unknown');receipt();}
         } else if (m.type === 'queue/edit') {
             if (m.action === 'save' && typeof m.text === 'string' && requiresDirectQueueSend({text:m.text})) throw new Error('斜杠命令只能在会话空闲时直接发送。');
-            await h.queue.edit(m.action,m.itemId,m.revision,'main-view',m.text,m.attachments,undefined,live);
+            await h.queue.edit(m.action,m.itemId,m.revision,'main-view',m.text,m.attachments,undefined,live,true);
         } else if (m.type === 'queue/pick' || m.type === 'queue/preview') {
             await handleQueueAttachment(h.queue,m,'main-view',live,v=>{if(live())void presenter?.postMessage(v);});
         } else if (m.type === 'queue/continueItem') {

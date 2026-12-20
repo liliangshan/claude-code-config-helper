@@ -16,7 +16,7 @@ export interface CloudHost {
 }
 
 /** Never infer consent from editor focus, a session ID or the first open folder. */
-export function workspaceIdentity(host: CloudHost, cwd: string): WorkspaceIdentity | undefined {
+export function workspaceIdentity(host: Pick<CloudHost,'trusted'|'folders'|'domain'>, cwd: string): WorkspaceIdentity | undefined {
     if (!host.trusted()) return;
     const actual = physicalDirectorySync(cwd);
     if (!actual) return;

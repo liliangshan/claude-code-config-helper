@@ -6,8 +6,9 @@ import { getExtensionContext, getConfigManager, getLlsTaskService } from '../run
 import * as vscode from 'vscode';
 import { filesystemFolder, physicalDirectorySync, owningFolder } from '../sharedFiles/workspaceRoots';
 import type { ParsedCliEvent } from "../chat/cli/cliAdapter";
-import { chatSessionState, appendLocalChatMessage, schedulePersistChatSession } from "../chatRuntime/chatSession";
-import { getChatCliConfigService, restartMainCliFromRemote } from "../chatRuntime/cliLifecycle";
+import { chatSessionState, appendLocalChatMessage, schedulePersistChatSession,flushPersistedChatSession } from "../chatRuntime/chatSession";
+import { getChatCliConfigService, restartMainCliFromRemote,flushMainOutput } from "../chatRuntime/cliLifecycle";
+import {hasFileCall} from '../fileAssistant/results';
 import { buildPromptWithAttachments, buildUserDisplaySegments, sendUserMessageToCli } from "../chatRuntime/chatMessaging";
 import { routes, isAnyRouteBusy, mainComposerRunID, mainComposerInput, clearMainQuestions, pendingAskUserRequests, chatCliCancelState } from "../chatRuntime/routeState";
 import { mainRemoteToken, bindMainOutputCommand } from "./mainToken";
@@ -52,7 +53,8 @@ export function mainSessionId(): string {
  * check the proposed launch directory against the displayed history rather than authorizing either alone.
  * @returns Canonical root for existing root-scoped grants, or empty if the session has no eligible owner.
  */
-export function mainRemoteWorkspaceRoot(): string {
+export function mainRemoteWorkspaceRoot(): string {return resolveMainRoot(false);}
+function resolveMainRoot(firstLocalSend:boolean):string {
   const roots = (vscode.workspace.workspaceFolders ?? []).filter(filesystemFolder)
     .map(folder => ({folder, cwd: physicalDirectorySync(folder.uri.fsPath)})).filter(root => root.cwd);
   if (!roots.length) return '';
@@ -60,8 +62,9 @@ export function mainRemoteWorkspaceRoot(): string {
   const launch = physicalDirectorySync((process?.isRunning() ? process.getCwd() : getChatCliConfigService()?.getConfig().cwd || chatSessionState.cwd) || '');
   if (!launch || (chatSessionState.reportedCwd !== undefined && launch !== physicalDirectorySync(chatSessionState.cwd))) return '';
   const reported = physicalDirectorySync(chatSessionState.reportedCwd ?? chatSessionState.cwd);
-  if (!reported) return '';
   const owner = owningFolder(roots, launch);
+  if (!reported && firstLocalSend && !chatSessionState.cwd && !chatSessionState.reportedCwd && !chatSessionState.sessionId) return owner?.cwd ?? '';
+  if (!reported) return '';
   return owner && owningFolder(roots, reported)?.cwd === owner.cwd ? owner.cwd : '';
 }
 
@@ -72,6 +75,17 @@ export const mainRemoteRuntime: RemoteRuntime = {
     return { get cwd() { return mainRemoteWorkspaceRoot(); }, conversationId: "main", cliSessionId: mainSessionId(), messages: chatSessionState.messages };
   },
   /** Use the persisted context generation, not the UI's current focus. */
+  fileGeneration() {return chatSessionState.queueGeneration || this.remoteTarget();},
+  async persistFileAnchor(call,current) {
+    const adapter=routes.normal.adapter,rows=chatSessionState.messages;
+    if (!adapter || !getExtensionContext()?.workspaceState) return false;
+    await flushMainOutput(adapter);
+    const live=()=>current() && adapter===routes.normal.adapter && rows===chatSessionState.messages && !!mainSessionId();
+    if (!live() || !hasFileCall(rows,call)) return false;
+    await flushPersistedChatSession();
+    return live();
+  },
+  localFileRoot() {return resolveMainRoot(true);},
   remoteTarget() { return "main:" + (chatSessionState.remoteTargetEpoch || "initial"); },
   /** The main chat reads the workspace selection, not the model recorded on the previous reply. */
   remoteChatModel() { return getConfigManager()?.getCurrentModel() ?? null; },
@@ -138,7 +152,7 @@ export const mainRemoteRuntime: RemoteRuntime = {
   /** Drop only host-journal persisted completion metadata. */
   acknowledgeRun(id) { localRuns.acknowledge(id); },
   /** Deliver only while the originating directory grant and conversation generation still match. */
-  async sendRemote(text, commandId, stillAuthorized, images) {
+  async sendRemote(text, commandId, stillAuthorized, images, fileInput) {
     if (mainQueueHasPending() || mainLease() || state.commandId || mainComposerRunID() || hasConversationSend(mainRemoteToken)) throw new Error("UNRESOLVED_TASK");
     const target = this.remoteTarget();
     const current = () => this.remoteTarget() === target && (stillAuthorized?.() ?? true);
@@ -147,7 +161,7 @@ export const mainRemoteRuntime: RemoteRuntime = {
     Object.assign(mainRemoteToken, { owner: this, commandId, target, completed:false, predecessor:new LegacyTurn(), verified:false });
     try {
       const prompt = images?.length ? buildPromptWithAttachments(text, images, true) : text;
-      await sendUserMessageToCli(prompt, { composerInput: text, remoteCommandId: commandId, isTargetCurrent: current, beforeSend: async () => {
+      await sendUserMessageToCli(prompt, { fileInput, composerInput: text, remoteCommandId: commandId, isTargetCurrent: current, beforeSend: async () => {
         if (!current()) throw new Error("STALE_TARGET");
         const message = await appendLocalChatMessage("user", text, images?.length ? await buildUserDisplaySegments(text,images,true) : undefined, undefined, !!images?.length);
         message.remoteCommandId = commandId;

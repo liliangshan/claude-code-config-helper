@@ -63,6 +63,10 @@ test('left CLI keeps native project MCP discovery and private bridges while resp
         }
         assert.equal(first.config.mcpServers?.llsccaiImage.env?.LLS_IMAGE_SUPPORTS_GIF, '0');
         assert.equal(first.config.mcpServers?.llsccaiWorkspace, undefined);
+        assert.equal(first.config.mcpServers?.llsccaiFileAssistant, undefined);
+        const fileEntry=await import('../../cloudStorage/entry');
+        let enabled=true;
+        t.mock.method(fileEntry,'fileAssistantAuthorization',()=>({fileAssistantSnapshot:async()=>({enabled})}) as any);
         const imageEntry = await import('../../imageTools/entry');
         t.mock.method(imageEntry, 'imageToolEnvironment', async () => ({ LLS_IMAGE_SUPPORTS_GIF: '1', LLS_IMAGE_CONFIG_REVISION: '12' }));
         stub.values.claudeCodeConfigHelper['chat.strictMcpConfig'] = true;
@@ -70,8 +74,15 @@ test('left CLI keeps native project MCP discovery and private bridges while resp
         assert.equal(launches.at(-1)!.config.mcpServers?.llsccaiImage.env?.LLS_IMAGE_SUPPORTS_GIF, '1');
         assert.equal(launches.at(-1)!.config.mcpServers?.llsccaiImage.env?.LLS_IMAGE_CONFIG_REVISION, '12');
         assert.equal(launches.at(-1)!.args.includes('--strict-mcp-config'), true, 'An explicitly enabled strict policy must remain enabled');
+        const fileBridge=launches.at(-1)!.config.mcpServers?.llsccaiFileAssistant;
+        assert.ok(fileBridge?.env);
+        assert.ok(fileBridge.env.LLS_EDITOR_TOOL_URL?.endsWith('/tools'));
+        assert.equal(fileBridge.env.LLS_EDITOR_BRIDGE,'llsccaiFileAssistant');
+        assert.equal(fileBridge.env.LLS_FILE_ASSISTANT_PORT,undefined);
+        enabled=false;
         stub.values.claudeCodeConfigHelper['chat.strictMcpConfig'] = false;
         await left.receive({ type: 'cli/restart' });
+        assert.equal(launches.at(-1)!.config.mcpServers?.llsccaiFileAssistant,undefined);
         assert.equal(launches.at(-1)!.args.includes('--strict-mcp-config'), false);
         assert.ok(configuredRoots.every(root => root === cwd), 'MCP paths always resolve against the conversation workspace');
         assert.equal(await fs.readFile(path.join(cwd, '.mcp.json'), 'utf8'), nativeConfig, 'Native MCP configuration is never rewritten or copied');

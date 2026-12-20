@@ -17,6 +17,7 @@ import { mainLease, queuePermissionPending } from '../chatQueue/mainAdmission';
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { randomUUID } from 'node:crypto';
+import { captureFileInput } from '../fileAssistant/host';
 import { notifyRemoteChange } from '../remoteWorkspace/registry';
 import { mainRemoteRuntime, mainSessionId, mainRemoteWorkspaceRoot, interruptMainRemote } from '../remoteWorkspace/mainRuntime';
 import { listNativeHistory } from './nativeHistoryList';
@@ -157,13 +158,14 @@ async function dispatchLocalSend(message: Extract<WebviewToExtension, { type: 'u
         if ((await import('../setup/gate')).isCliUpdateInProgress()) throw new Error('CLI 更新中，本条消息未发送。请在更新完成后手动发送。');
         const config = getChatCliConfigService()?.getConfig();
         if (config?.cwd) await mainResumeId(config.cwd);
+        const fileInput=captureFileInput(mainRemoteRuntime,'main',message.text);
         const prompt = buildPromptWithAttachments(message.text, message.attachments);
         const segments = await buildUserDisplaySegments(prompt, message.attachments);
         signal.throwIfAborted();
         const userRow=await appendLocalChatMessage('user', prompt, segments);
         requireDeps().armHttpExpectation(prompt);
         (await import('../remoteWorkspace/mainRuntime')).beginMainNotificationRun();
-        await sendUserMessageToCli(prompt, { userRow, composerInput: message.text, signal, sourceAttachments: message.attachments });
+        await sendUserMessageToCli(prompt, { userRow, fileInput, composerInput: message.text, signal, sourceAttachments: message.attachments });
         accepted = true;
     } finally {
         if (message.submissionId) await getChatViewHost()?.postMessage({ type: 'composer/sendReceipt', submissionId: message.submissionId, accepted });

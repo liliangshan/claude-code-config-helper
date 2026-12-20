@@ -2,6 +2,7 @@
 export interface LeftSessionLabels {
     title: string; intro: string; create: string; empty: string; active: string; saved: string;
     occupied: string; unavailable: string; settings: string; refresh: string; back: string; working: string; switchBusy: string;
+    ownerBusy: string; retry: string;
 }
 
 /** Resolve list controls from the same seven-language setting used by chat. */
@@ -24,7 +25,17 @@ export function leftSessionLabels(language: string): LeftSessionLabels {
         fr: 'La conversation de gauche est active. Arrêtez sa tâche avant de changer de conversation.',
         de: 'Die linke Unterhaltung führt eine Aufgabe aus. Vor dem Wechsel die Aufgabe stoppen.'
     };
+    const restore: Record<string, [string, string]> = {
+        en: ['This conversation is still in use. Close it in the other window, then retry.', 'Retry'],
+        'zh-cn': ['会话仍在使用中。请在其他窗口关闭该会话后重试。', '重试'],
+        'zh-tw': ['會話仍在使用中。請在其他視窗關閉該會話後重試。', '重試'],
+        ja: ['この会話は使用中です。別のウィンドウで会話を閉じてから再試行してください。', '再試行'],
+        ko: ['아직 사용 중인 대화입니다. 다른 창에서 대화를 닫고 다시 시도하세요.', '다시 시도'],
+        fr: ['Cette conversation est toujours utilisée. Fermez-la dans l’autre fenêtre, puis réessayez.', 'Réessayer'],
+        de: ['Diese Unterhaltung wird noch verwendet. Schließen Sie sie im anderen Fenster und versuchen Sie es erneut.', 'Erneut versuchen']
+    };
+    const [ownerBusy, retry] = restore[language] || restore.en;
     const values = labels[language] || labels.en;
-    return { ...Object.fromEntries(['title', 'intro', 'create', 'empty', 'active', 'saved', 'occupied', 'unavailable', 'settings', 'refresh', 'back', 'working']
+    return { ownerBusy, retry, ...Object.fromEntries(['title', 'intro', 'create', 'empty', 'active', 'saved', 'occupied', 'unavailable', 'settings', 'refresh', 'back', 'working']
         .map((key, index) => [key, values[index]])), switchBusy: busy[language] || busy.en } as unknown as LeftSessionLabels;
 }

@@ -607,6 +607,8 @@ interface MainSendOptions {
     observe?: CliWriteObserver; composerInput?: string; hidden?: boolean; suppressResponse?: boolean; forceRoute?: ChatRoute;
     recovery?: Readonly<RecoveryContext>; signal?: AbortSignal; beforeSend?: () => Promise<void>; isTargetCurrent?: () => boolean;
     sourceAttachments?: readonly ChatComposerAttachment[];
+    fileInput?:import('../fileAssistant/host').FileInput;
+    fileDispatch?:import('../chatQueue/model').Dispatch;
     remoteCommandId?: string; queueLease?: MainLease; queueContinuation?: boolean;
 }
 
@@ -689,6 +691,15 @@ async function sendUserMessageToCliOwned(text: string, options: MainSendOptions,
             const sourceOwner = getCliProcessForRoute(cliRoute);
             if (sourceOwner) bindImageSources(sourceOwner, options.sourceAttachments);
             const user=options.queueLease?.user ?? options.userRow;
+            if (sourceOwner?.fileChannel) {
+                const run=mainComposerRunID();
+                const input=!hidden && !suppressResponse && !options.resend && !options.recovery && !options.queueContinuation
+                    && options.fileInput?.area==='main' && (!options.fileInput.text || options.fileInput.text===options.composerInput) ? options.fileInput : undefined;
+                sourceOwner.fileChannel.begin(input,options.remoteCommandId ?? user?.id ?? '',()=>
+                    !!run && run===mainComposerRunID() && sourceOwner===getCliProcessForRoute(cliRoute)
+                    && adapter===getStreamAdapterForRoute(cliRoute) && !chatCliCancelState.requested && !lease?.stopping
+                    && !options.signal?.aborted && (options.isTargetCurrent?.() ?? true), options.fileDispatch);
+            }
             const owner=getRecoveryAdapterIdentity(adapter);
             const confirmed=user && assistantMessage && owner && !options.recovery && !options.queueContinuation && !options.resend
                 && chatSessionState.messages.includes(user) && chatSessionState.messages.includes(assistantMessage)

@@ -6568,6 +6568,10 @@
     }
 
     /** Apply host state, including public route-specific guide links, without rebuilding the transcript on link updates. */
+    const fileResultsUi = window.createFileResultsUi?.({root: messagesEl, post, language: () => currentLanguage,
+        icon: () => COPY_ICON_SVG, copied: () => COPIED_ICON_SVG, toast: showToast,
+        following: () => mainHistory?.active ? mainHistory.following() : isScrolledNearBottom(),
+        follow: () => mainHistory?.active ? mainHistory.settleBottom() : scrollToBottomIfNeeded(true)});
     function handleExtensionMessage(event) {
         let message = event.data;
         if (!message || typeof message !== 'object') return;
@@ -6580,7 +6584,13 @@
             if (mainHistory && message.viewGeneration !== mainHistory.generation) return;
             if (!mainHistory && independentGeneration && message.viewGeneration !== independentGeneration) return;
         }
+        if (message.type.startsWith('fileAssistant/')) { fileResultsUi?.receive(message); return; }
         if (message.type === 'queue/modelResponse') { queuePanel?.modelResponse(message); return; }
+        if (message.type==='session/init' || message.type==='messages/truncate') {
+            queueMicrotask(() => {
+                if (!message.mainHistory || message.mainHistory.generation===mainHistory?.generation) fileResultsUi?.reset(message.fileView);
+            });
+        }
         if (mainHistory?.handle(message)) return;
         if (message.type === 'topAd/data') { renderTopAd(message.ad); return; }
         if (message.type === 'remoteOffice/guideLinks') {
@@ -6681,6 +6691,7 @@
             case 'i18n/update':
                 if (thinkingUi) thinkingUi.language(message.language || DEFAULT_CHAT_LANGUAGE);
                 setChatLanguage(message.language || DEFAULT_CHAT_LANGUAGE);
+                fileResultsUi?.render();
                 mainHistory?.render();
                 renderRequestRecoveryStatus();
                 break;
@@ -7533,7 +7544,7 @@
     renderTaskFlowModelOptions();
     autoResizeComposer();
     renderEmptyState();
-    post({ type: 'webview/ready' });
+    post({ type: 'webview/ready', rendererId: crypto.randomUUID() });
     post({ type: 'topAd/load' });
     post({ type: 'log', level: 'info', message: '[boot] chat webview script loaded, drop handlers attached (v2)' });
 }());

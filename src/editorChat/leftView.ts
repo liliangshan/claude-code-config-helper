@@ -8,6 +8,10 @@ import { EditorConversationStore } from './store';
 import { postChatAd } from '../chat/topAd';
 import { LeftChatSession } from './leftSession';
 import { leftSessionLabels } from './leftLabels';
+import { SessionOwnerRunningError } from '../sharedFiles/lockHost';
+
+const RESTORE_WINDOW_MS = 10_000;
+const RESTORE_INTERVAL_MS = 500;
 
 /** Keep the list and chat in one left Webview, with runtime ownership outside the page lifecycle. */
 export class LeftChatView {
@@ -19,6 +23,9 @@ export class LeftChatView {
     private chatRenderedFor?: vscode.WebviewView;
     private rendering: Promise<void> = Promise.resolve();
     private generation = 0;
+    private restoreTimer?: NodeJS.Timeout;
+    private restoreDeadline = 0;
+    private restoreFailed = false;
     private readonly subscriptions: vscode.Disposable[] = [];
 
     /** Bind locale and editor-context updates only to this left presentation, never the right-chat singleton. */
@@ -46,6 +53,7 @@ export class LeftChatView {
     public mount(view: vscode.WebviewView): vscode.Disposable {
         // A replacement can mount before VS Code disposes the previous renderer.
         if (this.view) this.session.detach();
+        this.resetRestore();
         this.view = view; this.visible = true; this.chatRenderedFor = undefined;
         const generation = ++this.generation;
         this.incoming?.dispose();
@@ -53,9 +61,11 @@ export class LeftChatView {
             if (this.view !== view || this.generation !== generation) return;
             void this.receive(message).catch(error => this.report(error));
         });
+        if (this.mode === 'chat' && !this.session.activeId) this.renderRestore(view);
         void this.refresh().catch(() => {});
         return { dispose: () => {
             if (this.view !== view || this.generation !== generation) return;
+            this.resetRestore();
             this.generation++; this.visible = false; this.incoming?.dispose(); this.incoming = undefined;
             this.session.detach(); this.view = undefined;
         } };
@@ -67,7 +77,7 @@ export class LeftChatView {
         this.mode = 'chat';
         const provider = (await import('../runtime')).getConfigViewProvider();
         await provider?.showSessions();
-        if (this.visible) await this.refresh();
+        if (this.visible) await (this.restoreFailed ? this.retryRestore() : this.refresh());
     }
 
     /** Dispatch native title-bar actions only to the mounted left conversation. */
@@ -81,24 +91,63 @@ export class LeftChatView {
     /** Retain the legacy list implementation without exposing it from the parallel-session or plus actions. */
     public async showList(): Promise<void> {
         if (!await (await import('../setup/gate')).requireSetup()) return;
+        this.resetRestore();
         this.mode = 'list';
         const provider = (await import('../runtime')).getConfigViewProvider();
         await provider?.showSessions();
         if (this.visible) await this.refresh();
     }
 
-    /** Queue page replacement so fast list/chat clicks cannot bind messages to an older page. */
+    /** Release only this page's retry, never the session lock or a running task. */
+    private resetRestore(): void {
+        clearTimeout(this.restoreTimer);
+        this.restoreTimer = undefined;
+        this.restoreDeadline = 0;
+        this.restoreFailed = false;
+    }
+
+    private retryRestore(): Promise<void> {
+        if (!this.restoreFailed || !this.view || this.mode !== 'chat') return this.rendering;
+        this.resetRestore();
+        this.renderRestore(this.view);
+        return this.refresh();
+    }
+
+    /** An old extension host can still be draining its CLI during reload. Retry
+     * normal admission only, and never let a retired mount write to settings. */
     private async refresh(): Promise<void> {
+        const { view, generation, mode } = this;
+        const current = () => this.visible && this.view === view && this.generation === generation && this.mode === mode;
         const operation = this.rendering.then(async () => {
-            if (!this.visible || !this.view) return;
-            if (this.mode === 'chat') {
-                const view = this.view; const generation = this.generation;
-                await this.session.openFirst();
-                if (!this.visible || this.view !== view || this.generation !== generation) return;
-                if (this.chatRenderedFor !== view && this.session.activeId) await this.renderChat(view);
-            } else await this.renderList(this.view);
+            if (!view || !current()) return;
+            if (mode === 'list') return this.renderList(view);
+            if (this.chatRenderedFor === view || this.restoreTimer || this.restoreFailed) return;
+            await this.session.openFirst();
+            if (!current()) return;
+            this.resetRestore();
+            if (this.session.activeId) await this.renderChat(view);
+            else this.renderRestore(view, 'unavailable');
         });
-        this.rendering = operation.catch(error => this.report(error)); return this.rendering;
+        this.rendering = operation.catch(error => {
+            if (!view || !current()) return;
+            if (mode !== 'chat' || this.chatRenderedFor === view) return this.report(error);
+            const busy = error instanceof SessionOwnerRunningError;
+            if (busy) {
+                const now = Date.now();
+                if (!this.restoreDeadline) this.restoreDeadline = now + RESTORE_WINDOW_MS;
+                if (now < this.restoreDeadline) {
+                    this.restoreTimer = setTimeout(() => {
+                        if (!current()) return;
+                        this.restoreTimer = undefined;
+                        void this.refresh();
+                    }, Math.min(RESTORE_INTERVAL_MS, this.restoreDeadline - now));
+                    return;
+                }
+            }
+            this.renderRestore(view, busy ? 'ownerBusy' : 'unavailable');
+            if (!busy) this.report(error);
+        });
+        return this.rendering;
     }
 
     /** Render only validated workspace histories; titles and model identifiers are always escaped. */
@@ -119,6 +168,23 @@ export class LeftChatView {
                 <span class="session-card__detail">${escape(entry.folder)} · ${escape(entry.conversation?.settings.normalModel || '')}</span></button>`;
         }).join('');
         view.title = labels.title;
+        this.renderSessionPage(view, `<header><h1>${escape(labels.title)}</h1><div class="actions">
+            <button data-action="refresh">${escape(labels.refresh)}</button><button data-action="settings">${escape(labels.settings)}</button></div></header>
+            <p>${escape(labels.intro)}</p><button class="create" data-action="create">＋ ${escape(labels.create)}</button>
+            <section>${rows || `<p class="empty">${escape(labels.empty)}</p>`}</section><p role="status" id="status" data-working="${escape(labels.working)}"></p>`);
+    }
+
+    /** Show a localized placeholder before asynchronous setup, disk and ownership checks. */
+    private renderRestore(view: vscode.WebviewView, state: 'working' | 'ownerBusy' | 'unavailable' = 'working'): void {
+        const labels = leftSessionLabels(this.manager.getResolvedUiLanguage());
+        this.restoreFailed = state !== 'working';
+        view.title = labels.title;
+        this.renderSessionPage(view, `<p role="status" id="status">${escapeHtml(labels[state])}</p>
+            ${this.restoreFailed ? `<button data-action="refresh">${escapeHtml(labels.retry)}</button>` : ''}`);
+    }
+
+    /** Both pages use the existing local session controls and a fresh script nonce. */
+    private renderSessionPage(view: vscode.WebviewView, content: string): void {
         const nonce = createWebviewNonce();
         const root = vscode.Uri.joinPath(this.context.extensionUri, 'media');
         view.webview.options = { enableScripts: true, localResourceRoots: [root] };
@@ -126,10 +192,7 @@ export class LeftChatView {
         const script = view.webview.asWebviewUri(vscode.Uri.joinPath(root, 'leftSessions.js'));
         view.webview.html = `<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
             <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${view.webview.cspSource}; script-src 'nonce-${nonce}'">
-            <link rel="stylesheet" href="${style}"></head><body><main><header><h1>${escape(labels.title)}</h1><div class="actions">
-            <button data-action="refresh">${escape(labels.refresh)}</button><button data-action="settings">${escape(labels.settings)}</button></div></header>
-            <p>${escape(labels.intro)}</p><button class="create" data-action="create">＋ ${escape(labels.create)}</button>
-            <section>${rows || `<p class="empty">${escape(labels.empty)}</p>`}</section><p role="status" id="status" data-working="${escape(labels.working)}"></p></main>
+            <link rel="stylesheet" href="${style}"></head><body><main>${content}</main>
             <script nonce="${nonce}" src="${script}"></script></body></html>`;
     }
 
@@ -140,7 +203,7 @@ export class LeftChatView {
         const nonce = createWebviewNonce();
         let html = await fs.readFile(vscode.Uri.joinPath(root, 'index.html').fsPath, 'utf8');
         const replacements: Record<string, string> = { cspSource: view.webview.cspSource, nonce };
-        for (const [key, file] of Object.entries({ permissionStyleUri: 'permissionPicker.css', permissionScriptUri: 'permissionPicker.js', chatPolishStyleUri: 'chatPolish.css', thinkingScriptUri: 'thinking.js', remoteOfficeStyleUri: 'remoteOffice.css', remoteOfficeScriptUri: 'remoteOffice.js', imageStyleUri: 'imageGeneration.css', imageScriptUri: 'imageGeneration.js', styleUri: 'style.css', cacheSolutionScriptUri: 'cacheSolution.js', clipboardUri: 'clipboard.js', markdownLinksUri: 'markdownLinks.js', taskQueueScriptUri: 'taskQueue.js', taskHistoryScriptUri: 'taskHistory.js', scriptUri: 'main.js' })) {
+        for (const [key, file] of Object.entries({ permissionStyleUri: 'permissionPicker.css', permissionScriptUri: 'permissionPicker.js', chatPolishStyleUri: 'chatPolish.css', thinkingScriptUri: 'thinking.js', remoteOfficeStyleUri: 'remoteOffice.css', remoteOfficeScriptUri: 'remoteOffice.js', imageStyleUri: 'imageGeneration.css', imageScriptUri: 'imageGeneration.js', fileResultsScriptUri: 'fileResults.js', styleUri: 'style.css', cacheSolutionScriptUri: 'cacheSolution.js', clipboardUri: 'clipboard.js', markdownLinksUri: 'markdownLinks.js', taskQueueScriptUri: 'taskQueue.js', taskHistoryScriptUri: 'taskHistory.js', scriptUri: 'main.js' })) {
             replacements[key] = String(view.webview.asWebviewUri(vscode.Uri.joinPath(root, file)));
         }
         html = html.replace(/{{(\w+)}}/g, (match, key: string) => replacements[key] ?? match)
@@ -157,6 +220,7 @@ export class LeftChatView {
         if (!message || typeof message.type !== 'string') return;
         if (['leftSessions/show', 'leftSessions/list', 'editorSession/new', 'editorSession/list'].includes(message.type)) { await this.showConversation(); return; }
         if (this.mode === 'chat') {
+            if (message.type === 'leftSessions/refresh') { await this.retryRestore(); return; }
             if (message.type === 'topAd/load') { if (this.view) postChatAd(this.view.webview); return; }
             if (message.type === 'clipboard/write') {
                 let ok = false;
@@ -187,7 +251,8 @@ export class LeftChatView {
 
     /** Dispose presentation subscriptions; the coordinator separately awaits session shutdown. */
     public dispose(): void {
-        this.visible = false; this.session.detach(); this.incoming?.dispose();
+        this.resetRestore();
+        this.generation++; this.visible = false; this.session.detach(); this.incoming?.dispose(); this.view = undefined;
         for (const subscription of this.subscriptions) subscription.dispose();
     }
 }

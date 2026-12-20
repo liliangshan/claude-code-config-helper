@@ -21,6 +21,8 @@ const scanSites = { cn: remoteRouteURL('cn'), global: remoteRouteURL('global') }
 export class ChatOfficePrompts implements OfficePrompts {
   private pending?: { id: string; resolve(reply: OfficeReply): void; reject(error: Error): void; timer: NodeJS.Timeout };
   private active = true;
+  private readonly lifetime=new AbortController();
+  readonly signal=this.lifetime.signal;
   /** Bind exactly one dialog invocation and the view's immutable host context. */
   constructor(readonly sessionId: string, private readonly view: OfficeView) {}
   /** Reject late actions after dismissal, disposal or a host conversation change. */
@@ -51,6 +53,7 @@ export class ChatOfficePrompts implements OfficePrompts {
   /** Dismiss unresolved prompts and discard all ephemeral form state. */
   cancel(): void {
     this.active = false;
+    this.lifetime.abort();
     const pending = this.pending;
     this.pending = undefined;
     if (pending) { clearTimeout(pending.timer); pending.reject(new OfficeCancelled()); }

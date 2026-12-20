@@ -2,6 +2,7 @@
 import COS = require('cos-nodejs-sdk-v5');
 import type { CloudCredentials, Connection } from '../types';
 import { type Driver, uploadHeaders } from './contracts';
+import { objectAddress } from './address';
 import { CloudError } from '../errors';
 
 /** COS 3's public static signer supports HEAD at runtime (the SDK's own headObject
@@ -12,7 +13,7 @@ const authorize = COS.getAuthorization as (options: NativeAuth) => string;
 export function cosDriver(profile: Connection, secret: CloudCredentials): Driver {
     const Bucket = profile.bucket, Region = profile.region;
     const domain = `${Bucket}.cos.${Region}.myqcloud.com`;
-    const address = (key: string) => new URL(`https://${domain}/${key}`);
+    const address = (key: string) => objectAddress(profile,key);
     const keys = {SecretId: secret.accessKeyId, SecretKey: secret.secretAccessKey};
     const token = secret.mode === 'temporary' ? secret.sessionToken : undefined;
     const cos = new COS({...keys, SecurityToken: token, Protocol: 'https:', Domain: domain,

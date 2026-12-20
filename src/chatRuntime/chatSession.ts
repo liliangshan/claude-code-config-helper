@@ -14,14 +14,17 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import type { ChatMessage, ChatRoute, ChatSegment } from '../chat/protocol';
+import { rememberAssistantSource } from './assistantSource';
 import { Logger } from '../logger';
 import type { TokenBudgetService } from '../relay/tokenBudget/service';
 import { requestUsageRegistry } from './requestUsage';
-import { notifyRemoteChange } from '../remoteWorkspace/registry';
+import { notifyTranscriptChange } from '../remoteWorkspace/registry';
 import type { RequestUsageSummary } from '../relay/requestUsage';
 import { getChatViewHost, getExtensionContext } from '../runtime';
 import { currentChatCliSessionIdSync, getChatCliConfigService, getChatCliSessionStore } from './cliLifecycle';
 import { chatRouteState } from './routeState';
+import {FILE_TOOL} from '../fileAssistant/bridge';
+import {displayFileInput} from '../fileAssistant/source';
 import { imageResultMessageFromPrompt } from '../imageTools/results';
 import { holdResendOutput } from './resendStage';
 import { mainOutputCommandId } from '../remoteWorkspace/mainToken';
@@ -365,9 +368,10 @@ function decodeHistoryLine(line: HistoryLine, outcomes: HistoryOutcomes, fallbac
                 thinking: { text: c.thinking, complete: true } });
         } else if (c.type === 'tool_use' && typeof c.name === 'string' && c.name) {
             const id = typeof c.id === 'string' && c.id ? c.id : undefined;
-            const inputStr = c.input ? JSON.stringify(c.input, null, 2) : '';
+            const input=c.name===FILE_TOOL ? displayFileInput(c.input) : c.input;
+            const inputStr = input ? JSON.stringify(input, null, 2) : '';
             segments.push({ id, kind: 'tool', tool: { name: c.name, status: (id && outcomes.get(id)) || 'interrupted',
-                summary: c.name, detail: inputStr, input: c.input } });
+                summary: c.name, detail: inputStr, input } });
         }
     }
     if (!segments.length) return;
@@ -845,6 +849,7 @@ export function trimInMemoryChatMessages(): void {
 export function pushLiveChatMessage(message: ChatMessage): void {
     chatSessionState.messages.push(message);
     trimInMemoryChatMessages();
+    if (message.role === 'user' && !message.pending) notifyTranscriptChange('main', 'content');
 }
 
 /**
@@ -933,6 +938,7 @@ export async function appendAssistantSegments(segments: ChatSegment[], done: boo
         if (incoming.id) {
             const existingIndex = message.segments.findIndex((item) => item.id === incoming.id && item.requestId === incoming.requestId);
             if (existingIndex >= 0) {
+                rememberAssistantSource(message, incoming, existingIndex);
                 message.segments[existingIndex] = incoming;
                 activeSegments.push(incoming);
                 continue;
@@ -944,11 +950,15 @@ export async function appendAssistantSegments(segments: ChatSegment[], done: boo
             if (!current()) return;
             if (patched) continue;
         }
+        rememberAssistantSource(message, incoming);
         message.segments.push(incoming);
         activeSegments.push(incoming);
     }
     if (done) message.pending = false;
     schedulePersistChatSession();
+    if (done) notifyTranscriptChange('main', 'final');
+    else if (visibleSegments.some(s => s.kind === 'tool')) notifyTranscriptChange('main', 'tool');
+    else if (visibleSegments.some(s => s.kind === 'markdown' && !s.thinking)) notifyTranscriptChange('main', 'content');
     // 这里只发送本次 incoming segments（append: true），交由 ChatViewHost 微批合并：
     // 同一 message id 的多次 patch 会在 ~4ms 窗口内 concat 成单条 message/patch
     // 投递给 webview，避免流式高峰期对 postMessage 通道造成抖动。
@@ -975,6 +985,7 @@ async function patchSegmentIntoOwnerMessage(incoming: ChatSegment, activeMessage
         if (candidate.role !== 'assistant' || candidate.id === activeMessageId) continue;
         const index = candidate.segments.findIndex((item) => item.id === incoming.id && item.requestId === incoming.requestId);
         if (index < 0) continue;
+        rememberAssistantSource(candidate, incoming, index);
         candidate.segments[index] = incoming;
         await getChatViewHost()?.postMessage({
             type: 'message/patch',
@@ -1003,7 +1014,7 @@ async function applyRequestUsage(summary: RequestUsageSummary): Promise<void> {
         }
     }
     schedulePersistChatSession();
-    notifyRemoteChange();
+    notifyTranscriptChange('main', 'usage');
     await getChatViewHost()?.postMessage({ type: 'request/usage', summary });
 }
 
@@ -1073,6 +1084,7 @@ export async function finishActiveAssistantMessage(expectedId?: string): Promise
     if (!message) return;
     message.pending = false;
     chatSessionState.activeAssistantMessageId = undefined;
+    notifyTranscriptChange('main', 'final');
     schedulePersistChatSession();
     getChatViewHost()?.refreshNativeHistory?.();
     await getChatViewHost()?.postMessage({

@@ -9,6 +9,8 @@ import * as vscode from 'vscode';
 import { buildCliCommand } from './cliCommand';
 import { Logger } from '../../logger';
 import { buildCliChildEnv } from '../../nativeCompactionPolicy';
+import { spawnFileChannel,ownsFileBridge,type FileChannel } from '../../fileAssistant/host';
+import {FILE_TOOL} from '../../fileAssistant/bridge';
 import { HTTP_MCP_SERVER_NAME } from '../../httpTools/tools';
 import type { ChatCliConfig, CliChunk, CliExitEvent, CliProcessStatus, CliWriteObserver } from './types';
 
@@ -29,6 +31,9 @@ const STATUS_EVENT = 'status';
  */
 export class CliProcess implements vscode.Disposable {
     private mainCapability?: Buffer;
+    private files?:FileChannel;
+    get fileChannel() {return this.files;}
+    private revokeFiles() {this.files?.close();this.files=undefined;}
     constructor(private readonly options?: { mainRelay: true }) {}
 
     /** Only the running child can supply a main image admission. No capability is returned to callers. */
@@ -150,6 +155,9 @@ export class CliProcess implements vscode.Disposable {
                 this.mainCapability = randomBytes(32);
                 childEnv.ANTHROPIC_AUTH_TOKEN = childEnv.ANTHROPIC_API_KEY = this.mainCapability.toString('hex');
             }
+            this.revokeFiles();
+            this.files=spawnFileChannel(config,()=>!!child && this.child===child && this.isRunning() && !this.disposed
+                && !this.stopping.has(child) && !this.interrupted.has(child),childEnv);
             child = spawn(command.file, command.args, { cwd: config.cwd, env: childEnv, stdio: 'pipe', windowsHide: true,
                 windowsVerbatimArguments: command.windowsVerbatimArguments });
             this.child = child;
@@ -165,6 +173,7 @@ export class CliProcess implements vscode.Disposable {
             this.setStatus('running');
         } catch (error) {
             // A pre-spawn error may have no exit event. A post-spawn error is not evidence that a child is gone.
+            this.revokeFiles();
             if (!spawned && this.child === child) { this.child = undefined; this.childExited = true; }
             if (this.status !== 'idle') this.setStatus('error');
             throw error;
@@ -256,6 +265,7 @@ export class CliProcess implements vscode.Disposable {
     public cancel(): void {
         const child = this.child;
         if (!child || this.childExited || this.stopping.has(child)) return;
+        this.revokeFiles();
         if (child.kill('SIGINT')) this.interrupted.add(child);
     }
 
@@ -279,6 +289,7 @@ export class CliProcess implements vscode.Disposable {
      */
     public stop(): Promise<void> {
         // Reject new writes immediately, even before the per-instance queue reaches termination.
+        this.revokeFiles();
         if (this.child) this.stopping.add(this.child);
         return this.enqueue(async () => {
             await this.disposeRunningChild('Chat CLI 显式停止');
@@ -516,29 +527,32 @@ export class CliProcess implements vscode.Disposable {
         }
         const injectHttpTool = !!config?.mcpServers?.[HTTP_MCP_SERVER_NAME] && !this.hasMcpConfigArgument(args);
         this.appendMcpArgs(args, config);
-        if (injectHttpTool) this.disableNativeWebFetch(args);
+        // Native project discovery is independent of --mcp-config. Block only the reserved name when we do not own it.
+        if ((this.options?.mainRelay || config?.cliEnv?.LLS_EDITOR_PRIVATE_RELAY==='1') &&
+            (!config || !ownsFileBridge(config) || this.hasMcpConfigArgument(cliArgs))) this.denyTool(args,FILE_TOOL);
+        if (injectHttpTool) this.denyTool(args,'WebFetch');
         this.appendSkillArgs(args, config);
         this.appendAppendSystemPromptArgs(args, config);
         if (resumeSessionId) args.push('--resume', resumeSessionId);
         return args;
     }
 
-    /** Merge WebFetch into existing deny lists only when the owned HTTP replacement is actually injected. */
-    private disableNativeWebFetch(args: string[]): void {
+    /** Add one exact rule, retaining all existing restrictions. */
+    private denyTool(args: string[],name:string): void {
         let found = false;
         for (let index = 0; index < args.length; index++) {
             const match = /^(--disallowedTools|--disallowed-tools)(?:=(.*))?$/.exec(args[index]);
             if (!match) continue;
             found = true;
             if (match[2] !== undefined) {
-                if (!match[2].split(/[,\s]+/).includes('WebFetch')) args[index] += `${match[2] ? ',' : ''}WebFetch`;
+                if (!match[2].split(/[,\s]+/).includes(name)) args[index] += `${match[2] ? ',' : ''}${name}`;
             } else {
                 let end = index + 1;
                 while (end < args.length && !args[end].startsWith('-')) end++;
-                if (!args.slice(index + 1, end).some(value => value.split(/[,\s]+/).includes('WebFetch'))) args.splice(end, 0, 'WebFetch');
+                if (!args.slice(index + 1, end).some(value => value.split(/[,\s]+/).includes(name))) args.splice(end, 0, name);
             }
         }
-        if (!found) args.push('--disallowedTools', 'WebFetch');
+        if (!found) args.push('--disallowedTools', name);
     }
 
     /**
@@ -752,6 +766,7 @@ export class CliProcess implements vscode.Disposable {
         });
         child.on('exit', (code, signal) => {
             if (this.child !== child) return;
+            this.revokeFiles();
             if (this.stopping.has(child)) {
                 this.childExited = true;
                 return; // stop() has its own exit waiter; it publishes idle after cleanup.
@@ -766,6 +781,7 @@ export class CliProcess implements vscode.Disposable {
 
     /** Stop the owned child and confirm exit before any replacement may start; reject if termination fails. */
     private async disposeRunningChild(reason: string): Promise<void> {
+        this.revokeFiles();
         const child = this.child;
         if (!child) return;
         Logger.info(`停止 Chat CLI：${reason}`);

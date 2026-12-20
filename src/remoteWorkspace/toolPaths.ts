@@ -1,5 +1,7 @@
 /** @file Allowlisted display-only tool paths; never inspect commands, nested inputs or file contents. */
 import type { ChatSegment } from '../chat/protocol';
+import { FILE_TOOL,fileArguments } from '../fileAssistant/bridge';
+import { sharePath } from '../fileAssistant/source';
 import { safeToolResult } from './toolResult';
 
 export const TOOL_PATH_LIMIT = 1024;
@@ -17,6 +19,14 @@ function plainPath(value: string): boolean {
 export function transcriptToolPaths(segment: ChatSegment, secrets: string[] = []): string[] {
     const input = segment.tool?.input;
     if (segment.kind !== 'tool' || segment.thinking || !input || typeof input !== 'object' || Array.isArray(input)) return [];
+    if (segment.tool?.name===FILE_TOOL) {
+        try {
+            if (!fileArguments(input)) return [];
+            const name=sharePath(input.file_path).split('/').pop()!;
+            const safe=safeToolResult(name,secrets,180);
+            return !safe.truncated && safe.text===name ? [name] : [];
+        } catch {return [];}
+    }
     const paths = new Set<string>();
     for (const key of PATH_FIELDS) {
         if (!Object.prototype.hasOwnProperty.call(input, key)) continue;

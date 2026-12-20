@@ -1,6 +1,7 @@
 /** @file Native Aliyun OSS V4. Keep the untyped SDK boundary local to this module. */
 import type { CloudCredentials, Connection } from '../types';
 import { type Driver, uploadHeaders } from './contracts';
+import { objectAddress } from './address';
 import { CloudError } from '../errors';
 
 /** ali-oss 6.23.0 has no package types. These are the two signing operations used here. */
@@ -13,7 +14,7 @@ const OSS = require('ali-oss') as new (options:Record<string,unknown>) => Native
 export function ossDriver(profile: Connection, secret: CloudCredentials): Driver {
     const {bucket, region} = profile;
     if (!region.startsWith('oss-') || region.endsWith('-internal')) throw new CloudError('INVALID_PROFILE');
-    const address = (key:string) => new URL(`https://${bucket}.${region}.aliyuncs.com/${key}`);
+    const address = (key:string) => objectAddress(profile,key);
     const stsToken = secret.mode === 'temporary' ? secret.sessionToken : undefined;
     const client = new OSS({bucket,region,secure:true,authorizationV4:true,retryMax:0,
         accessKeyId:secret.accessKeyId,accessKeySecret:secret.secretAccessKey,stsToken,refreshSTSTokenInterval:300000});

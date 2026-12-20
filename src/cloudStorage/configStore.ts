@@ -9,7 +9,9 @@ import { readImageConfigBytes, safeDirectory } from '../imageTools/storage';
 import { connection, credentials, digest, fingerprint, isDigest, isId, object, positive } from './config';
 import { CloudError, cloudFailure } from './errors';
 import {RetentionStore} from './retentionStore';
-import type { CloudCredentials, Connection, ConnectionSnapshot, CredentialEdit, ProbeResult, PublicProfile, WorkspaceGrant } from './types';
+import { fileExtensions, filePolicyRevision, filePrefix, type CloudCredentials, type Connection, type ConnectionSnapshot, type CredentialEdit,
+    type FileAssistantSnapshot, type FileExtension, type FileGrant, type FileTargetEvidence, type FileTargetProbe,
+    type ProbeResult, type PublicProfile, type WorkspaceGrant } from './types';
 
 interface Profile extends ConnectionSnapshot { account: string; secretRef?: string; tested: boolean; versioned?:boolean }
 export interface ProbeDraft {
@@ -20,8 +22,18 @@ export interface ProbeDraft {
 }
 interface Binding extends WorkspaceGrant { workspaceKey: string; enabled: boolean }
 type GlobalTarget=Omit<WorkspaceGrant,'workspaceId'>;
+interface FileSelection {
+    enabled: boolean;
+    revision: number;
+    storageId: string;
+    targetFingerprint: string;
+    credentialRevision: number;
+    publicAccepted: boolean;
+    tested?: FileTargetEvidence;
+}
 interface Catalog {
     version:1; revision:number; profiles:Profile[]; grants:Binding[];
+    fileAssistant?: FileSelection;
     /** Only an explicitly chosen global target can be enabled. Old grants retain IDs, not permissions. */
     globalTarget?:GlobalTarget;
     urlFetchRevision?:number;
@@ -87,7 +99,54 @@ function decode(value:unknown): Catalog {
         globalTarget={storageId:g.storageId,targetFingerprint:g.targetFingerprint,grantRevision:g.grantRevision,
             cleanupEnabled:g.cleanupEnabled,retentionDays:g.retentionDays,cleanupRevision:g.cleanupRevision};
     }
-    return {version:1,revision,profiles,grants,models:[],globalTarget,urlFetchRevision};
+    const fileAssistant=decodeFileSelection(value.fileAssistant,profiles,revision);
+    return {version:1,revision,profiles,grants,models:[],globalTarget,urlFetchRevision,fileAssistant};
+}
+
+/** A damaged or newer file policy must never make the rest of a v1 catalog unreadable. */
+function decodeFileSelection(raw:unknown,profiles:Profile[],revision:number):FileSelection|undefined {
+    if (!object(raw) || !isId(raw.storageId) || !positive(raw.revision) || raw.revision>revision
+        || typeof raw.enabled!=='boolean' || typeof raw.publicAccepted!=='boolean'
+        || Object.keys(raw).some(k=>!['storageId','targetFingerprint','credentialRevision','revision','enabled','publicAccepted','tested'].includes(k))) return;
+    const p=profiles.find(item=>item.id===raw.storageId);
+    if (!p || !fileEligible(p) || p.targetFingerprint!==raw.targetFingerprint || p.credentialRevision!==raw.credentialRevision
+        || raw.revision<p.credentialRevision) return;
+    const tested=raw.tested===undefined ? undefined : fileEvidence(raw.tested,p);
+    if ((raw.tested!==undefined && !tested) || (raw.enabled && !tested)
+        || raw.publicAccepted!==(raw.enabled && tested?.access==='public')) return;
+    return {storageId:p.id,targetFingerprint:p.targetFingerprint,credentialRevision:p.credentialRevision,
+        revision:raw.revision,enabled:raw.enabled,publicAccepted:raw.publicAccepted,tested};
+}
+
+function fileEvidence(value:unknown,p:Profile):FileTargetEvidence|undefined {
+    if (!object(value) || value.policyRevision!==filePolicyRevision || !positive(value.testedAt)
+        || value.testedAt>8640000000000000 || (value.access!=='public' && value.access!=='signed')
+        || value.ttlMinutes!==(value.access==='signed' ? p.signedUrlTtlMinutes : null)
+        || Object.keys(value).some(k=>!['policyRevision','testedAt','access','ttlMinutes','extensions'].includes(k))) return;
+    const extensions=value.extensions;
+    if (!Array.isArray(extensions) || !extensions.length || extensions.length>fileExtensions.length
+        || new Set(extensions).size!==extensions.length || !extensions.every((ext):ext is FileExtension=>fileExtensions.includes(ext))) return;
+    return {policyRevision:filePolicyRevision,testedAt:value.testedAt,access:value.access,
+        ttlMinutes:value.access==='signed' ? p.signedUrlTtlMinutes : null,extensions:Object.freeze([...extensions])};
+}
+
+function fileEligible(p:Profile):boolean {
+    return p.tested && !!p.secretRef && p.prefix.length+filePrefix.length<=256;
+}
+
+/** The file-specific connection cannot accidentally inherit image access or fallback preferences. */
+function fileProfile(p:Profile):Readonly<ConnectionSnapshot> {
+    return Object.freeze({...connection(p),id:p.id,revision:p.revision,credentialRevision:p.credentialRevision,
+        targetFingerprint:p.targetFingerprint,prefix:p.prefix+filePrefix,onFailure:'stop' as const});
+}
+
+function fileView(c:Catalog):FileAssistantSnapshot {
+    const selected=c.fileAssistant;
+    const profiles=c.profiles.filter(fileEligible).map(p=>({id:p.id,name:p.name,kind:p.kind,
+        region:p.region,maskedBucket:p.bucket.slice(0,2)+'…'}));
+    return {revision:c.revision,enabled:selected?.enabled===true,storageId:selected?.storageId,
+        defaultId:selected?.storageId ?? (profiles.length===1 ? profiles[0].id : undefined),
+        tested:selected?.tested,profiles};
 }
 
 function publicProfile(p:Profile):PublicProfile {
@@ -121,7 +180,7 @@ function approved(c:Catalog,key:string) {
 export class CloudConfigStore {
     readonly retention:RetentionStore;
     constructor(private readonly root:string, private readonly secrets:Secrets, private readonly now:()=>number=Date.now,
-        private readonly invalidateProfile?:(id:string)=>void) {this.retention=new RetentionStore(root);}
+        private readonly invalidateProfile?:(id:string)=>void,private readonly onCatalogChange?:()=>void) {this.retention=new RetentionStore(root);}
 
     private async directory(create:boolean) {
         if (!path.isAbsolute(this.root)) return invalid();
@@ -149,8 +208,85 @@ export class CloudConfigStore {
     async settingsSnapshot() {
         const c=await this.read();
         const profile=verifiedProfile(c,c.globalTarget?.storageId);
-        return {revision:c.revision,profiles:c.profiles.map(publicProfile),urlFetchEnabled:c.urlFetchRevision!==undefined,
+        return {revision:c.revision,profiles:c.profiles.map(publicProfile),fileAssistant:fileView(c),urlFetchEnabled:c.urlFetchRevision!==undefined,
             defaultId:profile?.id,target:c.globalTarget && profile ? {...c.globalTarget,profile:snapshot(profile),capable:!!profile.versioned} : undefined};
+    }
+
+    /** A preselected single profile is not a saved choice, a file test or an upload grant. */
+    async fileAssistantSnapshot():Promise<FileAssistantSnapshot> {
+        return fileView(await this.read());
+    }
+
+    private fileSelection(c:Catalog,id:string):FileSelection {
+        const p=verifiedProfile(c,id);
+        if (!p || !fileEligible(p)) throw new CloudError('TEST_REQUIRED');
+        return {storageId:p.id,revision:c.revision,enabled:false,publicAccepted:false,
+            credentialRevision:p.credentialRevision,targetFingerprint:p.targetFingerprint};
+    }
+
+    /** Changing destinations is always an off transition, never an implicit transfer of consent. */
+    async selectFileTarget(expected:number,id:string,current:()=>boolean):Promise<void> {
+        if (!isId(id)) throw new CloudError('INVALID_PROFILE');
+        await this.change(expected,c=>{
+            if (c.fileAssistant?.storageId!==id) c.fileAssistant=this.fileSelection(c,id);
+        },undefined,current);
+    }
+
+    async setFileAssistant(expected:number,enabled:boolean,current:()=>boolean,id?:string,publicAccepted=false):Promise<void> {
+        if (typeof enabled!=='boolean' || typeof publicAccepted!=='boolean' || (id!==undefined && !isId(id))) {
+            throw new CloudError('INVALID_PROFILE');
+        }
+        await this.change(expected,c=>{
+            const selected=c.fileAssistant;
+            if (enabled) {
+                if (!id || selected?.storageId!==id || !selected.tested) throw new CloudError('TEST_REQUIRED');
+                if ((selected.tested.access==='public')!==publicAccepted) throw new CloudError('NOT_CONFIRMED');
+            } else if (id!==undefined && selected?.storageId!==id) return stale();
+            if (selected) {
+                selected.enabled=enabled;
+                selected.publicAccepted=enabled && publicAccepted;
+                selected.revision=c.revision;
+            }
+        },undefined,current);
+    }
+
+    /** Revoke old evidence before probing, without holding the catalog lock across secret or network I/O.
+     * A failed, cancelled or interrupted retest therefore cannot silently leave the prior grant active. */
+    async testFileTarget(expected:number,id:string,current:()=>boolean,probe:FileTargetProbe):Promise<FileTargetEvidence> {
+        if (!isId(id) || typeof probe!=='function') throw new CloudError('INVALID_PROFILE');
+        if (!current()) throw new CloudError('SCOPE_CHANGED');
+        const {profile,revision}=await this.change(expected,c=>{
+            c.fileAssistant=this.fileSelection(c,id);
+            return {profile:verifiedProfile(c,id)!,revision:c.revision};
+        },undefined,current);
+        const assertCurrent=async()=>{
+            const c=await this.read();
+            if (c.revision!==revision || c.fileAssistant?.storageId!==id || c.fileAssistant.revision!==revision
+                || !c.profiles.some(p=>p.id===id && p.secretRef===profile.secretRef && p.targetFingerprint===profile.targetFingerprint)) return stale();
+            if (!current()) throw new CloudError('SCOPE_CHANGED');
+        };
+        await assertCurrent();
+        const secret=await this.resolveSecret(profile);
+        await assertCurrent();
+        let result:FileTargetEvidence|undefined;
+        try {
+            const measured=await probe(fileProfile(profile),secret,assertCurrent);
+            result=fileEvidence({policyRevision:filePolicyRevision,testedAt:this.now(),access:measured.access,
+                extensions:measured.extensions,ttlMinutes:measured.access==='signed' ? profile.signedUrlTtlMinutes : null},profile);
+        } catch (error) {
+            throw error instanceof CloudError ? error : new CloudError('PROBE_FAILED');
+        }
+        if (!result) throw new CloudError('PROBE_FAILED');
+        await assertCurrent();
+        if (secret.mode==='temporary' && this.now()>=secret.expiresAtMs) throw new CloudError('CREDENTIAL_EXPIRED');
+        const tested=result;
+        return this.change(revision,c=>{
+            const selected=c.fileAssistant;
+            if (selected?.storageId!==id || selected.revision!==revision || selected.enabled) return stale();
+            selected.tested=tested;
+            selected.revision=c.revision;
+            return tested;
+        },undefined,current);
     }
 
     /** On a failed publication, keep the old secret. A failed GC does not undo an atomic rename. */
@@ -182,6 +318,7 @@ export class CloudConfigStore {
                 if (!current()) throw new CloudError('SCOPE_CHANGED');
             });
             pending=undefined;
+            try {this.onCatalogChange?.();} catch { /* Observers cannot roll back a committed revision. */ }
             // Only invalidate the affected connection after publication. Never roll back
             // a committed catalog because an in-memory observer failed.
             if (this.invalidateProfile) for (const [id,revision] of revisions) {
@@ -228,14 +365,23 @@ export class CloudConfigStore {
                 publicRead:verified ? verified.publicRead===true : unchanged && !!old?.publicRead,
                 versioned:verified ? next.kind!=='s3-compatible' && verified.versioned : unchanged && !!old?.versioned};
             if (!unchanged) this.disable(c,profile.id);
-            else if (verified && !profile.versioned) this.disableCleanup(c,profile.id);
+            else {
+                if (verified && !profile.versioned) this.disableCleanup(c,profile.id);
+                if (old && (old.signedUrlTtlMinutes!==profile.signedUrlTtlMinutes || old.publicRead!==profile.publicRead)) {
+                    this.disableFiles(c,profile.id);
+                }
+            }
             if (old) c.profiles[c.profiles.indexOf(old)]=profile;
             else c.profiles.push(profile);
             return publicProfile(profile);
         },replacement,current);
     }
 
+    private disableFiles(c:Catalog,id:string):void {
+        if (c.fileAssistant?.storageId===id) delete c.fileAssistant;
+    }
     private disable(c:Catalog,id:string):void {
+        this.disableFiles(c,id);
         if (c.globalTarget?.storageId!==id) return;
         delete c.globalTarget;
         delete c.urlFetchRevision;
@@ -309,6 +455,7 @@ export class CloudConfigStore {
         await this.change(expected,c=>{
             const row=c.profiles.find(p=>p.id===id);
             if (!row || row.secretRef!==profile.secretRef) return stale();
+            if (row.publicRead!==result.publicRead) this.disableFiles(c,row.id);
             row.tested=true; row.revision=c.revision;row.versioned=result.versioned;row.publicRead=result.publicRead;
             if (!result.versioned) this.disableCleanup(c,row.id);
         },undefined,current);
@@ -351,6 +498,37 @@ export class CloudConfigStore {
             if (!stat.isFile() || stat.nlink!==1n || stat.size>BigInt(limit)) return;
             return `${stat.dev}:${stat.ino}:${stat.ctimeNs}:${stat.size}`;
         } catch { return; }
+    }
+
+    /** Capture independently of image selection, model eligibility and retention. No secrets are read here. */
+    async captureFileGrant(current:()=>boolean):Promise<FileGrant|undefined> {
+        if (!current()) return;
+        const identity=this.catalogIdentity();
+        if (!identity) return;
+        const initial=await this.read();
+        const selected=initial.fileAssistant;
+        if (!selected?.enabled || !selected.tested || !current() || identity!==this.catalogIdentity()) return;
+        const profile=verifiedProfile(initial,selected.storageId)!;
+        const checked=async()=>{
+            if (!current()) throw new CloudError('SCOPE_CHANGED');
+            const live=await this.read();
+            const state=live.fileAssistant;
+            const row=live.profiles.find(p=>p.id===selected.storageId);
+            if (!current() || !state?.enabled || !row || state.revision!==selected.revision
+                || state.storageId!==selected.storageId || state.targetFingerprint!==selected.targetFingerprint
+                || state.credentialRevision!==selected.credentialRevision || row.secretRef!==profile.secretRef
+                || row.signedUrlTtlMinutes!==profile.signedUrlTtlMinutes || row.publicRead!==profile.publicRead
+                || JSON.stringify(state.tested)!==JSON.stringify(selected.tested)) throw new CloudError('SCOPE_CHANGED');
+            return row;
+        };
+        return Object.freeze({...selected.tested,storageId:selected.storageId,grantRevision:selected.revision,
+            profile:fileProfile(profile),assertCurrent:async()=>{await checked();},credentials:async()=>{
+                const row=await checked();
+                if (!current()) throw new CloudError('SCOPE_CHANGED');
+                const secret=await this.resolveSecret(row);
+                await checked();
+                return secret;
+            }});
     }
 
     /** Scope for one currently open, trusted root. URL delivery never grants DELETE. */
