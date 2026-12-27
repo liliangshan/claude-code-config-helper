@@ -9,7 +9,7 @@ import { queueKey } from './model';
 import { QueuePreparationError, desktopQueueView, modelResponseUpdate, requiresDirectQueueSend, type QueueMessage, type QueueRequest, type QueueView } from './protocol';
 import { handleQueueAttachment } from './desktopAttachments';
 import { QueueAttachmentError } from './attachments';
-import { isResultRead, remoteQueueOperation, type RemoteQueueInput, type RemoteQueueContext } from './remote';
+import { desktopRecovery, recoverDesktop, isResultRead, remoteQueueOperation, type RemoteQueueInput, type RemoteQueueContext } from './remote';
 import { notifyRemoteChange, type RemoteRuntime } from '../remoteWorkspace/registry';
 import { DesktopSubmissions, observeSubmission, submissionReceipt } from './submissions';
 import type { CliWriteObserver } from '../chat/cli/types';
@@ -124,7 +124,11 @@ export class IndependentQueue {
         if(!this.current(s))return;
         const v=s.q.snapshot();
         const editors=new Map(v.items.filter(i=>i.state==='editing').map(i=>[i.itemId,i.editor]));
-        this.hooks.publish(desktopQueueView(v,this.idle(s).outcome,this.active?.grant,!!this.hooks.runtime.data.cliSessionId),item=>editors.get(item));
+        const idle=this.idle(s);
+        const snapshot=desktopQueueView(v,idle.outcome,this.active?.grant,!!this.hooks.runtime.data.cliSessionId);
+        const recovery=!this.hooks.runtime.remoteRunID?.() && desktopRecovery(s.q,v,idle);
+        if(recovery)snapshot.recovery=recovery;
+        this.hooks.publish(snapshot,item=>editors.get(item));
         notifyRemoteChange();
     }
     /** Route an authenticated remote operation through the existing independent dispatcher. */
@@ -217,6 +221,12 @@ export class IndependentQueue {
                 await s.q.edit(m.action,m.itemId,m.revision,view,m.text,m.attachments,undefined,current,area==='left');
             }else if(m.type==='queue/pick'||m.type==='queue/preview'){
                 await handleQueueAttachment(s.q,m,view,()=>live()&&this.current(s),v=>this.hooks.reply(view,v));return;
+            }else if(m.type==='queue/forceContinue'||m.type==='queue/forceNext'){
+                const grant=await recoverDesktop(s.q,m,this.idle(s),current,()=>this.hooks.runtime.remoteRunID?.());
+                if(grant){
+                    this.publish(s);
+                    if(!current() || !await this.deliver(s,grant))await s.q.refuse(grant);
+                }
             }else if(m.type==='queue/continueItem'){
                 // An independent runtime can be shared by two views; only the clicked session may continue.
                 const sid=this.hooks.runtime.data.cliSessionId;
@@ -243,6 +253,7 @@ export class IndependentQueue {
                 receipt();
             }
             if(!live() || this.closed || epoch!==this.generation)return;
+            if(m.type==='queue/forceContinue'||m.type==='queue/forceNext')this.refreshActions();
             if(m.type==='queue/read')this.hooks.reply(view,{type:'queue/snapshot',snapshot:null});
             this.hooks.reply(view,{type:'toast',level:'warn',text:desktopQueueError(error)});
         }
@@ -250,6 +261,10 @@ export class IndependentQueue {
     /** Reserve the original runtime before any async preparation; pre-write failure and ambiguity are distinct. */
     private async deliver(s:Slot,grant:Dispatch,attachments?:ChatComposerAttachment[],observe?:CliWriteObserver):Promise<boolean>{
         if(!this.current(s) || !s.q.ownsClaim(grant))return false;
+        if(!this.hooks.ready(false) && !this.active && !this.hooks.stopping()){
+            if (await s.q.deferUnstarted(grant)) { this.publish(s);this.wake();return false; }
+            if (!this.current(s) || !s.q.ownsClaim(grant)) return false;
+        }
         const a={slot:s,grant,invoked:false};this.active=a;
         try {
             const saved = grant.attachments?.length ? await s.q.resolveDispatch(grant,true) : attachments;
@@ -306,6 +321,11 @@ export class IndependentQueue {
     async finish(grant:Dispatch|undefined,outcome:Completion,hold=false):Promise<void>{
         const a=this.active;if(!a||a.grant!==grant||!a.invoked)return;
         if(await a.slot.q.finish(a.grant,outcome,a.grant.executionId,hold)&&this.active===a){this.active=undefined;this.publish(a.slot);this.wake();}
+    }
+    /** An idle timer can retain a written dispatch without changing its disk version. */
+    refreshActions():void {
+        const s=this.slot;
+        if (s && !this.fenced && this.current(s) && (this.active || s.q.snapshot().pausedReason)) this.publish(s);
     }
     /** Coalesce readiness signals. The disk claim, not the signal, grants permission to write. */
     wake():void {

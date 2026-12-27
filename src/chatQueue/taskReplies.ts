@@ -98,6 +98,14 @@ export class TaskReplies {
         return '';
     }
 
+    /** A revocable stop may lose its handoff during fsync. Preview without consuming live answer evidence. */
+    previewStop() {
+        const copy = new TaskReplies();
+        copy.live=this.live; copy.turn=this.turn; copy.terminal=this.terminal; copy.settled=this.settled;
+        copy.length=this.length; copy.truncated=this.truncated; copy.replies.push(...this.replies);
+        return copy.finish('cancelled');
+    }
+
     /** Unknown is not consumption. A failed turn requires independent evidence
      * of a completed assistant response; an error receipt alone proves no text. */
     finish(status: Outcome) {

@@ -694,7 +694,7 @@ async function sendUserMessageToCliOwned(text: string, options: MainSendOptions,
             if (sourceOwner?.fileChannel) {
                 const run=mainComposerRunID();
                 const input=!hidden && !suppressResponse && !options.resend && !options.recovery && !options.queueContinuation
-                    && options.fileInput?.area==='main' && (!options.fileInput.text || options.fileInput.text===options.composerInput) ? options.fileInput : undefined;
+                    && options.fileInput?.area==='main' && options.fileInput.text===options.composerInput ? options.fileInput : undefined;
                 sourceOwner.fileChannel.begin(input,options.remoteCommandId ?? user?.id ?? '',()=>
                     !!run && run===mainComposerRunID() && sourceOwner===getCliProcessForRoute(cliRoute)
                     && adapter===getStreamAdapterForRoute(cliRoute) && !chatCliCancelState.requested && !lease?.stopping

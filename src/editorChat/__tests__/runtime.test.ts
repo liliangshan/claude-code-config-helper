@@ -248,6 +248,23 @@ test('parallel editor messages, settings, closing and resume do not affect anoth
             assert.ok(failures.some(text => text.includes('restart failed')));
             assert.equal((restored.runtime as any).relay.server, relayAfterRestart, 'Stop failure cannot start a replacement relay');
         } finally { stopFailure.mock.restore(); }
+        // 仅写盘故障不应阻止真正的重启，不能清空旧历史、改换 SID 或误放行新的发送。
+        await restored.store['queue'];
+        const checkpoint=(await restored.store.load()).revision;
+        const beforeDiskFailure=(restored.runtime as any).cli;
+        const diskFailure=t.mock.method(restored.store,'save',async()=>{throw Error('synthetic checkpoint failure');});
+        try {
+            await restored.runtime.receive({type:'cli/restart'});
+            assert.equal(beforeDiskFailure.isRunning(),false);
+            assert.notEqual((restored.runtime as any).cli,beforeDiskFailure);
+            assert.equal((restored.runtime as any).cli.isRunning(),true);
+            assert.equal(restored.value.cliSessionId,previousCli);
+            assert.equal((await restored.store.load()).revision,checkpoint);
+            assert.match(restored.value.messages.at(-1)!.segments[0].text!,/restart completed/);
+            assert.ok(restored.received.some(item=>item.message.type==='toast' && item.message.text.includes('synthetic checkpoint failure')));
+            await assert.rejects(restored.runtime.send('must not be delivered'),/synthetic checkpoint failure/);
+            assert.equal((b.runtime as any).cli,bProcess);
+        } finally {diskFailure.mock.restore();}
         await b.runtime.send('B after A restart'); await idle(b.value);
         const bHistoryAfterRestart = JSON.stringify(b.value.messages);
         await restored.runtime.receive({ type: 'session/clear' });
@@ -316,9 +333,17 @@ test('parallel editor messages, settings, closing and resume do not affect anoth
         assert.equal(restored.value.cliSessionId, beforeUpdate);
         await idle(restored.value);
         assert.equal((restored.runtime as any).relay.active, true);
+        // 空闲进程退出后，遗留工具不再占用可变区，已确认的结果不变。
+        const ownerRow=restored.value.messages.at(-1)!;
+        ownerRow.segments.push({kind:'tool',id:'background',tool:{name:'Bash',status:'running'}},
+            {kind:'tool',id:'done',tool:{name:'Read',status:'success',resultText:'saved'}});
         const idleCli = (restored.runtime as any).cli;
         const idleExit = new Promise<void>(resolve => idleCli.onExit(() => resolve()));
         idleCli.child.kill('SIGTERM'); await idleExit;
+        await (restored.runtime as any).events;
+        assert.equal(ownerRow.segments.at(-2)?.tool?.status,'interrupted');
+        assert.equal(ownerRow.segments.at(-1)?.tool?.status,'success');
+        assert.equal((await restored.store.load()).messages.at(-1)?.segments.at(-2)?.tool?.status,'interrupted');
         assert.equal((restored.runtime as any).relay.active, false, 'An idle CLI exit must revoke its capability too');
         assert.equal((b.runtime as any).relay.active, true, 'Another live conversation stays authorized');
         await restored.runtime.cancel();

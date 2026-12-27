@@ -241,14 +241,16 @@ test('late parallel tool results keep their original assistant ownership', async
     } finally { await f.close(); }
 });
 
-/** Local completion metadata waits for the same authoritative result/background gates as the UI. */
-test('independent notification waits for background work and records explicit cancellation only after stop', async () => {
+/** Local completion metadata follows the foreground result, not the lifetime of a job. */
+test('independent notification settles once before background exit and records explicit cancellation only after stop', async () => {
     const f = await fixture();
     try {
         f.owned.notificationRuns.begin(f.runtime.remoteTarget());
         await f.snapshot(['notification-background']);
         await f.result();
-        assert.deepEqual(f.runtime.runCompletions(), []);
+        assert.equal(f.runtime.runCompletions().length, 1);
+        assert.equal(f.runtime.remoteTurnBusy(), false);
+        assert.equal(f.runtime.remoteBusy(), true);
         await f.update('notification-background', { status: 'completed' });
         const events = f.runtime.runCompletions();
         assert.equal(events.length, 1);
@@ -270,7 +272,7 @@ test('remote outcome waits for true completion and preserves command identity', 
  try{
   f.owned.remoteCommand='remote-fixture';
   await f.owned.onEvent({type:'segments',segments:[{kind:'markdown',text:'PRIVATE_THINKING',thinking:{text:'PRIVATE_THINKING',complete:true}},{kind:'markdown',text:'Visible final result'}]});
-  await f.snapshot(['background']);await f.result();assert.equal(Boolean(f.runtime.remoteOutcome),false);
+  await f.snapshot(['background']);await f.result();assert.equal(Boolean(f.runtime.remoteOutcome),true);
   await f.update('background',{status:'completed'});
   assert.equal(f.runtime.remoteOutcome?.commandId,'remote-fixture');assert.equal(f.runtime.remoteOutcome?.status,'succeeded');
   assert.equal(f.runtime.remoteOutcome?.text,'Visible final result\nFinished');
@@ -398,22 +400,23 @@ test('a detached sandbox server does not keep the composer on Stop after the CLI
         await f.feed({type:'user',session_id:f.data.cliSessionId,message:{content:[{type:'tool_result',tool_use_id:'launch',content:'Command running in background with ID: server. Output is being written to: /fixture/output'}]}});
         await f.feed({type:'message_stop'});
         assert.equal(f.queueControls.active, true);
-        await f.result(); assert.equal(f.queueControls.active, true, 'unrelated background work still keeps the queue stop action available');
+        await f.result(); assert.equal(f.queueControls.active, false);
+        assert.equal(f.runtime.isBusy(),true,'background jobs still guard lifecycle operations');
         await f.feed({type:'system',subtype:'task_notification',task_id:'worker',status:'completed',session_id:randomUUID()});
-        assert.equal(f.queueControls.active, true);
+        assert.equal(f.owned.background.has('worker'),true);
         await f.feed({type:'system',subtype:'task_notification',task_id:'worker',status:'completed',session_id:f.data.cliSessionId});
         assert.equal(f.button.textContent,'↑'); assert.equal(f.runtime.remoteRunID(),'');
         assert.equal(f.owned.background.has('server'),true,'unlocking input is not a task exit');
         f.begin(); await f.snapshot(['server']); await f.result(); assert.equal(f.button.textContent,'↑');
         f.begin(); f.owned.remoteCommand='remote-turn'; await f.result();
-        assert.equal(f.queueControls.active, true); assert.equal(f.runtime.remoteOutcome,undefined);
+        assert.equal(f.queueControls.active, false); assert.equal(f.runtime.remoteOutcome?.status,'succeeded');
         await f.feed({type:'system',subtype:'task_notification',task_id:'server',status:'stopped',session_id:f.data.cliSessionId});
-        assert.equal(f.button.textContent,'↑'); assert.equal(f.owned.detachedShells.size,0);
+        assert.equal(f.button.textContent,'↑'); assert.equal(f.owned.background.size,0);
     } finally { await f.close(); }
 });
 
-/** Only a successful paired background Bash receipt can exempt that shell from local foreground completion. */
-test('background launch metadata cannot release a different call or an unsuccessful launch', async () => {
+/** Shell metadata is not an end-of-turn signal, regardless of the original request flag. */
+test('background launch metadata cannot release a foreground turn before result', async () => {
     const f = await fixture();
     try {
         await f.snapshot(['server']);
@@ -421,33 +424,32 @@ test('background launch metadata cannot release a different call or an unsuccess
             const id = randomUUID();
             await f.feed({type:'tool_use',name:tool,id,input:{run_in_background:explicit}});
             await f.feed({type:'user',tool_use_result:{backgroundTaskId:'server'},message:{content:[{type:'tool_result',is_error:error,tool_use_id:paired?id:'other',content:'ok'}]}});
-            assert.equal(f.owned.detachedShells.size,0);
+            assert.equal(f.queueControls.active,true,'a tool receipt alone is never a CLI result');
         }
-        await f.result(); assert.equal(f.queueControls.active, true);
+        await f.result(); assert.equal(f.queueControls.active, false);
         await f.feed({type:'tool_use',name:'Bash',id:'owned',input:{run_in_background:true}});
         await f.feed({type:'user',tool_use_result:{backgroundTaskId:'server'},message:{content:[{type:'tool_result',tool_use_id:'owned',content:'ok'}]}});
         assert.equal(f.button.textContent,'↑');
     } finally { await f.close(); }
 });
 
-/** Completion still waits for actual background work, explicit CLI result and owned relay drain. */
-test('independent completion waits for result, active tasks and relay drain in either event order', async t => {
+/** Foreground relay drain and CLI result are both required. Background exit is not. */
+test('independent completion waits only for result and foreground relay drain in either event order', async t => {
     const f = await fixture();
     try {
         await f.feed({ type: 'message_stop' }); assert.equal(f.owned.busy, true);
+        const pending = t.mock.getter(f.owned.relay, 'inFlight', () => 1);
         await f.snapshot(['one', 'two']); await f.result();
         assert.equal(f.owned.busy, true); assert.equal(f.queueControls.active, true);
         await f.update('one', { status: 'completed' }); assert.equal(f.owned.busy, true);
         await f.update('two', { description: 'Still working' }); assert.equal(f.owned.busy, true);
-        const pending = t.mock.getter(f.owned.relay, 'inFlight', () => 1);
-        await f.update('two', { status: 'completed' }); assert.equal(f.owned.busy, true);
         pending.mock.restore(); f.owned.relay.onIdle(); await f.owned.events;
         assert.equal(f.owned.busy, false); assert.equal(f.button.textContent, '↑');
         f.begin(); await f.snapshot(['three']); await f.update('three', { status: 'completed' });
         assert.equal(f.owned.busy, true, 'Task completion is not the end of the CLI turn');
         await f.result(); assert.equal(f.button.textContent, '↑');
         f.begin(); await f.snapshot(['four']); await f.result(); await f.snapshot([]);
-        assert.equal(f.button.textContent, '↑', 'An authoritative empty snapshot releases background waiting');
+        assert.equal(f.button.textContent, '↑', 'An empty snapshot cannot reopen the completed turn');
     } finally { await f.close(); }
 });
 
@@ -482,7 +484,7 @@ test('foreign-session background snapshots and patches cannot change independent
         assert.equal(f.owned.background.size, 0);
         await f.snapshot(['owned']); await f.result();
         await f.snapshot([], foreign); await f.update('owned', { status: 'completed' }, foreign);
-        assert.equal(f.owned.busy, true); assert.equal(f.owned.background.has('owned'), true);
+        assert.equal(f.owned.busy, false); assert.equal(f.owned.background.has('owned'), true);
         await f.update('owned', { end_time: 123 }); assert.equal(f.button.textContent, '↑');
     } finally { await f.close(); }
 });

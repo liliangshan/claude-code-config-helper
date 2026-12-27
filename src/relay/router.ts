@@ -81,6 +81,8 @@ export interface UpstreamRequestContext {
     rawBody: string;
     /** 请求体解析得到的 JSON，解析失败为 null。 */
     parsedBody: unknown | null;
+    /** Host-only classification, never inferred from text in the request body. */
+    notificationTurn?: boolean;
     /** 本轮请求是否触发了创建 LLS CCAI 任务流。 */
     llsTaskCreateTriggered?: boolean;
     /**
@@ -159,7 +161,8 @@ export interface RelayRouterDeps {
     adapters: UpstreamAdapter[];
     /** 上游超时通知回调，用于宿主层触发自动续发。 */
     onUpstreamTimeout?: (kind: UpstreamTimeoutKind) => void;
-    /** 上游请求生命周期回调，用于宿主按 normal/taskFlow 路由维护执行中状态。 */
+    /** Native notification requests have no foreground turn, even if the next prompt is already queued. */
+    inNotificationTurn?: () => boolean;
     /** Capture the recovery observer at HTTP admission, before potentially slow body and provider reads. */
     captureRecoveryStart?: () => (info: RelayUpstreamRequestInfo) => void;
     onUpstreamRequestStart?: (info: RelayUpstreamRequestInfo) => void;
@@ -343,7 +346,7 @@ function buildTaskFlowCompactSummary(service: LlsTaskService | undefined): strin
  * @returns 与 {@link RelayRequestHandler} 兼容的请求处理函数。
  */
 export function createRelayRouter(deps: RelayRouterDeps): RelayRequestHandler {
-    const { configManager, adapters, llsTaskService, onUpstreamTimeout, onUpstreamRequestStart, onUpstreamRequestEnd } = deps;
+    const { configManager, adapters, llsTaskService } = deps;
     const adapterMap = new Map<ApiType, UpstreamAdapter>();
     const compactionFailures = deps.compactionFailures ?? new CompactionFailureGuard();
     for (const adapter of adapters) {
@@ -370,7 +373,10 @@ export function createRelayRouter(deps: RelayRouterDeps): RelayRequestHandler {
         const target = deps.captureArchiveTarget?.();
         const cloud = deps.captureCloud?.(req);
         const usageGeneration = requestUsageRegistry.generationToken();
-        const observeRecovery = deps.captureRecoveryStart?.();
+        // Capture before the first await: the next stdin command may start while this body is being read.
+        const notification=deps.inNotificationTurn?.()===true;
+        const {onUpstreamTimeout,onUpstreamRequestStart,onUpstreamRequestEnd,onUpstreamRequestOutcome,autoContinueScheduler} = notification ? {} : deps;
+        const observeRecovery = notification ? undefined : deps.captureRecoveryStart?.();
 
         let rawBody = '';
         try {
@@ -392,7 +398,7 @@ export function createRelayRouter(deps: RelayRouterDeps): RelayRequestHandler {
         const compactCommandTriggered = isClaudeCompactCommandRequest(parsedBody);
         const isChat = compactCommandTriggered || !isClaudeCodeSideTrackRequest(parsedBody as Record<string, unknown>);
         const messages = (parsedBody as { messages?: unknown }).messages;
-        const llsTaskCreateTriggered = isChat && !compactCommandTriggered && !!llsTaskService
+        const llsTaskCreateTriggered = !notification && isChat && !compactCommandTriggered && !!llsTaskService
             && !llsTaskService.hasActiveWorkflow()
             && isLlsCcaiTaskTriggered(messages);
         if (llsTaskCreateTriggered) {
@@ -415,7 +421,7 @@ export function createRelayRouter(deps: RelayRouterDeps): RelayRequestHandler {
             const info = { route, providerId: usageContext.providerId, modelId: usageContext.modelId, usageContext };
             observeRecovery?.(info);
             onUpstreamRequestStart?.(info);
-            const outcome = new RequestOutcomeReporter(usageContext, deps.onUpstreamRequestOutcome);
+            const outcome = new RequestOutcomeReporter(usageContext, onUpstreamRequestOutcome);
             try { compactionFailures.reject(compactionSessionId, res, outcome, reason); }
             finally {
                 try { outcome.end(res.statusCode); }
@@ -503,16 +509,16 @@ export function createRelayRouter(deps: RelayRouterDeps): RelayRequestHandler {
         if (isChat) observeRecovery?.(requestInfo);
         onUpstreamRequestStart?.(requestInfo);
         // Summary traffic counts as busy, but is not a normal tool-result round that disarms the idle watchdog.
-        if (!compactCommandTriggered && route === 'normal') deps.autoContinueScheduler?.notifyRequestStarted();
-        const outcome = new RequestOutcomeReporter(usageContext, deps.onUpstreamRequestOutcome, relayDiagnosticSecrets({ provider, req }));
+        if (!compactCommandTriggered && route === 'normal') autoContinueScheduler?.notifyRequestStarted();
+        const outcome = new RequestOutcomeReporter(usageContext, onUpstreamRequestOutcome, relayDiagnosticSecrets({ provider, req }));
         const selectedEffort = compactCommandTriggered ? 'auto' : configManager.getChatReasoningEffort?.() ?? 'auto';
         const reasoningEffort = selectedEffort === 'auto' ? undefined : selectedEffort;
         try {
             const refreshedBody = compactCommandTriggered ? parsedBody : await refreshImageToolsForRequest(parsedBody);
             if (refreshedBody !== parsedBody) { parsedBody = refreshedBody; rawBody = JSON.stringify(refreshedBody); }
             const context = { req, res, provider, modelId, rawBody, parsedBody, reasoningEffort, usageContext, usageGeneration, outcome, archiveTarget,
-                llsTaskCreateTriggered, compactCommandTriggered, onUpstreamTimeout: compactCommandTriggered ? undefined : onUpstreamTimeout };
-            const dispatch = authorizedAdapter(adapter, isChat ? cloud : undefined, deps.autoContinueScheduler);
+                notificationTurn:notification, llsTaskCreateTriggered, compactCommandTriggered, onUpstreamTimeout: compactCommandTriggered ? undefined : onUpstreamTimeout };
+            const dispatch = authorizedAdapter(adapter, isChat ? cloud : undefined, autoContinueScheduler);
             if (compactionModel) await compactionFailures.forward(compactionSessionId, res, outcome, () => forwardDedicatedCompaction(dispatch, context));
             else await dispatch.handle(context);
         } catch (error) {

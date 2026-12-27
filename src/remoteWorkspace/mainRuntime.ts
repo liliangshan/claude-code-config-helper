@@ -35,10 +35,9 @@ export function beginMainNotificationRun(): void {
   localRunCancelled = false;
 }
 
+// Background tasks still protect the process against restarts; they never own stdin.
 const background = new Set<string>();
-const detachedShells = new Set<string>();
-/** A confirmed detached shell no longer occupies the local composer; other pending jobs still block. */
-export function mainQueueBackgroundBusy():boolean { return [...background].some(id => !detachedShells.has(id)); }
+export function mainHasBackgroundTasks(): boolean { return background.size > 0; }
 let stoppedMainTarget = "";
 const state: { commandId?: string; target?: string; stillAuthorized?: () => boolean; failed?: boolean; finished?: boolean; cancelled?: boolean; outcome?: NonNullable<RemoteRuntime["remoteOutcome"]> } = {};
 
@@ -118,6 +117,7 @@ export const mainRemoteRuntime: RemoteRuntime = {
   },
   /** Observe only main-chat activity; parallel chats and image queues never block this target. */
   remoteBusy() { return mainHasRemoteActivity(); },
+  remoteTurnBusy: mainTurnBusy,
   /** Read the same generation token used by the main send/stop button. */
   remoteRunID() { return mainComposerRunID(); },
   /** Project only the current main run's submitted input. */
@@ -141,7 +141,7 @@ export const mainRemoteRuntime: RemoteRuntime = {
   answerRemoteQuestion(id, selections, notes) { return answerQuestion(pendingAskUserRequests, id, selections, notes); },
   /** Emit only this logical run's final prose, skipping usage-only tails without falling back across message-window trimming. */
   runCompletions() {
-    if (localRunFinished && !mainHasRemoteActivity() && !pendingAskUserRequests.size) {
+    if (localRunFinished && !mainTurnBusy() && !pendingAskUserRequests.size) {
       const messages = chatSessionState.messages.filter(message => !localRunPreviousMessages.has(message.id));
       localRuns.end(localRunCancelled ? 'cancelled' : localRunFailed ? 'failed' : 'succeeded', finalAssistantReply(messages));
       localRunFinished = false;
@@ -183,7 +183,7 @@ export const mainRemoteRuntime: RemoteRuntime = {
       state.outcome = { commandId: state.commandId, status: 'unknown', text: '' };
       mainRemoteToken.completed = true;
     }
-    if (state.commandId && state.finished && !state.outcome && !isAnyRouteBusy() && background.size === 0 && !AutoContinueScheduler.hasPendingWork() && !requestRecoveryController.hasPendingRecovery() && !hasConversationSend(mainRemoteToken)) {
+    if (state.commandId && state.finished && !state.outcome && !mainTurnBusy()) {
       const text = chatSessionState.messages.filter(message => message.role === "assistant" && message.remoteCommandId === state.commandId)
         .flatMap(message => message.segments.filter(segment => segment.kind === "markdown" && !segment.thinking).map(segment => segment.text || "")).join("\n");
       const messages = chatSessionState.messages.filter(message => message.role === 'assistant' && message.remoteCommandId === state.commandId);
@@ -196,8 +196,12 @@ export const mainRemoteRuntime: RemoteRuntime = {
 };
 
 /** Include this conversation's pending sends, continuations and recovery, not other workspace activity. */
+function mainTurnBusy(): boolean {
+  return hasConversationSend(mainRemoteToken) || isAnyRouteBusy() || AutoContinueScheduler.hasPendingWork() || requestRecoveryController.hasPendingRecovery();
+}
+/** Restart and configuration changes must still account for the entire CLI process. */
 export function mainHasRemoteActivity(): boolean {
-  return hasConversationSend(mainRemoteToken) || isAnyRouteBusy() || background.size > 0 || AutoContinueScheduler.hasPendingWork() || requestRecoveryController.hasPendingRecovery();
+  return mainTurnBusy() || mainHasBackgroundTasks() || !!routes.normal.adapter?.inNotificationTurn;
 }
 
 /** Continue the originating remote turn only while both its grant and its scheduler intent remain current. */
@@ -227,9 +231,6 @@ export function observeMainRemoteEvent(event: ParsedCliEvent, exactTurn = false)
     localRunCancelled ||= chatCliCancelState.requested;
     bindMainOutputCommand();
     notifyRemoteChange();
-  }
-  if (event.type === 'segments' && event.detachedShellIds && (!event.sessionId || event.sessionId === mainSessionId())) {
-    for (const id of event.detachedShellIds) detachedShells.add(id);
   }
   if (event.type === "backgroundTasks/snapshot" || event.type === "backgroundTasks/update") {
     if (event.sessionId && mainSessionId() && event.sessionId !== mainSessionId()) return;
@@ -263,7 +264,7 @@ export function interruptMainRemote(cancelled: boolean | 'stopped', preserveLoca
     localRunFinished = false;
   }
   clearMainQuestions();
-  if (!preserveLocalRun) { background.clear(); detachedShells.clear(); }
+  if (!preserveLocalRun) background.clear();
   if (!state.commandId || known || state.outcome) return;
   mainRemoteToken.predecessor?.finish(completion);
   state.outcome = { commandId: state.commandId, status: cancelled ? "cancelled" : "unknown", text: "" };

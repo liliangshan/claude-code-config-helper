@@ -181,7 +181,7 @@ export async function handleChatWebviewMessage(message: WebviewToExtension): Pro
         }
         return;
     }
-    if (getChatViewHost()?.mainHistoryReadOnly && (message.type==='user/send' || message.type==='user/resend' || message.type==='queue/submit' || message.type==='queue/continueItem')) return;
+    if (getChatViewHost()?.mainHistoryReadOnly && (message.type==='user/send' || message.type==='user/resend' || message.type==='queue/submit' || message.type==='queue/continueItem' || message.type==='queue/forceContinue' || message.type==='queue/forceNext')) return;
     if (message.type==='composer/pendingDraft' || message.type==='composer/recoverDraft') return receiveMainDraft(message);
     if (message.type.startsWith('queue/')) return receiveMainQueue(message as QueueRequest);
     const host = getChatViewHost();

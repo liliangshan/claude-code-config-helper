@@ -146,6 +146,33 @@ test("remote office shows bound directory and connection without starting setup 
   assert.equal(state.account.base, "https://www.zhineng.dev/workspace/", "Simplified Chinese must not silently migrate an existing binding");
 });
 
+/** The global file picker is a sibling of binding management; opening it has no storage side effects. */
+test('bound and unbound office status open file settings directly without changing bindings',async t=>{
+  const {service,state,cwd}=await officeFixture(t);
+  const entry=require('../../cloudStorage/entry') as typeof import('../../cloudStorage/entry');
+  const files='文件助手（全局）',manage=remoteOfficeLabels('zh-cn').manage;
+  const account=state.account={base:'https://www.zhineng.dev/workspace/',expiresAt:Date.now()+60000,computer:{id:'pc',name:'Office'}};
+  let opened=0;
+  t.mock.method(state,'manage',async()=>assert.fail('must not open nested binding menu'));
+  t.mock.method(state,'setup',async()=>assert.fail('must not bind'));
+  t.mock.method(entry,'fileAssistantAuthorization',()=>({fileAssistantSnapshot:async()=>({
+    revision:1,enabled:false,profiles:[{id:'fixture',name:'Offline',kind:'aws-s3',region:'us-east-1',maskedBucket:'st…'}]
+  })}) as any);
+  t.mock.method(vscode.window,'showInformationMessage',async (_:string,_options:unknown,...actions:string[])=>{
+    assert.ok(actions.includes(manage));assert.equal(actions[actions.indexOf(manage)+1],files);
+    assert.equal(actions.filter(a=>a===files).length,1);return files;
+  });
+  const ui=state.nativePrompts();
+  ui.showQuickPick=async (_items:unknown[],options:{title:string})=>{assert.equal(options.title,files+' · 已关闭');opened++;};
+  for (const chatArea of ['main','parallel'] as const) {
+    const conversationId=chatArea==='main'?'main':'parallel-fixture';
+    state.bindings=[{workspacePath:pathToFileURL(cwd).href,cwd,chatArea,conversationId,target:conversationId+':initial',targetVersion:1,directoryBinding:true}];
+    await service.openOffice({cwd,chatArea,conversationId},ui);
+  }
+  state.bindings=[];await service.openOffice({cwd,chatArea:'main'},ui);
+  assert.equal(opened,3);assert.equal(state.account,account);
+});
+
 /** Account QR issuance does not depend on an open folder, a registered chat, a matching target, or a WebSocket. */
 test('logged-in desktop offers account QR on stale targets, unbound folders and empty windows', async t => {
   const {service,state,cwd} = await officeFixture(t);
@@ -331,6 +358,187 @@ test("chat binding performs login, computer creation and confirmation entirely t
   assert.equal(state.bindings[0].conversationId,"owned");
   assert.ok(values.has("remoteWorkspace.bindings.v1"));
   assert.doesNotMatch(JSON.stringify(outgoing),/SYNTHETIC_PASSWORD|PRIVATE_ACCOUNT|PRIVATE_COMPUTER/);
+});
+
+const routeURL=(require('../routes') as typeof import('../routes')).remoteRouteURL;
+const digestOf=(...parts:unknown[])=>createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+
+/** Simulate a pre-upgrade workspace with only the original route-specific key and grant. */
+async function routeFixture(t:import('node:test').TestContext,original:'global'|'cn'='global') {
+  const f=await officeFixture(t),{state,cwd}=f;
+  const storage:Record<string,any[]>={},vault=new Map<string,string>();
+  state.context={...state.context,storageUri:{fsPath:cwd},globalStorageUri:{fsPath:path.join(cwd,'host')},
+    workspaceState:{get:()=>structuredClone(storage),update:async(_key:string,all:typeof storage)=>Object.assign(storage,structuredClone(all))},
+    globalState:{get:()=>undefined,update:async()=>{}},
+    secrets:{get:async(k:string)=>vault.get(k),store:async(k:string,v:string)=>{vault.set(k,v);}}};
+  const account={base:routeURL(original),userId:'user',expiresAt:Date.now()+60000,token:'test-only',
+    computer:{id:'pc',identityVersion:2,name:'Desktop',credential:'synthetic'}};
+  const from=digestOf(account.base,account.userId,account.computer.id);
+  const main={cwd,workspacePath:pathToFileURL(cwd).href,directoryBinding:true,chatArea:'main' as const,conversationId:'main',
+    target:'main:original',sessionId:'sid',targetVersion:4,queueGrant:'existing-main',artifactOptIn:'fixture'};
+  const parallel={...main,chatArea:'parallel' as const,conversationId:'left',target:'left:original',targetVersion:1,queueGrant:'existing-left'};
+  storage[from]=[parallel,main];
+  const grant=digestOf(account.base,account.userId,account.computer.id,account.computer.identityVersion,main.queueGrant,bindingScope(main),main.target,4);
+  const runtime={data:{cwd,conversationId:'main',cliSessionId:'sid',messages:[]},remoteTarget:()=>main.target,
+    remoteQueueReady:()=>true,remotePreparing:()=>false,remoteWaitingApproval:()=>false,remoteBusy:()=>false,remoteReady:()=>true};
+  t.mock.method(state,'bindingRuntime',(b:any)=>b.chatArea==='main'?runtime:undefined);
+  const client=require('../client') as typeof import('../client');
+  const ensure:Array<{area:string;version:number;confirmed:boolean}>=[], sockets:string[]=[];
+  const remote=t.mock.method(client,'remoteRequest',async(base:string,api:string,body:any,a:any):Promise<unknown>=>{
+    if (api==='computers') {assert.ok(!a.computer);return {items:[{id:'pc',identityVersion:2}]};}
+    assert.equal(api,'workspaces/ensure');assert.equal(base,state.account.base);
+    ensure.push({area:body.chatArea,version:body.targetVersion,confirmed:body.confirmed});
+    if (body.chatArea==='main' && body.targetVersion!==4) throw Error('STALE_TARGET');
+    return {ok:true};
+  });
+  t.mock.method(state,'connect',()=>sockets.push(state.account.base));
+  t.mock.method(state,'provisionArtifactGrants',async()=>{});
+  const ui={assertActive(){},showQuickPick:async(items:any[])=>items[1],showWarningMessage:async()=>assert.fail('unexpected warning')};
+  const login=async(base:string)=>{vault.set(state.accountKey(),JSON.stringify({...account,base}));await state.initialize();};
+  return {...f,storage,account,grant,main,parallel,from,login,runtime,ensure,sockets,ui,remote,vault};
+}
+
+/** A chat toolbar confirmation must reuse the exact area's original identity even when a sibling came first. */
+for (const source of ['global','cn'] as const) test(`v1 ${source}: opposite route login, rebind, switch back and reload keep original grants`,async t=>{
+  const {state,cwd,login,main,parallel,grant,from,account,sockets,ensure,ui,storage,runtime}=await routeFixture(t,source);
+  const dest=routeURL(source==='global'?'cn':'global');
+  await login(dest);
+  assert.deepEqual(sockets,[dest]);assert.equal(state.activeQueueBinding(runtime),grant);
+  assert.equal(state.accountScope(state.bindings[1]),from);
+  const {chatSessionState}=await import('../../chatRuntime/chatSession');
+  const {cwd:oldCwd,reportedCwd,sessionId,remoteTargetEpoch}=chatSessionState;
+  Object.assign(chatSessionState,{cwd,reportedCwd:cwd,sessionId:main.sessionId,remoteTargetEpoch:'original'});
+  t.after(()=>{Object.assign(chatSessionState,{cwd:oldCwd,reportedCwd,sessionId,remoteTargetEpoch});});
+  await state.setup({cwd,chatArea:'main'},{assertActive(){},showWarningMessage:async(_:string,_o:unknown,yes:string)=>yes,showInformationMessage:async()=>{}});
+  assert.deepEqual(ensure.filter(r=>r.confirmed),[{area:'main',version:4,confirmed:true}]);
+  assert.equal(state.activeQueueBinding(runtime),grant);assert.equal(state.bindings.length,2);
+  assert.equal(state.bindings.find((b:any)=>b.chatArea==='parallel').queueGrant,parallel.queueGrant);
+  const shared=state.accountScope();assert.ok(storage[shared]);assert.notEqual(shared,from);
+  await state.switchRoute(state.account,ui,'zh-cn');assert.equal(state.account.base,account.base);
+  assert.equal(state.accountScope(),shared);assert.equal(state.activeQueueBinding(runtime),grant);
+  state.disconnect();await state.initialize();assert.equal(state.account.base,account.base);
+  assert.equal(state.activeQueueBinding(runtime),grant);assert.ok(ensure.every(e=>e.version===(e.area==='main'?4:1)));
+  state.bindings=[];await state.saveBindings();await state.restoreBindings();assert.deepEqual(state.bindings,[]);
+});
+
+test('queued v1 work stays paused on switch, uses only the new socket ACK and never replays a written task',async t=>{
+  const {state,account,grant,login,runtime,main,cwd,ui}=await routeFixture(t);
+  const {ChatQueue}=await import('../../chatQueue/queue');
+  const id={workspaceId:'workspace',conversationId:'main',generation:'one'};
+  const root=path.join(cwd,'queue'),current=()=>true;
+  const remote={owner:{binding:grant,account:digestOf(account.base,account.userId),fingerprint:digestOf('sample')},current};
+  const q=await ChatQueue.open(root,id,{isCurrent:current,canWrite:current,canDispatchRemote:current});
+  const cmd=(await q.submit('first','fixture A',false,[],remote)).dispatch!;
+  await q.write(cmd,()=>({runId:cmd.executionId}));await q.submit('waiting','fixture B',false,[],remote);
+  await q.submit('local','fixture C');await q.close();
+  await login(account.base);
+  const auth=state.queueAuthority;
+  const restored=await ChatQueue.open(root,id,{isCurrent:current,canWrite:current,
+    canDispatchRemote:o=>auth.allowed(runtime,o.binding),confirmRemote:b=>auth.confirm(runtime,b)});
+  t.after(()=>restored.close());
+  const before=restored.snapshot();assert.equal(before.pausedReason,'unknown');assert.equal(restored.nextResult(grant)?.status,'unknown');
+  const route={workspacePath:main.workspacePath,computerId:'pc',chatArea:'main',conversationId:'main',target:main.target,targetVersion:4,epoch:'old'};
+  const online=(epoch:string)=>{state.epoch=epoch;state.unifiedQueue=true;state.socket={readyState:1,removeAllListeners(){},on(){},close(){},send(){}};};
+  online('old');const requestId=auth.probe({runtime,binding:grant,route});auth.registered({...route,requestId});assert.ok(auth.allowed(runtime,grant));
+  await state.switchRoute(state.account,ui,'zh-cn');assert.equal(state.account.base,routeURL('cn'));
+  assert.deepEqual(restored.snapshot(),before);assert.equal(await restored.claim(),undefined);
+  online('new');auth.registered({...route,requestId});assert.ok(!auth.allowed(runtime,grant));
+  const next={...route,epoch:'new'};
+  const binding=state.activeQueueBinding(runtime);assert.equal(binding,grant);
+  auth.registered({...next,requestId:auth.probe({runtime,binding,route:next})});assert.ok(auth.allowed(runtime,grant));
+  assert.equal(await restored.claim(),undefined);
+  await restored.resume(restored.version,cmd.executionId);assert.equal((await restored.claim())?.text,'fixture B');
+  assert.equal(restored.nextResult(grant)?.status,'unknown');state.disconnect();
+});
+
+test('new grants survive either official route but not an account, computer, version, target or custom host change',async t=>{
+  const {state,account,main,storage,from}=await routeFixture(t);
+  state.account=account;const grant=state.queueBinding(account,main);
+  assert.equal(grant,state.queueBinding({...account,base:routeURL('cn')},main));
+  for(const row of [{...account,base:'https://other.invalid/workspace/'},{...account,userId:'other'},
+    {...account,computer:{...account.computer,id:'another'}},{...account,computer:{...account.computer,identityVersion:3}}]) {
+    assert.notEqual(state.queueBinding(row,main),grant);
+    if(row.computer.identityVersion===2)assert.deepEqual(state.savedBindings(row,storage),[]);
+  }
+  for (const patch of [{targetVersion:5},{target:'main:replacement'},{queueGrant:'new'},{conversationId:'another'}]) {
+    assert.notEqual(state.queueBinding(account,{...main,...patch}),grant);
+  }
+  storage[digestOf(routeURL('cn'),account.userId,account.computer.id)]=[{...main,targetVersion:1,queueGrant:'obsolete'}];
+  await state.restoreBindings();assert.equal(state.bindings.length,2);assert.equal(state.accountScope(state.bindings.find((b:any)=>b.chatArea==='main')),from);
+});
+
+for(const failure of ['cancel','busy','offline','wrong-device','changed','forged'] as const) test(`route switch loses no live connection on ${failure}`,async t=>{
+  const {state,login,account,runtime,ui,remote,vault,sockets}=await routeFixture(t);
+  await login(account.base);const original=state.account, saved=vault.get(state.accountKey());
+  const close=t.mock.fn();state.socket={readyState:1,removeAllListeners(){},on(){},close,send(){}};state.epoch='initial';
+  const picker={...ui,showWarningMessage:async()=>{},showQuickPick:async(items:any[])=>failure==='cancel'?undefined:failure==='forged'?{route:'other'}:items[1]};
+  if(failure==='busy')runtime.remoteBusy=()=>true;
+  remote.mock.mockImplementation(async()=>{
+    if(failure==='offline')throw Error('REMOTE_TRANSPORT_ERROR');
+    if(failure==='changed')state.generation++;
+    return {items:[{id:'pc',identityVersion:failure==='wrong-device'?3:2}]};
+  });
+  const action=state.switchRoute(original,picker,'zh-cn');
+  if(failure==='busy'||failure==='cancel')assert.equal(await action,false);
+  else await assert.rejects(action,/REMOTE_TRANSPORT_ERROR|COMPUTER_AUTH_REQUIRED|REMOTE_OFFICE_CANCELLED|INVALID_REMOTE_ROUTE/);
+  assert.equal(state.account,original);assert.equal(vault.get(state.accountKey()),saved);assert.equal(close.mock.callCount(),0);
+  assert.deepEqual(sockets,[account.base]);state.disconnect();
+});
+
+test('route rollback keeps the original stored login after a rejected registration',async t=>{
+  const {state,account,login,ui,remote,vault,sockets,grant,runtime}=await routeFixture(t);
+  await login(account.base);
+  const stored=vault.get(state.accountKey());
+  remote.mock.mockImplementation(async(base:string,route:string)=>{
+    if (route==='computers') return {items:[{id:'pc',identityVersion:2}]};
+    if (base!==account.base) throw Error('UNAUTHORIZED');
+    return {ok:true};
+  });
+  await assert.rejects(state.switchRoute(state.account,ui,'zh-cn'),/UNAUTHORIZED/);
+  assert.equal(state.account.base,account.base);assert.equal(vault.get(state.accountKey()),stored);
+  assert.equal(state.activeQueueBinding(runtime),grant);assert.deepEqual(sockets,[account.base,account.base]);
+});
+
+test('a stale parallel grant cannot block the valid main queue or re-register through a sibling',async t=>{
+  const {state,login,remote,runtime,account,grant,sockets,main}=await routeFixture(t);
+  remote.mock.mockImplementation(async(_base:string,route:string,body:any)=>{
+    assert.equal(route,'workspaces/ensure');if(body.chatArea==='parallel')throw Error('STALE_TARGET');return {ok:true};
+  });
+  await login(account.base);
+  assert.equal(state.activeQueueBinding(runtime),grant);assert.deepEqual(sockets,[account.base]);
+  assert.deepEqual(state.bindings.map((b:any)=>b.chatArea),['main']);assert.equal(state.inactiveBindings.length,1);
+  await assert.rejects(state.registerArea(main,'parallel',runtime,()=>true,true),/STALE_TARGET/);
+  await state.saveBindings();assert.equal(state.context.workspaceState.get()[state.accountScope()].length,2);
+});
+
+test('conflicting same-version targets use the controller match, never the first route',async t=>{
+  const {state,storage,main,account,remote,login,grant,runtime}=await routeFixture(t);
+  storage[digestOf(routeURL('cn'),account.userId,account.computer.id)]=[{...main,target:'main:not-live',queueGrant:'wrong'}];
+  const registered:string[]=[];
+  remote.mock.mockImplementation(async(_base:string,route:string,body:any)=>{
+    if(route==='workspaces')return {items:[{...main,computerId:'different'}],nextAfter:'page-2'};
+    if(route==='workspaces?after=page-2')return {items:[{...main,computerId:'pc'}]};
+    assert.equal(route,'workspaces/ensure');registered.push(body.target);return {ok:true};
+  });
+  await login(routeURL('cn'));
+  assert.deepEqual(registered.sort(),['left:original','main:original']);assert.equal(state.activeQueueBinding(runtime),grant);
+});
+
+test('explicit repair of a missing binding uses the exact server version, never another machine or area',async t=>{
+  const {state,cwd,account,remote,main,parallel,from,storage}=await routeFixture(t);
+  const {chatSessionState}=await import('../../chatRuntime/chatSession');
+  const {cwd:oldCwd,reportedCwd,sessionId,remoteTargetEpoch}=chatSessionState;
+  t.after(()=>{Object.assign(chatSessionState,{cwd:oldCwd,reportedCwd,sessionId,remoteTargetEpoch});});
+  Object.assign(chatSessionState,{cwd,reportedCwd:cwd,sessionId:main.sessionId,remoteTargetEpoch:'original'});
+  state.account=account;delete storage[from];const versions:number[]=[];
+  remote.mock.mockImplementation(async(_base:string,route:string,body:any)=>{
+    if(route==='workspaces')return {items:[{...main,computerId:'other',targetVersion:8},{...parallel,computerId:'pc'}, {...main,computerId:'pc'}]};
+    assert.equal(route,'workspaces/ensure');versions.push(body.targetVersion);
+    if(body.targetVersion<4)throw Error('STALE_TARGET');return {ok:true};
+  });
+  await state.setup({cwd,chatArea:'main'},{assertActive(){},showWarningMessage:async(_:string,_o:unknown,yes:string)=>yes,showInformationMessage:async()=>{}});
+  assert.deepEqual(versions,[1,4,4]);assert.equal(state.bindings[0].targetVersion,4);
+  assert.notEqual(state.bindings[0].queueGrant,main.queueGrant);
 });
 
 /** A live main chat inside a real child retains its existing grant across status, selection and dispatch. */
@@ -621,6 +829,83 @@ test("binding a new mainland folder reuses the local online overseas computer", 
   assert.equal(state.bindings[0].conversationId, "new-folder");
   assert.doesNotMatch(JSON.stringify([...global]), /PRIVATE_/);
   assert.ok([...secrets.keys()].some(key => key.startsWith("remoteWorkspace.machine.v2.")));
+});
+
+/** A refused binding becomes a question: is it another computer, or does another app on this one give the directory up?
+ * Leaving it open binds nothing and moves nothing. An ordinary binding asks nothing and creates no owner record. */
+for (const [refusal, decided] of [["", true], ["DEVICE_REVIEW_REQUIRED", true], ["DEVICE_REVIEW_REQUIRED", false], ["DIRECTORY_OWNED", true], ["DIRECTORY_OWNED", false]] as const) {
+  test(`binding settles who manages the directory: ${refusal || "nobody"}, ${decided ? "settled" : "left open"}`, async t => {
+    const { state, cwd } = await officeFixture(t);
+    const client = require("../client") as typeof import("../client");
+    const secrets = new Map<string, string>();
+    state.context.secrets = { get: async (key: string) => secrets.get(key), store: async (key: string, value: string) => { secrets.set(key, value); }, delete: async (key: string) => { secrets.delete(key); } };
+    state.context.globalState = { get: () => undefined, update: async () => {} };
+    const machine = { id: "pc", name: "Editor", credential: "PRIVATE_EXISTING_MACHINE", identityVersion: 1 };
+    const { saveMachine } = require("../localState") as typeof import("../localState");
+    await saveMachine(state.context, "https://work.hlwidc.com/workspace/", "user", machine);
+    const asked: string[] = [], sent = new Map<string, any>();
+    const desk = { computerId: "desk", computer: "Desk", canPair: true, product: "zonecode" };
+    t.mock.method(client, "remoteRequest", async (_base: string, route: string, body: any, account: any) => {
+      const step = route.replace("computers/pc/host/", ""); asked.push(step); sent.set(step, body);
+      if (step === "auth/login") return { userId: "user", token: "PRIVATE_SESSION", expiresAt: Date.now() + 60000 };
+      if (step === "computers") return { items: [{ ...machine, credential: undefined, lastSeen: 1 }], hostEnrollmentV1: true };
+      if (step === "challenge") return { challenge: "c".repeat(48) };
+      if (step === "enroll") { assert.equal(body.password, undefined, "a first enrollment needs no password"); return { id: "h".repeat(24), credential: "PRIVATE_PRODUCT", version: 1, identityVersion: 1 }; }
+      assert.ok(account.host);
+      if (step === "directory") {
+        const relation = refusal === "DIRECTORY_OWNED" ? "same" : sent.has("devices/correct") ? "different" : "undecided";
+        return { code: "", actions: relation === "same" ? ["transfer"] : relation === "different" ? ["authorize"] : ["pair"], holders: [{ ...desk, relation }], confirmation: "proof", group: { id: "pc", revision: 1 } };
+      }
+      if (step === "devices/preview") return { code: "", group: { revision: 0 }, other: { revision: 0 }, affected: [] };
+      if (["devices/correct", "authorize", "transfer"].includes(step)) return { state: "committed" };
+      assert.equal(step, "workspaces/ensure");
+      if (refusal) throw Object.assign(new Error(refusal), { statusCode: 409 });
+      return { ok: true };
+    });
+    t.mock.method(registry, "remoteRuntime", () => ({ data: { cwd, conversationId: "new-folder" }, remoteTarget: () => "new-folder:initial" }) as any);
+    t.mock.method(state, "saveBindings", async () => {}); const started = t.mock.method(state, "start", async () => {});
+    const ui = { assertActive() {}, login: async () => ({ route: "cn", email: "saved@example.com", password: "PRIVATE_LOGIN" }), showInputBox: async () => "PRIVATE_LOGIN",
+      showQuickPick: async (items: string[], options: { title: string }) => { assert.ok(options.title.includes("Desk")); return decided ? items[1] : items[2]; },
+      // Only the question about the other app may be declined here; the binding itself was confirmed before.
+      showWarningMessage: async (text: string, _options: unknown, confirm: string) => decided || !text.includes("Desk") ? confirm : undefined, showInformationMessage: async () => undefined };
+    const setup = state.setup({ cwd, conversationId: "new-folder" }, ui);
+    if (decided) await setup; else await assert.rejects(setup, /REMOTE_OFFICE_CANCELLED/);
+    const grant = refusal === "DIRECTORY_OWNED" ? "transfer" : "authorize", binding = sent.get("workspaces/ensure");
+    assert.deepEqual(asked.filter(step => ["authorize", "transfer", "transfer/force"].includes(step)), decided && refusal ? [grant] : []);
+    assert.equal(asked.filter(step => step === "workspaces/ensure").length, 1, "a settled directory needs no second registration");
+    assert.equal(binding.root.workspacePath, binding.workspacePath); assert.equal(binding.confirmed, true);
+    if (sent.has(grant)) {
+      assert.deepEqual(sent.get(grant).targets, [{ chatArea: "parallel", conversationId: "new-folder", target: "new-folder:initial", targetVersion: 1 }]);
+      assert.deepEqual(sent.get(grant).root, binding.root);
+    }
+    assert.equal(state.bindings.length, decided ? 1 : 0); assert.equal(started.mock.callCount(), decided ? 1 : 0);
+    assert.ok(asked.every(step => !step.endsWith("/recover") && !step.endsWith("/link")));
+  });
+}
+
+/** An app that could not register its own identity cannot answer for a directory. The refusal is shown as it is. */
+test("binding without an app identity asks nothing and keeps the reason", async t => {
+  const { state, cwd } = await officeFixture(t);
+  const client = require("../client") as typeof import("../client");
+  state.context.globalState = { get: () => undefined, update: async () => {} };
+  const { saveMachine } = require("../localState") as typeof import("../localState");
+  const machine = { id: "pc", name: "Editor", credential: "PRIVATE_EXISTING_MACHINE", identityVersion: 1 };
+  const secrets = new Map<string, string>();
+  state.context.secrets = { get: async (key: string) => secrets.get(key), store: async (key: string, value: string) => { secrets.set(key, value); }, delete: async () => {} };
+  await saveMachine(state.context, "https://work.hlwidc.com/workspace/", "user", machine);
+  const asked: string[] = [];
+  t.mock.method(client, "remoteRequest", async (_base: string, route: string, _body: any, account: any) => {
+    asked.push(route);
+    if (route === "auth/login") return { userId: "user", token: "PRIVATE_SESSION", expiresAt: Date.now() + 60000 };
+    if (route === "computers") return { items: [{ ...machine, credential: undefined, lastSeen: 1 }] };
+    assert.equal(route, "workspaces/ensure"); assert.equal(account.host, undefined);
+    throw Object.assign(new Error("DIRECTORY_OWNED"), { statusCode: 409 });
+  });
+  t.mock.method(registry, "remoteRuntime", () => ({ data: { cwd, conversationId: "new-folder" }, remoteTarget: () => "new-folder:initial" }) as any);
+  const ui = { assertActive() {}, login: async () => ({ route: "cn", email: "saved@example.com", password: "PRIVATE_LOGIN" }), showQuickPick: async () => assert.fail("no question"),
+    showInputBox: async () => assert.fail("no password"), showWarningMessage: async (_text: string, _options: unknown, confirm: string) => confirm, showInformationMessage: async () => undefined };
+  await assert.rejects(state.setup({ cwd, conversationId: "new-folder" }, ui), /DIRECTORY_OWNED/);
+  assert.deepEqual(asked, ["auth/login", "computers", "workspaces/ensure"]); assert.equal(state.bindings.length, 0);
 });
 
 /** Failed authentication must not overwrite the last successful credentials; successful login is remembered even if binding is cancelled. */

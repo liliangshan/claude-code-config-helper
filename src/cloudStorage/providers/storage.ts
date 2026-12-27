@@ -89,7 +89,9 @@ export abstract class StorageOperations {
     constructor(protected readonly profile: Readonly<Connection>, protected readonly secret: Readonly<CloudCredentials>,
         protected readonly driver: Driver, protected readonly options: ProviderOptions) {
         this.prefix = metadataPrefix(profile.kind);
-        this.transport = options.transport ?? httpsTransport;
+        // The retention worker also issues ordinary HEADs. Keep its entire client public-only.
+        this.transport = options.transport ?? ((input, signal) =>
+            httpsTransport(input, signal, options.authorizeDelete ? undefined : profile.kind));
     }
     dispose():void {
         if (this.closed.signal.aborted) return;

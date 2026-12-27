@@ -1,10 +1,11 @@
 /** @file Single-hop, cancellable, bounded HTTPS transport for private object operations. */
 import { lookup } from 'node:dns/promises';
 import { request } from 'node:https';
-import { isIP } from 'node:net';
+import { BlockList, isIP } from 'node:net';
 import { isPublicImageAddress } from '../../chatRuntime/clipboardImages';
 import { CloudError } from '../errors';
-import type { Transport, StorageReply } from './contracts';
+import type { StorageKind } from '../types';
+import type { StorageRequest, StorageReply } from './contracts';
 
 /** Only object metadata, bounded error documents and the tiny synthetic probe are received. */
 export const RESPONSE_LIMIT = 64 * 1024;
@@ -18,9 +19,31 @@ export function checkAddress(url: URL, expected: URL): void {
     }
 }
 
+/** Storage DNS may point at a VPC or a private proxy. Keep the original HTTPS hostname for TLS. */
+const privateV6 = new BlockList();
+privateV6.addSubnet('fc00::', 7, 'ipv6');
+const metadataV6 = new BlockList();
+metadataV6.addAddress('fd00:ec2::254', 'ipv6');
+function storageAddress(address: string, uploadKind?: StorageKind): boolean {
+    if (address.includes('%')) return false;
+    // Native COS uses 169.254.0.x for same-region buckets. This is an upload
+    // destination, not a URL supplied by clipboard HTML. Never admit the metadata service.
+    if (uploadKind === 'tencent-cos' && address.startsWith('169.254.0.') && isIP(address) === 4) {
+        const last = Number(address.split('.')[3]);
+        return last > 0 && last < 255 && last !== 23;
+    }
+    if (isPublicImageAddress(address)) return true;
+    if (!uploadKind) return false;
+    if (isIP(address) === 6) return privateV6.check(address, 'ipv6') && !metadataV6.check(address, 'ipv6');
+    if (isIP(address) !== 4 || address === '100.100.100.200') return false;
+    const [a,b] = address.split('.').map(Number);
+    return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
+        || (a === 100 && b >= 64 && b <= 127);
+}
+
 /** Native TLS validation, no redirects, no shared sockets, no automatic HTTP retries.
  * The addresses returned by this lookup are exactly the ones used for this connection. */
-export const httpsTransport: Transport = (input, signal) => new Promise<StorageReply>((resolve, reject) => {
+export const httpsTransport = (input: StorageRequest, signal: AbortSignal, uploadKind?: StorageKind) => new Promise<StorageReply>((resolve, reject) => {
     signal.throwIfAborted();
     checkAddress(input.url, input.url);
     const req = request(input.url, {
@@ -28,7 +51,8 @@ export const httpsTransport: Transport = (input, signal) => new Promise<StorageR
         maxHeaderSize: 32 * 1024,
         lookup(host, options, callback) {
             void lookup(host, {all: true}).then(addresses => {
-                if (signal.aborted || !addresses.length || addresses.some(a => !isPublicImageAddress(a.address))) {
+                const kind = input.method === 'DELETE' ? undefined : uploadKind;
+                if (signal.aborted || !addresses.length || addresses.some(a => !storageAddress(a.address, kind))) {
                     callback(new CloudError('UNSUPPORTED_TARGET'), '', 4);
                 } else if (options.all) callback(null, addresses);
                 else callback(null, addresses[0].address, addresses[0].family);

@@ -2,6 +2,109 @@
 
 All notable changes to this extension are documented in this file.
 
+## [3.2.169] - 2026-12-28
+
+### Fixed
+
+- Parallel chats now save large replies in chunks so long conversations can keep saving. Reopening the chat or paging through history preserves the original text without duplicating tool output.
+- Restarting the CLI in a parallel chat now works even if the latest save fails. The previous checkpoint stays intact, and new messages wait until saving works again.
+
+### Added
+
+- Remote Office diagnostics now distinguish image upload failures from transcript delivery and acknowledgement failures without logging image URLs or message content.
+
+## [3.2.168] - 2026-12-25
+
+### Added
+
+- Remote Office: **Manage binding → Bind current directory** can now take a folder back from ZoneCode on the same computer. It names the app and computer that manage the folder and asks before switching. Both chat areas move together; local chats, processes, task queues and credentials stay where they are.
+- If ZoneCode may still have unfinished tasks in the folder, they are listed by computer, area and state, and nothing is switched. Finish or stop them there and check again. **Force takeover** asks for your account password, pauses the folder for up to 10 minutes and needs a second confirmation of the listed risk. It never runs those tasks again. Closing the dialog lets ZoneCode continue at once.
+- When both apps have access to the same folders, confirming the same computer lists the folders to release first.
+
+### Changed
+
+- Refusals about who manages a folder now say what to do next, in all seven interface languages.
+- A lost reply is settled by looking up the original decision, never by sending it again.
+- Requires a service that supports directory ownership. With an older service, binding works as before.
+
+## [3.2.167] - 2026-12-24
+
+### Added
+
+- Remote Office: this extension now registers itself as its own app on your computer, so the service can tell it apart from ZoneCode on the same machine. It happens once, after your saved folders reconnect. No binding, task or sign-in changes.
+- **Sign in → Link a record of this computer** connects the record another app created here. Both apps keep their own credentials. The list no longer offers another app's record for recovery, because that would sign the other app out.
+- If another computer has registered the same folder path, binding asks whether it is this computer. Choosing **Not now** changes nothing.
+
+### Changed
+
+- A folder managed by another app is set aside on its own. Other folders in the same window stay connected.
+- Requires a service that supports app registration. With an older service, Remote Office works as before.
+
+## [3.2.166] - 2026-12-24
+
+### Fixed
+
+- Parallel chats using an Anthropic-protocol provider now forward the CLI's `anthropic-beta` header, matching the main chat. Requests no longer fail with `thinking.adaptive.display: Input should be 'summarized', 'omitted'` because the header was dropped.
+
+## [3.2.165] - 2026-12-24
+
+### Fixed
+
+- Parallel chats using an Anthropic-protocol provider no longer fail with `metadata.session_id: Extra inputs are not permitted`. The extension now keeps its internal session ID local instead of sending it upstream.
+
+## [3.2.164] - 2026-12-22
+
+### Fixed
+
+- Main and parallel chats now advance the queue when the CLI finishes the foreground turn, even if a command timed out and kept running in the background. A later background notification cannot finish the next task.
+- If the relay becomes busy just after a task is claimed, an untouched task keeps its place in the queue instead of failing. The extension never automatically resends an input that may have reached the CLI.
+
+### Added
+
+- Stalled tasks can now offer **Force continue** and **Force stop** together in the extension and supported Remote Office clients. Continue sends only “继续” to the original session, without repeating the prompt or attachments. Stop requires confirmation and respects a manually paused queue.
+
+## [3.2.163] - 2026-12-22
+
+### Fixed
+
+- Successful bindings can reconnect even if another chat has an outdated target. An explicit rebind now checks the controller’s current version before retrying a stale target.
+- Switching between the two official connection routes no longer makes an existing workspace look unbound or restarts its binding at version 1. Main and parallel chats keep their own targets, queued tasks and pending results.
+
+### Added
+
+- Use Remote Office → Manage binding → Switch route to change the connection for this workspace without unbinding it. The extension checks the destination before reconnecting. Tasks that need review stay paused until you act.
+
+## [3.2.162] - 2026-12-22
+
+### Changed
+
+- Successful tasks in main and parallel chats no longer trigger VS Code popups. Results still appear in the task queue and sync to remote clients. VS Code still notifies you when a task fails, stops or needs review.
+
+## [3.2.161] - 2026-12-22
+
+### Changed
+
+- When File Assistant is enabled, AI can select and upload one workspace file based on the conversation. You can reply with just a filename or a list number without repeating the upload request or typing the full path.
+- The extension checks the current session and the file selected by the tool instead of matching your message against fixed phrases. Workspace boundaries, sensitive-file checks and duplicate upload protection still apply.
+
+## [3.2.160] - 2026-12-22
+
+### Fixed
+
+- The extension no longer blocks connection tests or uploads of images and files when a configured HTTPS storage hostname resolves to a supported private address. This includes Tencent COS's same-region VPC gateway, Alibaba Cloud OSS, and private S3-compatible proxies.
+- Pasted screenshots can now upload through the COS VPC gateway. The extension still verifies the certificate against the configured hostname. Network restrictions for downloading images from pasted HTML, accessing cloud metadata, and running automatic cleanup are unchanged.
+
+## [3.2.159] - 2026-12-21
+
+### Fixed
+
+- File Assistant now recognizes local `vscode-userdata` storage in trusted desktop VS Code workspaces. Selecting a storage connection no longer fails with `SCOPE_CHANGED` just because VS Code uses this URI scheme.
+
+### Changed
+
+- Open File Assistant directly from the Remote Office panel next to Manage Binding. The original settings entry remains available.
+- When a compatible remote client requests a manual queue refresh, the extension reports the latest run status for the selected workspace and chat before returning the queue, even if the queue version has not changed. Refreshing does not restart or resubmit a task.
+
 ## [3.2.158] - 2026-12-20
 
 ### Added

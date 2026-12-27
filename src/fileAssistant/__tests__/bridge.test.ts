@@ -27,7 +27,7 @@ const {ChatCliConfigService}=require('../../chat/cli/cliConfig') as typeof impor
 const {CliProcess}=require('../../chat/cli/cliProcess') as typeof import('../../chat/cli/cliProcess');
 const {StreamJsonCliAdapter}=require('../../chat/cli/cliAdapter') as typeof import('../../chat/cli/cliAdapter');
 const {EditorRelay}=require('../../editorChat/relay') as typeof import('../../editorChat/relay');
-const args={file_path:'exports/report.txt'},text='Upload exports/report.txt';
+const args={file_path:'exports/report.txt'},text='第二份，发个链接给我吧';
 const permission=(id:string):ToolPermissionRequestEvent=>({type:'tool/permissionRequest',requestId:randomUUID(),
     toolUseId:id,toolName:FILE_TOOL,input:args,rawRequest:{}});
 function config():ChatCliConfig {
@@ -267,6 +267,20 @@ test('D05: native CLI in default permission mode, synthetic loopback model, no -
     assert.ok(counters.anchor && counters.listed && counters.ready && counters.asked===counters.allowed && counters.relay===1 && f.state.invocations===1,JSON.stringify(counters));
 });
 
+test('D05: ordinary turns and mismatched calls do not resolve a file service turn',async t=>{
+    const {runtime,channel,inputs,state,env}=fixture(t);
+    const id=randomUUID();
+    channel.finishTurn(true);
+    channel.begin(captureFileInput(runtime,'main','2'),randomUUID(),()=>true);
+    channel.observe(id,FILE_TOOL,args);
+    const invoke=channel.request(env[FILE_CAPABILITY_ENV])!;
+    const reply=await invoke({file_path:'different.txt'},new AbortController().signal);
+    assert.ok(reply.isError);assert.equal(inputs.length,0);assert.equal(state.invocations,0);
+    channel.finishTurn(true);
+    assert.ok((await invoke(args,new AbortController().signal)).isError);
+    assert.equal(inputs.length,0);
+});
+
 test('D06: never upload if the host cannot persist the real tool position',async t=>{
     const {runtime,channel,state,env}=fixture(t);
     runtime.persistFileAnchor=async()=>{throw Error('private checkpoint failed');};
@@ -287,7 +301,7 @@ test('D05: fresh queue revisions only; no restored, edited-away, detached editor
     await queue.pause();const {receipt}=await submit('first');
     await queue.edit('begin',receipt.itemId,1,'main');await queue.edit('save',receipt.itemId,2,'main','Do not upload');
     await queue.resume(queue.snapshot().queueVersion);const old=(await queue.claim())!;
-    assert.equal(queue.takeFileInput(old)?.text || undefined,undefined);await queue.write(old,()=>({}));await queue.finish(old,'succeeded');
+    assert.equal(queue.takeFileInput(old),undefined);await queue.write(old,()=>({}));await queue.finish(old,'succeeded');
     const {dispatch}=await submit('second');assert.ok(dispatch);
     assert.equal(queue.takeFileInput({...dispatch,revision:7}),undefined);
     assert.equal(queue.takeFileInput(dispatch)?.text,text);assert.equal(queue.takeFileInput(dispatch),undefined);

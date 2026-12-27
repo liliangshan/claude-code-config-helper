@@ -10,6 +10,9 @@ import { installVscodeStub } from '../../chat/__tests__/testUtils/vscodeStub';
 import type { QueueMessage, QueueView } from '../protocol';
 import { controlledCli } from './controlledCli';
 import { TaskReplies } from '../taskReplies';
+import { QueueLink, registerQueueAuthority } from '../link';
+import type { ChatQueue } from '../queue';
+import type { RemoteRuntime } from '../../remoteWorkspace/registry';
 const workspaceStub = installVscodeStub({values:{}});
 const runtime = require('../../runtime') as typeof import('../../runtime');
 const route = require('../../chatRuntime/routeState') as typeof import('../../chatRuntime/routeState');
@@ -21,6 +24,29 @@ const webview = require('../../chatRuntime/webviewMessages') as typeof import('.
 const main = require('../../remoteWorkspace/mainRuntime') as typeof import('../../remoteWorkspace/mainRuntime');
 const host = require('../mainHost') as typeof import('../mainHost');
 const { StreamJsonCliAdapter } = require('../../chat/cli/cliAdapter') as typeof import('../../chat/cli/cliAdapter');
+
+test('main and parallel queue successes sync without VS Code popups; other outcomes still notify',async t=>{
+    const win=require('vscode').window;
+    const {showInformationMessage,showWarningMessage}=win;
+    t.after(()=>Object.assign(win,{showInformationMessage,showWarningMessage}));
+    const info=t.mock.fn(),warnings=t.mock.fn(),flush=t.mock.fn();
+    win.showInformationMessage=info;win.showWarningMessage=warnings;
+    t.after(registerQueueAuthority({allowed:()=>true,confirm:async()=>{},flush}));
+    const queue={} as ChatQueue;
+    const event={itemId:'item',executionId:'run',occurredAt:Date.now()};
+    for (const conversationId of ['main','parallel']) {
+        const link=new QueueLink({data:{conversationId,cwd:'/fixture'}} as RemoteRuntime);
+        link.committed(queue,{...event,status:'succeeded'});
+    }
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    assert.equal(flush.mock.callCount(),2);
+    assert.equal(info.mock.callCount(),0);assert.equal(warnings.mock.callCount(),0);
+    const link=new QueueLink(main.mainRemoteRuntime);
+    for (const status of ['failed','unknown','cancelled'] as const) link.committed(queue,{...event,status});
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    assert.equal(flush.mock.callCount(),5);
+    assert.equal(info.mock.callCount(),1);assert.equal(warnings.mock.callCount(),2);
+});
 
 test('real CLI text provenance: progress and result survive mixed inline thinking, echoes and diagnostic fallback',t=>{
     const {adapter}=controlledCli(StreamJsonCliAdapter);
@@ -427,7 +453,7 @@ test('offline main: A, edited B with frozen attachments, and attachment-only C r
     assert.ok(visible.slice(prior.length+1,prior.length+3).every(row=>row.privateAttachmentPrompt && !JSON.stringify(row).includes('.attachments')));
     assert.equal(await readFile(join(dir,'selection.txt'),'utf8'),'changed source text');
     await verifyTimeline();
-    // Reproduce a still-written main task with no live composer token. Background CLI work prevents an idle stop.
+    // An active workflow can retain the written task between CLI turns, even with no live composer token.
     const registry=require('../../remoteWorkspace/registry') as typeof import('../../remoteWorkspace/registry');
     t.after(registry.registerQueueDirectoryOwner(r=>r===main.mainRemoteRuntime ? ctx.binding : undefined));
     const phone={...ctx,unified:true,forceAllowed:()=>true,desktopSecrets:async()=>[]};
@@ -442,7 +468,7 @@ test('offline main: A, edited B with frozen attachments, and attachment-only C r
     const read=async()=> (await host.receiveMainRemoteQueue({op:'read'},phone)).snapshot!;
     assert.equal((await read()).items[0].forceId,undefined);
     route.resetAllRouteBusy();
-    const background=t.mock.method(main,'mainQueueBackgroundBusy',()=>true);
+    const workflow=t.mock.method(service,'hasActiveWorkflow',()=>true);
     const stranded=await read(),first=stranded.items[0];
     assert.ok(!stranded.runId && !first.canStopItem && first.forceId);
     const request={op:'forceNext' as const,queueId,queueVersion:stranded.version,itemId:first.itemId,itemRevision:first.revision,forceId:first.forceId};
@@ -451,7 +477,7 @@ test('offline main: A, edited B with frozen attachments, and attachment-only C r
     await Promise.race([enteredStop,held.then(()=>assert.fail('missing process stop'))]);
     assert.equal(exits,1);assert.equal(writes.length,priorWrites);
     await assert.rejects(host.receiveMainRemoteQueue(request,phone));
-    background.mock.restore();unlock();await held;await until(()=>writes.length===priorWrites+1);
+    workflow.mock.restore();unlock();await held;await until(()=>writes.length===priorWrites+1);
     assert.deepEqual(writes.slice(-2),['first','second']);assert.equal(snapshot.paused,null);
     await assert.rejects(host.receiveMainRemoteQueue(request,phone));assert.equal(exits,1);
     await events.handleParsedCliEvent(result,'normal',healing.getRecoveryAdapterIdentity(adapter)!);await until(()=>!snapshot.items.length);

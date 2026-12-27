@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import { bindingScope, type RemoteChatArea } from './identity';
 import type { RemoteRuntime } from './registry';
+import type { PublishReason, TranscriptDiagnostics } from './transcriptDiagnostics';
 import type { FrameClass, SendResult } from './frameBudget';
 import type { SplitProjection, SplitRecord } from './splitTranscript';
 import type { FileDisplay } from '../fileAssistant/results';
@@ -37,6 +38,7 @@ interface PublisherHost {
     send(frame: object, kind: FrameClass): SendResult;
     refresh(scope: string): void;
     failure(code: string): void;
+    diagnostics?: TranscriptDiagnostics;
 }
 const ackMs = 8000;
 const interval = 1000;
@@ -96,35 +98,39 @@ export class SplitPublisher {
             || !lane.owner.current() || frame.computerId !== lane.owner.route.computerId || frame.target !== lane.owner.route.target
             || frame.targetVersion !== lane.owner.route.targetVersion) return false;
         lane.flight = undefined;
+        this.host.diagnostics?.reply(lane.owner.route, sent.seq, sent.version, frame.type !== 'records.saved', frame.code);
         if (frame.type === 'records.saved') {
             lane.committed = sent.digest; lane.failures = lane.retry = 0;
             if (sent.ids.length) void lane.owner.synced?.(sent.ids).catch(() => {
                 if (this.lanes.get(scope) !== lane || !lane.owner.current()) return;
-                this.backoff(lane, sent.final); this.schedule();
+                this.backoff(lane, sent.final, 'file_receipt', sent.seq); this.schedule();
             });
         } else if (['INVALID_RECORD','INVALID_IMAGE','SNAPSHOT_TOO_LARGE'].includes(frame.code || '')) {
-            this.disable(lane,'TRANSCRIPT_REJECTED');
+            this.disable(lane,'TRANSCRIPT_REJECTED','negative_ack',sent.seq);
         } else if (['RECEIVER_CONFLICT','STALE_TARGET','NOT_FOUND','FORBIDDEN'].includes(frame.code || '')) {
             this.remove(scope);
         } else {
-            this.backoff(lane,sent.final);
+            this.backoff(lane,sent.final,'negative_ack',sent.seq);
             if (frame.code === 'STALE_STATUS' || frame.code === 'STALE_SEQUENCE') this.host.refresh(scope);
         }
         this.schedule();
         return true;
     }
-    private disable(lane: Lane, code: string): void {
+    private disable(lane: Lane, code: 'TRANSCRIPT_TOO_LARGE' | 'TRANSCRIPT_INVALID' | 'TRANSCRIPT_REJECTED', reason: PublishReason, seq: number): void {
         const route = lane.owner.route, scope = bindingScope(route);
         this.lanes.delete(scope);
         this.disabled.set(scope,routeKey(route));
+        this.host.diagnostics?.failure(route,code,reason,seq);
         this.host.failure(code);
         this.host.refresh(scope); // withdraw on this route before attempting a legacy replacement
     }
-    private backoff(lane: Lane, final: boolean): void {
+    private backoff(lane: Lane, final: boolean, reason: PublishReason, seq?: number): void {
         // An ACK could have been lost after a successful write. Even a return to
         // the previous digest now requires an explicit new commit.
         lane.committed = undefined; lane.dirty = true; lane.final ||= final;
-        lane.retry = Date.now() + Math.min(60000, 1000 * 2 ** Math.min(6,lane.failures++));
+        const retryMs = Math.min(60000, 1000 * 2 ** Math.min(6,lane.failures++));
+        lane.retry = Date.now() + retryMs;
+        this.host.diagnostics?.failure(lane.owner.route,'TRANSCRIPT_RETRY',reason,seq,retryMs);
         this.host.failure('TRANSCRIPT_RETRY');
     }
 
@@ -160,8 +166,8 @@ export class SplitPublisher {
             for (const [scope,lane] of this.lanes) {
                 if (!lane.owner.current()) { this.lanes.delete(scope); continue; }
                 if (lane.flight && lane.flight.deadline <= now) {
-                    const {final} = lane.flight;
-                    lane.flight = undefined; this.backoff(lane, final);
+                    const {final,seq} = lane.flight;
+                    lane.flight = undefined; this.backoff(lane, final, 'ack_timeout', seq);
                 }
                 if (this.due(lane,now) <= now) due.push(lane);
             }
@@ -176,7 +182,7 @@ export class SplitPublisher {
                 if (owner.files) {
                     try { rows = await owner.files(); }
                     catch {
-                        if (this.lanes.get(scope) === lane && owner.current()) this.backoff(lane, lane.final);
+                        if (this.lanes.get(scope) === lane && owner.current()) this.backoff(lane, lane.final, 'file_read');
                         continue;
                     }
                     if (this.closed || this.lanes.get(scope) !== lane || owner !== lane.owner || !owner.current()) continue;
@@ -186,7 +192,7 @@ export class SplitPublisher {
             }
         } catch {
             if (!this.closed) for (const lane of this.lanes.values()) {
-                if (lane.dirty && !lane.flight && lane.retry <= Date.now()) this.backoff(lane,lane.final);
+                if (lane.dirty && !lane.flight && lane.retry <= Date.now()) this.backoff(lane,lane.final,'prepare');
             }
         } finally { this.active = false; this.schedule(); }
     }
@@ -196,9 +202,9 @@ export class SplitPublisher {
             ...(owner.fileGrant ? {fileResultV1:true,fileGrant:owner.fileGrant,epoch:this.epoch} : {})};
         let result: Projection;
         try { result = owner.project(secrets,envelope,rows); }
-        catch { this.backoff(lane,final); return; }
+        catch { this.backoff(lane,final,'projection',envelope.seq); return; }
         if ('error' in result) {
-            this.disable(lane,result.error === 'over_budget' ? 'TRANSCRIPT_TOO_LARGE' : 'TRANSCRIPT_INVALID');
+            this.disable(lane,result.error === 'over_budget' ? 'TRANSCRIPT_TOO_LARGE' : 'TRANSCRIPT_INVALID',result.error,envelope.seq);
             return;
         }
         const digest = createHash('sha256').update(JSON.stringify(result.snapshot)).digest('hex');
@@ -210,11 +216,11 @@ export class SplitPublisher {
         const version = result.snapshot.recordsVersion ?? 0;
         let delivery: ReturnType<typeof fileDelivery>;
         try { delivery = fileDelivery(rows,result.snapshot); }
-        catch { this.backoff(lane,final); return; }
+        catch { this.backoff(lane,final,'file_delivery',envelope.seq); return; }
         const overlay = delivery.links.length ? {...envelope,type:'records.fileLinks',recordsVersion:version,fileLinks:delivery.links} : undefined;
         if ((!owner.fileGrant && (!version || delivery.ids.length)) || (overlay && Buffer.byteLength(JSON.stringify(overlay)) > FRAME_BYTES)
             || (!version && Buffer.byteLength(JSON.stringify(result.snapshot.records)) > RECORD_BYTES)) {
-            this.disable(lane,'TRANSCRIPT_TOO_LARGE'); return;
+            this.disable(lane,'TRANSCRIPT_TOO_LARGE','delivery_size',envelope.seq); return;
         }
         lane.flight = {seq:envelope.seq, digest, deadline:Date.now()+ackMs, final, version, ids:delivery.ids};
         let outcome = this.host.send({...envelope,...result.snapshot},final?'final':'snapshot');
@@ -226,8 +232,8 @@ export class SplitPublisher {
         }
         if (outcome === 'sent') return;
         lane.flight = undefined;
-        if (outcome === 'oversize') this.disable(lane,'TRANSCRIPT_TOO_LARGE');
+        if (outcome === 'oversize') this.disable(lane,'TRANSCRIPT_TOO_LARGE','frame_size',envelope.seq);
         else if (outcome === 'limited') { lane.dirty = true; lane.final = final; }
-        else this.backoff(lane,final);
+        else this.backoff(lane,final,'transport',envelope.seq);
     }
 }

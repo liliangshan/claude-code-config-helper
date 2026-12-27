@@ -9,12 +9,28 @@ export interface Machine {
   credential: string;
   identityVersion: number;
 }
+/** Credential of this installed product on one registered computer. The machine credential cannot tell products apart. */
+export interface HostProof {
+  id: string;
+  credential: string;
+  version: number;
+  computerId: string;
+  identityVersion: number;
+}
 export interface Account {
   base: string;
   userId: string;
   token: string;
   expiresAt: number;
   computer: Machine;
+  /** Loaded from its own secret, never saved with the login. Absent on an older controller. */
+  host?: HostProof;
+}
+/** Present the product credential only together with the computer identity it was issued for. */
+function hostHeaders(account?: Partial<Account>): Record<string, string> {
+  const { host, computer } = account ?? {};
+  if (!host || !computer || host.computerId !== computer.id || host.identityVersion !== computer.identityVersion) return {};
+  return { "x-host-id": host.id, "x-host-credential": host.credential, "x-host-version": String(host.version) };
 }
 export interface SocketLike {
   readyState: number;
@@ -73,6 +89,7 @@ export function remoteRequest<T>(
     if (account?.computer) {
       headers["x-computer-credential"] = account.computer.credential;
       headers["x-computer-version"] = String(account.computer.identityVersion);
+      Object.assign(headers, hostHeaders(account));
     }
     const req = (url.protocol === "https:" ? https : http).request(
       url,
@@ -125,6 +142,7 @@ export function remoteSocket(account: Account): SocketLike {
       "x-computer-id": account.computer.id,
       "x-computer-credential": account.computer.credential,
       "x-computer-version": String(account.computer.identityVersion),
+      ...hostHeaders(account),
     },
     handshakeTimeout: 15000,
     maxPayload: 256 * 1024,

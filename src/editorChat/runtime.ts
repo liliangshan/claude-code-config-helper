@@ -117,9 +117,8 @@ export class EditorChatRuntime {
     private restarting = false;
     private continuationTimer?: NodeJS.Timeout;
     private readonly permissions = new Map<string, {input:unknown; viewId:string; adapter:StreamJsonCliAdapter; generation:number; target:string; unblock?:()=>void}>();
+    /** Lifecycle only: an active background process does not own the next stdin write. */
     private readonly background = new Set<string>();
-    /** Shells explicitly launched in the background, identified by their paired CLI launch receipts. */
-    private readonly detachedShells = new Set<string>();
     private turnFinished = false;
     private turnFailed = false;
     private flowPaused = true;
@@ -207,8 +206,7 @@ export class EditorChatRuntime {
     private queueReady(own:boolean,replaceWait=false):boolean {
         return !this.closed&&!this.cancelling&&!this.restarting&&!this.compacting&&!this.settlingQueue&&!isCliUpdateInProgress()
             && (own||(!this.busy&&!this.sendInProgress&&!this.initialization&&!this.starting))&&!this.remoteWaitingApproval()&&!this.relay.inFlight
-            && !this.wakeupQueue.length && (replaceWait || (!this.continuationTimer && !this.recovery.hasPendingRecovery())) && !this.remoteCommand
-            && [...this.background].every(id=>this.detachedShells.has(id));
+            && !this.wakeupQueue.length && (replaceWait || (!this.continuationTimer && !this.recovery.hasPendingRecovery())) && !this.remoteCommand;
     }
     /** Bind immutable identity, owned tools, activity observation and turn-scoped remote result provenance. */
     public constructor(public readonly data: EditorConversation, private readonly store: EditorConversationStore,
@@ -225,7 +223,7 @@ export class EditorChatRuntime {
             return storage?{root:storage.fsPath,id:{workspaceId:JSON.stringify([storage.toString(),this.data.cwd]),conversationId:this.data.conversationId,generation:this.data.queueGeneration??this.data.remoteTargetEpoch??'initial'}}:undefined;
         },idleOutcome:grant => {
             // An idle composer alone is not proof of completion or permission to kill a process.
-            if (this.queueTurn !== grant || !this.queueReady(false) || this.composerRunId || this.background.size) return undefined;
+            if (this.queueTurn !== grant || !this.queueReady(false) || this.composerRunId) return undefined;
             if (!this.turnFinished || (!this.flowPaused && this.service.hasActiveWorkflow() && !this.service.isWorkflowCompleted())) return 'unknown';
             return this.queueEvidence ?? 'unknown';
         },followUp:(id,grant)=>{
@@ -336,6 +334,7 @@ export class EditorChatRuntime {
                     throw error;
                 }
             } });
+        this.relay.inNotificationTurn = () => !!this.adapter?.inNotificationTurn;
         this.relay.onRequest = id => { if (this.recoveryIdentity) { this.requestIdentities.set(id, this.recoveryIdentity); this.recovery.onRelayRequestStarted(this.recoveryIdentity, id); } };
         this.relay.onOutcome = outcome => {
             if (outcome.retryable === false && outcome.context?.compactCommandTriggered) {
@@ -525,7 +524,15 @@ export class EditorChatRuntime {
             if (this.closed || generation !== this.generation) return;
             this.relay.abort(); this.httpTools.abort(); this.clearPermissionWaits();
             const exited=this.queueTurn;
-            if (this.busy) this.queueEvent(async () => {
+            // 前台已结束时仍可能有旧进程的后台卡片。进程确认退出后才中断，不猜测工具成功与否。
+            if (!this.busy) {
+                this.background.clear();
+                if (this.interruptTools(true)) this.queueEvent(async () => {
+                    if (!this.closed && generation===this.generation) await this.persist();
+                });
+                return;
+            }
+            this.queueEvent(async () => {
                 if (this.closed || generation !== this.generation) return;
                 this.busy = false; this.flowPaused = true; this.data.lastRunState = 'interrupted';
                 this.interruptTools();
@@ -600,14 +607,18 @@ export class EditorChatRuntime {
         return {base, configuredArgs, native, env};
     }
 
-    /** Stop the owned generation and HTTP requests; retain process ownership if termination fails. */
+    /** 停止当前代的进程和 HTTP 请求；只有确认退出后才释放上一轮后台卡片。 */
     private async stopProcess(): Promise<void> {
         this.compacting=false;this.generation++; this.relay.abort(); this.httpTools.abort(); this.clearPermissionWaits();
         this.adapter?.dispose(); this.adapter = undefined;
         const cli = this.cli;
         await cli?.stop();
-        if (this.cli === cli) this.cli = undefined;
-        this.background.clear(); this.detachedShells.clear(); // Never carry job ownership into a replacement CLI.
+        if (this.cli === cli) {
+            this.cli = undefined;
+            // 新一轮可能已先显示空的 pending 气泡，不能把它误标为已中断。
+            if (cli && !this.busy && !this.closed) this.interruptTools(true);
+        }
+        this.background.clear(); // Never carry job ownership into a replacement CLI.
         cli?.dispose(); this.applied = '';
     }
     /** Bind only once; saved request IDs are never replaced and legacy history cannot adopt new raw response IDs. */
@@ -815,7 +826,10 @@ export class EditorChatRuntime {
         return work;
     }
     /** Report only this conversation's sends, continuations and scheduled work for remote status. */
-    public remoteBusy(): boolean { return !this.closed && (this.isBusy() || this.wakeupQueue.length > 0 || !!this.continuationTimer || this.recovery.hasPendingRecovery()); }
+    public remoteTurnBusy(): boolean {
+        return !this.closed && (this.busy || this.remotePreparing() || !!this.initialization || this.wakeupQueue.length > 0 || !!this.continuationTimer || this.recovery.hasPendingRecovery());
+    }
+    public remoteBusy(): boolean { return this.remoteTurnBusy() || (!this.closed && this.isBusy()); }
     /** Mirror this independent chat's own composer state; sibling runtimes are not consulted. */
     public remoteRunID(): string { return this.closed || !this.busy ? '' : this.composerRunId }
     /** Report send preparation and process transitions before an actual generation token exists. */
@@ -838,6 +852,7 @@ export class EditorChatRuntime {
         const owner=this.recoveryIdentity;
         if (this.queueTurn!==grant || this.taskQueue.execution!==grant || !owner || !this.adapter || !this.cli?.isRunning()
             || this.closed || this.busy || this.remotePreparing() || this.settlingQueue || this.initialization || this.remoteCommand
+            || this.adapter.inNotificationTurn || this.background.size || this.relay.inFlight || this.relay.hasNotificationRequests
             || this.wakeupQueue.length || this.remoteWaitingApproval() || isCliUpdateInProgress()) return;
         return JSON.stringify([this.generation,owner.turnId,owner.generation,owner.cycle]);
     }
@@ -964,7 +979,7 @@ export class EditorChatRuntime {
             if (this.cli) bindImageSources(this.cli, attachments);
             const context=this.data.queueGeneration,session=this.data.cliSessionId;
             this.cli?.fileChannel?.begin(!resend && !continuation && !imageResult && fileInput?.runtime===this
-                && (!fileInput.text || fileInput.text===text) ? fileInput : undefined,remoteCommandId ?? userId,()=>
+                && fileInput.text===text ? fileInput : undefined,remoteCommandId ?? userId,()=>
                 current() && this.busy && this.replyTurn===turn && requestGeneration===this.generation && !this.cancelling
                 && this.hasLeftOwner() && this.data.queueGeneration===context && (!session || session===this.data.cliSessionId)
                 && (!grant || (this.taskQueue.execution===grant && this.queueTurn===grant)),grant);
@@ -1005,7 +1020,7 @@ export class EditorChatRuntime {
             const previousSessionId = this.data.cliSessionId;
             if (getImageService()) await imageScope(this.data.cwd, this.data.conversationId, event.sessionId, this.data.title).catch(() => {});
             if (!this.data.cliSessionId) this.relay.usageRegistry.bindInitialSession(this.data.conversationId, event.sessionId);
-            if (previousSessionId && previousSessionId !== event.sessionId) { this.background.clear(); this.detachedShells.clear();
+            if (previousSessionId && previousSessionId !== event.sessionId) { this.background.clear();
                 this.rememberQueueGeneration();this.data.queueGeneration=this.data.historyQueueGenerations?.[event.sessionId]??randomUUID();this.queueTurn=undefined;
                 if(getExtensionContext()?.storageUri)await this.taskQueue.receive({type:'queue/read'},this.panelInstanceId,()=>!this.closed);
             }
@@ -1022,9 +1037,6 @@ export class EditorChatRuntime {
                 notifyRemoteChange();
                 await this.persist();
             }
-        }
-        if (event.type === 'segments' && event.detachedShellIds && (!event.sessionId || !this.data.cliSessionId || event.sessionId === this.data.cliSessionId)) {
-            for (const id of event.detachedShellIds) this.detachedShells.add(id);
         }
         if (event.type === 'segments' && event.segments.length > 0 && this.assistant) {
             const currentSegments: ChatSegment[] = [];
@@ -1131,33 +1143,27 @@ export class EditorChatRuntime {
     private updateBackgroundTasks(event: Extract<ParsedCliEvent, { type: 'backgroundTasks/snapshot' | 'backgroundTasks/update' }>): void {
         if (event.sessionId && this.data.cliSessionId && event.sessionId !== this.data.cliSessionId) return;
         if (event.type === 'backgroundTasks/snapshot') {
-            const next = new Set(event.tasks.map(task => task.taskId));
-            for (const id of this.detachedShells) if (!next.has(id)) this.detachedShells.delete(id);
             this.background.clear();
-            for (const id of next) this.background.add(id);
+            for (const task of event.tasks) this.background.add(task.taskId);
             return;
         }
         const { status, end_time: endTime } = event.patch;
         if (['completed', 'failed', 'cancelled', 'canceled', 'killed'].includes(status ?? '')
             || (typeof endTime === 'number' && Number.isFinite(endTime))) {
             this.background.delete(event.taskId);
-            this.detachedShells.delete(event.taskId);
         } else if (['running', 'pending', 'queued'].includes(status ?? '')) {
             this.background.add(event.taskId);
         }
     }
     /**
      * Complete the visible turn without revoking the still-running CLI's private relay capability.
-     * Local chat may continue after a confirmed detached shell launch; that job remains tracked for lifecycle guards.
+     * A foreground result releases stdin even if a command timed out into the background.
      * Late CLI side requests remain authorized until cancellation, restart, process exit or host shutdown.
      * @returns Completion after owned work settles and the finished state is persisted.
      */
     private async finishTurn(): Promise<void> {
         if (!this.busy || !this.turnFinished || this.relay.inFlight || this.remoteWaitingApproval()) {this.taskQueue?.wake();return;}
-        // A launch receipt confirms that Bash handed back control, not that its process exited.
-        // Keep the process tracked for shutdown/restart guards, but do not wait for its lifetime to accept another prompt.
-        if (this.background.size && ((this.remoteCommand && !this.remoteOutcome) || this.service.hasActiveWorkflow())) return;
-        for (const id of this.background) if (!this.detachedShells.has(id)) return;
+        // Only the foreground result, approvals and its own HTTP drain govern settlement.
         // Only settle a paused workflow after the owning CLI result. The physical turn can
         // succeed while the logical task failed to advance; never release its successors.
         const cliFailed = this.turnFailed;
@@ -1210,27 +1216,28 @@ export class EditorChatRuntime {
             }
         }
         if (wakeup) { if (this.closed) wakeup.discard(); else await wakeup.run(); }
-        }finally{this.settlingQueue=false;this.taskQueue?.wake();}
+        }finally{this.settlingQueue=false;this.taskQueue?.refreshActions();this.taskQueue?.wake();}
     }
     /** Settle claimed but not yet submitted rounds without marking them written or replaying their prompts. */
     private discardQueuedWakeups(): void {
         for (const pending of this.wakeupQueue.splice(0)) pending.discard();
     }
-    /** Invalidate admitted sends immediately. Only a confirmed live stop with saved history releases successors. */
-    public cancel(reportCancellation = false, history?: {leaving:boolean}, stranded?:Dispatch): Promise<void> {
+    /** 取消在途发送；只有明确的本地重启可在重新确认所有权后容忍历史写入失败。 */
+    public cancel(reportCancellation = false, history?: {leaving:boolean} | 'restart', stranded?:Dispatch): Promise<void> {
         if (stranded && (!reportCancellation || history || !this.forceTarget(stranded))) return Promise.reject(Error('STALE_TARGET'));
         if (this.cancelling) return this.cancelling;
         const live = reportCancellation && (!!this.remoteRunID() || !!stranded);
         const stopped = this.queueTurn, predecessor = this.legacyTurn;
         // Restarts, history changes and pre-write aborts do not imply a confirmed live cancellation.
-        const queueStop = live ? undefined : history ? this.taskQueue?.holdForSwitch(history.leaving) : this.taskQueue?.stop();
+        const switching = history && history !== 'restart' ? history : undefined;
+        const queueStop = live ? undefined : switching ? this.taskQueue?.holdForSwitch(switching.leaving) : this.taskQueue?.stop();
         void queueStop?.catch(()=>{});
         this.discardQueuedWakeups();
         this.sendEpoch++;
         const target = this.remoteTarget();
         // A validated history switch must durably protect unfinished work before discarding its CLI.
-        const cancel = history ? Promise.resolve(queueStop).then(() => this.cancelOwned(reportCancellation))
-            : this.cancelOwned(reportCancellation);
+        const cancel = switching ? Promise.resolve(queueStop).then(() => this.cancelOwned(reportCancellation))
+            : this.cancelOwned(reportCancellation,history==='restart');
         const operation = cancel.then(async saved => {
             await queueStop;
             const same = !this.closed && this.remoteTarget() === target;
@@ -1249,20 +1256,22 @@ export class EditorChatRuntime {
         this.cancelling = operation;
         return operation;
     }
-    /** Close only unfinished cards when the owning process really exits. No synthetic task completion. */
-    private interruptTools(): void {
-        // Tool results may target an earlier bubble. Only pending/running owners are kept mutable by the store.
+    /** 仅在所属进程退出后清理未完成的卡片；空闲换代时跳过尚未发送的新气泡。 */
+    private interruptTools(backgroundOnly = false): boolean {
+        let changed = false;
         for (const message of this.data.messages) {
+            if (backgroundOnly && message.pending) continue;
             if (!message.pending && !message.segments.length) continue;
             const interrupted = message.segments.filter(segment => segment.tool?.status === 'running' || segment.tool?.status === 'pending');
             if (!message.pending && !interrupted.length) continue;
-            interruptHistory([message]);
+            interruptHistory([message]); changed = true;
             this.post({type:'message/patch',id:message.id,segments:interrupted,pending:false,append:true});
         }
-        notifyTranscriptChange(this, 'final');
+        if (changed || !backgroundOnly) notifyTranscriptChange(this, 'final');
+        return changed;
     }
-    /** Return whether the history checkpoint succeeded, separately from confirmed process termination. */
-    private async cancelOwned(reportCancellation: boolean): Promise<boolean> {
+    /** 必须先确认原进程退出。重启期间的进度只在最后统一保存，不能把写盘失败当作停止失败。 */
+    private async cancelOwned(reportCancellation: boolean, restarting = false): Promise<boolean> {
         this.recovery.cancelRecovery('editor cancel');
         this.flowPaused = true; if (this.continuationTimer) clearTimeout(this.continuationTimer); this.continuationTimer = undefined;
         this.continuation.cancel('editor cancel'); await this.stopProcess(); this.busy = false; this.background.clear();
@@ -1276,17 +1285,22 @@ export class EditorChatRuntime {
         // A confirmed process stop is authoritative even when the separate history file is full.
         try { await this.persist(); return true; }
         catch (error) {
+            if (restarting) {
+                // 只放行写盘失败；若锁或最后一次已知检查点被替换，仍禁止启动新进程。
+                await this.store.verifyRestartOwner();
+                return false;
+            }
             if (!reportCancellation) throw error;
             this.post({type:'toast',level:'error',text:'当前任务已停止，但聊天记录未能保存，请检查磁盘空间。'});
             return false;
         }
     }
-    /** 在本会话保存重启过程记录，不提交用户消息、不覆盖已有 assistant 回复。 */
-    private async appendRestartNotice(text: string): Promise<void> {
+    /** 在内存和界面同步展示真实进度；重启结束后统一保存，不让第一条进度阻塞停止操作。 */
+    private appendRestartNotice(text: string): void {
         if (this.closed) return;
         const message: ChatMessage = { id: randomUUID(), role: 'assistant', createdAt: Date.now(), route: 'normal',
             modelLabel: this.data.settings.normalModel, pending: false, segments: [{ kind: 'markdown', text: `> ${text}\n` }] };
-        this.data.messages.push(message); await this.persist();
+        this.data.messages.push(message);
         this.post({ type: 'message/append', message });
     }
     /** 重启本实例 CLI 与私有中转，逐阶段显示真实进度，保留身份且不重放中断任务。 */
@@ -1303,24 +1317,28 @@ export class EditorChatRuntime {
         const text = labels[this.manager.getResolvedUiLanguage()] || labels.en;
         this.restarting = true;
         try {
-            await this.appendRestartNotice(text[0]);
+            this.appendRestartNotice(text[0]);
             this.discardQueuedWakeups();
-            await this.cancel();
+            await this.cancel(false,'restart');
             if (this.closed) return;
-            await this.appendRestartNotice(text[1]);
+            this.appendRestartNotice(text[1]);
             await this.relay.restart(async () => {
                 if (this.closed) throw new Error('Editor closed');
-                await this.appendRestartNotice(text[2]);
+                this.appendRestartNotice(text[2]);
             });
             if (this.closed) { this.relay.dispose(); return; }
-            await this.appendRestartNotice(`${text[3]}: ${new URL(this.relay.url).origin}`);
-            await this.appendRestartNotice(text[4]);
+            this.appendRestartNotice(`${text[3]}: ${new URL(this.relay.url).origin}`);
+            this.appendRestartNotice(text[4]);
             await this.ensureCli();
-            if (!this.closed) await this.appendRestartNotice(text[5]);
+            this.appendRestartNotice(text[5]);
         } catch (error) {
-            if (!this.closed) await this.appendRestartNotice(`${text[6]}: ${String(error)}`);
+            this.appendRestartNotice(`${text[6]}: ${String(error)}`);
             throw error;
-        } finally { this.restarting = false; }
+        } finally {
+            // 单独报告检查点错误，不覆盖真实的停止/启动错误，也不重新派发任务。
+            if (!this.closed) await this.persist().catch(error => this.post({type:'toast',level:'error',text:String(error)}));
+            this.restarting = false;
+        }
     }
     /**
      * Refresh image MCP schemas only when this running conversation is idle; accepted image tasks stay in the host.
@@ -1337,7 +1355,7 @@ export class EditorChatRuntime {
         finally { this.restarting = false; }
     }
     /** Report whether switching this host to another conversation would interrupt active work. */
-    public isBusy(): boolean { return this.busy || this.sendInProgress || !!this.cancelling || !!this.initialization || this.background.size > 0 || !!this.starting || this.restarting; }
+    public isBusy(): boolean { return this.busy || this.remotePreparing() || !!this.initialization || this.background.size > 0 || !!this.adapter?.inNotificationTurn || !!this.relay.hasNotificationRequests; }
 
     /** Defer result delivery until the entire owned CLI turn, recovery and compaction have settled. */
     private imageDeliveryBusy(ownSend = false): boolean {
@@ -1399,7 +1417,7 @@ export class EditorChatRuntime {
         if(m.type?.startsWith('queue/')){
             const presentation=this.presentations.get(view),epoch=this.viewEpochs.get(view);
             if(!presentation || view==='*')return;
-            if(m.type==='queue/continueItem' && (!epoch || m.viewGeneration!==epoch))return;
+            if(['queue/continueItem','queue/forceContinue','queue/forceNext'].includes(m.type) && (!epoch || m.viewGeneration!==epoch))return;
             if((m.type==='queue/submissionStatus' || m.type==='queue/submit') && (m.viewGeneration!==undefined || m.receiptKey!==undefined)
                 && m.viewGeneration!==epoch)return;
             await this.taskQueue.receive(m as QueueRequest,view,()=>!this.closed && this.presentations.get(view)===presentation && epoch===this.viewEpochs.get(view));

@@ -39,12 +39,27 @@ export interface JournalEntry {
 export class CommandJournal {
   private entries: Record<string, JournalEntry> = {};
   private operations: Promise<unknown> = Promise.resolve();
-  /** Bind an account/computer-scoped file outside every workspace repository. */
-  constructor(private readonly file: string) {}
-  /** Load only structurally valid records; corrupt evidence fails closed instead of erasing it. */
+  /** Legacy paths are host-derived for the same workspace, user and computer only. */
+  constructor(private readonly file: string, private readonly legacyFiles: readonly string[] = []) {}
+  /** Once the shared journal exists it is authoritative, including after pruning. */
   async load(): Promise<void> {
+    const current=await this.read(this.file);
+    if (current) { this.entries=current;return; }
+    for (const file of this.legacyFiles) {
+      const prior=await this.read(file);
+      if (!prior) continue;
+      for (const [id,row] of Object.entries(prior)) {
+        const old=this.entries[id];
+        if (old && (old.hash!==row.hash || old.path!==row.path || old.target!==row.target || old.targetVersion!==row.targetVersion)) {
+          throw Error('REMOTE_JOURNAL_INVALID');
+        }
+        if (!old || old.seq<row.seq || (old.seq===row.seq && row.acked)) this.entries[id]=row;
+      }
+    }
+  }
+  private async read(file:string): Promise<Record<string,JournalEntry>|undefined> {
     try {
-      const parsed = JSON.parse(await fs.readFile(this.file, "utf8"));
+      const parsed = JSON.parse(await fs.readFile(file, "utf8"));
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
         throw new Error("REMOTE_JOURNAL_INVALID");
       for (const value of Object.values(parsed) as JournalEntry[]) {
@@ -61,26 +76,28 @@ export class CommandJournal {
           value.seq += 1;
         }
       }
-      this.entries = Object.fromEntries(Object.entries(parsed as Record<string,JournalEntry>).map(([id,value])=>[id,protectReceipt(value)]));
+      return Object.fromEntries(Object.entries(parsed as Record<string,JournalEntry>).map(([id,value])=>[id,protectReceipt(value)]));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      return undefined;
     }
+  }
+  private claimFile(file:string,id:string):string {
+    return path.join(path.dirname(path.dirname(file)), 'claims', id+'.json');
   }
   /** Claim one command across hosts before persisting its receipt; a stale claim is unknown, never an invitation to retry. */
   async claim(entry: JournalEntry): Promise<boolean> {
     if (!/^[a-zA-Z0-9-]{8,128}$/.test(entry.id))
       throw new Error("REMOTE_COMMAND_ID_INVALID");
-    const directory = path.join(
-      path.dirname(path.dirname(this.file)),
-      "claims",
-    );
-    await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+    // A v1 host may have claimed the command and crashed before writing its receipt.
+    for (const prior of this.legacyFiles) {
+      try { await fs.lstat(this.claimFile(prior,entry.id)); return false; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code!=='ENOENT') throw error; }
+    }
+    const claim=this.claimFile(this.file,entry.id);
+    await fs.mkdir(path.dirname(claim), { recursive: true, mode: 0o700 });
     try {
-      const file = await fs.open(
-        path.join(directory, entry.id + ".json"),
-        "wx",
-        0o600,
-      );
+      const file = await fs.open(claim, 'wx', 0o600);
       try {
         await file.writeFile(
           JSON.stringify({

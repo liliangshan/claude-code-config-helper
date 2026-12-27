@@ -336,6 +336,42 @@ test('D02: a temporary credential can expire mid-test or disappear before a lazy
     vault.clear();await assert.rejects(scope.credentials(),{code:'SECRET_UNAVAILABLE'});
 });
 
+test('trusted desktop user-data storage can select, probe, enable and disable the file assistant',async t=>{
+    const {home,secrets,a,env,save,revision}=await fixture(t);
+    const id=await save();
+    const {configureCloudStorage,fileAssistantAuthorization,shutdownCloudStorage}=require('../entry') as typeof import('../entry');
+    const vs=require('vscode');
+    const uri={fsPath:home,scheme:'vscode-userdata',authority:''};
+    const context={globalStorageUri:uri,secrets,subscriptions:[]} as unknown as ExtensionContext;
+    vscodeStub.workspaceFolderFsPath=a;vs.workspace.isTrusted=true;
+    t.after(async()=>{
+        await shutdownCloudStorage();vscodeStub.workspaceFolderFsPath=undefined;delete vscodeStub.uiKind;
+        delete vs.workspace.isTrusted;delete vs.env.remoteName;delete vs.workspace.workspaceFile;
+    });
+    configureCloudStorage(context,{} as import('../../configManager').ConfigManager);
+    const auth=fileAssistantAuthorization()!;
+    assert.equal((await auth.fileAssistantSnapshot()).defaultId,id);
+    await auth.selectFileTarget(await revision(),id,alive);
+    assert.equal(env.reads,0);
+    const bucket=new OfflineBucket('aws-s3');
+    await auth.probeFileTarget(await revision(),id,alive,new AbortController().signal,['txt'],{transport:bucket.transport});
+    assert.equal((await auth.fileAssistantSnapshot()).enabled,false);
+    await auth.setFileAssistant(await revision(),true,alive,accept);
+    const grant=await auth.captureFileGrant(a,alive);assert.ok(grant);
+    const reads=env.reads;
+    for(const block of [()=>{vs.workspace.isTrusted=false;},()=>{vscodeStub.uiKind=vs.UIKind.Web;},
+        ()=>{uri.authority='other';},()=>{vs.env.remoteName='ssh-remote';},()=>{vs.workspace.workspaceFile={scheme:'untitled'};}]) {
+        block();
+        assert.equal(await auth.captureFileGrant(a,alive),undefined);
+        await assert.rejects(auth.testFileTarget(await revision(),id,alive,signed),{code:'SCOPE_CHANGED'});
+        await assert.rejects(grant.credentials(),{code:'SCOPE_CHANGED'});
+        assert.equal(env.reads,reads);
+        vs.workspace.isTrusted=true;delete vscodeStub.uiKind;uri.authority='';delete vs.env.remoteName;delete vs.workspace.workspaceFile;
+    }
+    await auth.setFileAssistant(await revision(),false,alive);
+    assert.equal(await auth.captureFileGrant(a,alive),undefined);
+});
+
 test('D02: extension host lifecycle shares a single catalog and rejects stale, virtual or untitled hosts',async t=>{
     const {home,secrets,a,env,enable,revision}=await fixture(t);
     const {id}=await enable();

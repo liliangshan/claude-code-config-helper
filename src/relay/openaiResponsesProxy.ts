@@ -104,7 +104,7 @@ export class OpenAIResponsesProxyAdapter implements UpstreamAdapter {
         let injectedBodyText: string;
         try {
             injectedBodyText = !ctx.compactCommandTriggered && requiresNativeWebSearch(parsedBody) ? rewrittenBody : injectLlsTaskRequestBody(
-                rewrittenBody, this.taskDeps, { createTriggered: ctx.llsTaskCreateTriggered, compactCommandTriggered: ctx.compactCommandTriggered, modelName: modelId }
+                rewrittenBody, this.taskDeps, { notificationTurn: ctx.notificationTurn, createTriggered: ctx.llsTaskCreateTriggered, compactCommandTriggered: ctx.compactCommandTriggered, modelName: modelId }
             ).bodyText;
         } catch (error) {
             if (!(error instanceof InvalidMessagesRequest)) throw error;
@@ -334,7 +334,7 @@ export class OpenAIResponsesProxyAdapter implements UpstreamAdapter {
             const converted = convertResponsesJsonToAnthropic(parsed, reasoningMode, requiresNativeWebSearch(ctx.parsedBody));
             const anthropicBody = JSON.stringify(converted.body);
             const incomplete = parsed !== null && typeof parsed === 'object' && 'status' in parsed && parsed.status === 'incomplete';
-            const intercepted = this.taskDeps && !ctx.compactCommandTriggered && !incomplete && !requiresNativeWebSearch(ctx.parsedBody)
+            const intercepted = this.taskDeps && !ctx.compactCommandTriggered && !ctx.notificationTurn && !incomplete && !requiresNativeWebSearch(ctx.parsedBody)
                 ? interceptAnthropicResponse(anthropicBody, 'application/json', this.toInterceptorDeps())
                 : { body: anthropicBody };
             // 在 Anthropic 转换完成后立即抽取 usage 并上报给 Chat UI。
@@ -433,9 +433,9 @@ export class OpenAIResponsesProxyAdapter implements UpstreamAdapter {
         const converter = new OpenAIResponsesToAnthropicStreamConverter(() => {
             diagnosticCount++;
             Logger.warn(`[tool-json] 上游工具参数异常，requestId=${ctx.usageContext?.requestId ?? 'unavailable'}`);
-        }, reasoningMode, requiresNativeWebSearch(ctx.parsedBody), !ctx.compactCommandTriggered && this.taskDeps
+        }, reasoningMode, requiresNativeWebSearch(ctx.parsedBody), !ctx.compactCommandTriggered && !ctx.notificationTurn && this.taskDeps
             ? name => isWorkflowToolName(name) || (!!this.fileOpenObserver && isFileOpenToolName(name)) : undefined, usageReporter.observeOpenAIUsage('responses'));
-        const interceptor = !ctx.compactCommandTriggered && this.taskDeps && !requiresNativeWebSearch(ctx.parsedBody) ? new LlsTaskStreamingInterceptor(this.toInterceptorDeps()) : undefined;
+        const interceptor = !ctx.compactCommandTriggered && !ctx.notificationTurn && this.taskDeps && !requiresNativeWebSearch(ctx.parsedBody) ? new LlsTaskStreamingInterceptor(this.toInterceptorDeps()) : undefined;
         const chunks: string[] = [];
         let upstreamBytes=0;
         const decoder = new StringDecoder('utf8');

@@ -334,6 +334,54 @@ test('R03 main history switch admission and settlement',{timeout:40000},async t=
         await finish();await wait(()=>snapshot.items[0]?.itemId===view.items[1].itemId && snapshot.items[0]?.state==='running');
         await finish();await idle();
     });
+    await t.test('Main: an auto-backgrounded command cannot retain the writer after the CLI result',async()=>{
+        const sid=await fresh(),n=cli.inputs.length;
+        const main=require('../../remoteWorkspace/mainRuntime') as typeof import('../../remoteWorkspace/mainRuntime');
+        const feed=async(record:object)=>{
+            for(const event of cli.adapter.parseOutput({source:'stdout',text:JSON.stringify({...record,session_id:sid})+'\n',receivedAt:Date.now()}))
+                await events.handleParsedCliEvent(event,'normal',healing.getRecoveryAdapterIdentity(cli.adapter));
+        };
+        await submit();await submit();
+        await feed({type:'system',subtype:'background_tasks_changed',tasks:[{task_id:'shell',task_type:'local_bash',description:'fixture'}]});
+        await feed({type:'tool_use',name:'Bash',id:'launch',input:{timeout:1200,run_in_background:false}});
+        await feed({type:'user',tool_use_result:{backgroundTaskId:'shell'},message:{content:[{type:'tool_result',tool_use_id:'launch',content:'timeout'}]}});
+        assert.equal(cli.inputs.length,n+1);await finish();
+        await wait(()=>cli.inputs.length===n+2 && snapshot.items[0]?.state==='running');
+        assert.equal(snapshot.batch?.rows[0].state,'succeeded');assert.equal(snapshot.paused,null);
+        await finish();await idle();assert.equal(main.mainHasBackgroundTasks(),true);
+        await submit();assert.equal(cli.inputs.length,n+3);await finish();await idle();
+        await feed({type:'system',subtype:'task_notification',task_id:'shell',status:'completed'});
+        assert.equal(main.mainHasBackgroundTasks(),false);
+    });
+    await t.test('A relay arrival after claim leaves the untouched main request queued, not failed',async sub=>{
+        await fresh();const q=await queue.boundMainQueue(),n=cli.inputs.length;
+        await submit();await submit();
+        const claim=q.claim.bind(q);
+        let claimed=false;
+        const capture=sub.mock.method(q,'claim',async()=>{
+            const next=await claim();
+            if (next) { claimed=true;route.setRelayRouteBusy('normal',true,'late-relay'); }
+            return next;
+        });
+        await finish();await wait(()=>claimed && !mainLease() && snapshot.items.length===1 && snapshot.items[0].state==='waiting');
+        assert.equal(snapshot.paused,null);assert.equal(cli.inputs.length,n+1);
+        capture.mock.restore();route.setRelayRouteBusy('normal',false,'late-relay');
+        await wait(()=>cli.inputs.length===n+2 && snapshot.items[0]?.state==='running');await finish();await idle();
+        assert.equal(cli.inputs.length,n+2);
+    });
+    await t.test('Desktop continues only the original idle main attempt, never its successor',async()=>{
+        await fresh();await submit();await submit();const n=cli.inputs.length;
+        const prior=healing.getRecoveryAdapterIdentity(cli.adapter)!;
+        route.resetAllRouteBusy();await wait(()=>!!snapshot.recovery?.continueId);
+        const {queueId,version,recovery}=snapshot;
+        const intent={type:'queue/forceContinue' as const,queueId,version,viewGeneration:host.mainHistoryGeneration,
+            itemId:recovery!.itemId,revision:recovery!.revision,attemptId:recovery!.continueId!};
+        await handle({...intent,attemptId:'bad'});assert.equal(cli.inputs.length,n);
+        await handle(intent);await handle(intent);await finish(prior);
+        assert.deepEqual(cli.inputs.slice(n),[{prompt:'继续',files:[]}]);
+        await finish();await wait(()=>cli.inputs.length===n+2 && snapshot.items[0]?.state==='running');
+        assert.deepEqual(cli.writes.slice(n),['继续','sample']);await finish();await idle();
+    });
     await t.test('Phone takes over an idle main workflow without stop, review or successor dispatch',{timeout:9000},async sub=>{
         const registry=require('../../remoteWorkspace/registry') as typeof import('../../remoteWorkspace/registry');
         const binding='b'.repeat(64);

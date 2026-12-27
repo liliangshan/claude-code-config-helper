@@ -1075,7 +1075,7 @@
     function post(message) {
         if ((message.type?.startsWith('queue/') || message.type === 'user/cancel') && mainHistory?.active) {
             message = {...message, viewGeneration:mainHistory.generation};
-        } else if (message.type === 'queue/continueItem') {
+        } else if (message.type === 'queue/continueItem' || message.type === 'queue/forceContinue' || message.type === 'queue/forceNext') {
             message = {...message, viewGeneration:independentGeneration};
         }
         vscode.postMessage(message);

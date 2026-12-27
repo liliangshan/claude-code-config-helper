@@ -145,7 +145,7 @@ export class ChatQueue {
         const entry=this.fileInputs.get(grant.itemId);
         if (!entry || !this.ownsClaim(grant) || grant.continuationId) return;
         this.fileInputs.delete(grant.itemId);
-        return entry.revision===grant.revision && (!entry.input.text || entry.input.text===grant.text) ? entry.input : undefined;
+        return entry.revision===grant.revision && entry.input.text===grant.text ? entry.input : undefined;
     }
     private serial: Promise<void> = Promise.resolve();
     private closing?: Promise<void>;
@@ -375,7 +375,8 @@ export class ChatQueue {
                     try {
                         // Only written turns own answers. Preparation failures may still
                         // have a history entry with no final result or detail reference.
-                        const answers = row?.execution?.stage === 'written' ? history.answers.finish(event.status) : {result:''};
+                        const answers = row?.execution?.stage !== 'written' ? {result:''}
+                            : result.handoff && event.status==='cancelled' ? history.answers.previewStop() : history.answers.finish(event.status);
                         if (event.status === 'failed' && answers.result) {
                             const receipt = next.pendingResults?.at(-1);
                             if (receipt?.executionId === event.executionId && receipt.status === 'failed') {
@@ -698,6 +699,20 @@ export class ChatQueue {
         return written;
     }
 
+    /** A relay may open between claiming a waiting head and starting its preparation. Release only
+     * a provably untouched grant. Preserve the revision, input capability and FIFO order for re-claim. */
+    public deferUnstarted(ref:Dispatch):Promise<boolean> {
+        return this.change(s=>{
+            const item=active(s,ref);
+            if (!item || item.itemId!==ref.itemId || item.revision!==ref.revision || item.state!=='dispatching'
+                || item.execution?.stage!=='claimed' || item.execution.continuationId || this.invoked===ref.executionId
+                || item.directOnly || item.historyManifest || this.closing || !this.gate.isCurrent() || this.remoteBlocked(item))
+                return {changed:false,value:false};
+            item.state='waiting';delete item.execution;s.activeItemId=null;
+            return {changed:true,value:true};
+        });
+    }
+
     /** Mark a failed preparation without losing the submitted text or making it eligible for replay. */
     public refuse(ref: Binding): Promise<boolean> {
         return this.change(s => {
@@ -906,16 +921,16 @@ export class ChatQueue {
     public followUpAttempt(item:QueueItem):string|undefined {return this.followUpSlot(item)?.attempt;}
 
     /** Replace only the exact idle wait. The original item blocks all successors throughout the handoff. */
-    public continueRemote(itemId:string,revision:number,version:number,binding:string,attempt:string,current:()=>boolean,runId:()=>string|undefined):Promise<Dispatch> {
+    public continueAttempt(itemId:string,revision:number,version:number,binding:string|undefined,attempt:string,current:()=>boolean,runId:()=>string|undefined):Promise<Dispatch> {
         return this.change(s=>{
             if (!current() || runId() || s.queueVersion!==version) throw Error('STALE_TARGET');
             const item=s.items.find(i=>i.itemId===itemId);
-            if (!item || item.revision!==revision || !this.manageable(item,binding)) throw Error('QUEUE_CONFLICT');
+            if (!item || item.revision!==revision || (binding!==undefined && !this.manageable(item,binding))) throw Error('QUEUE_CONFLICT');
             const original=this.state.items[item.sequence-1];
-            if (this.followUpAttempt(original)!==attempt) throw Error('STALE_TARGET');
+            if (!attempt || this.followUpAttempt(original)!==attempt) throw Error('STALE_TARGET');
             const claim=this.reserveFollowUp(s,item,current);
             // Permission for the failed task does not grant permission to release a private successor.
-            if (original.state==='failed' && !this.controls(this.state,binding)) claim.continuation!.pauseAfterWrite=true;
+            if (binding!==undefined && original.state==='failed' && !this.controls(this.state,binding)) claim.continuation!.pauseAfterWrite=true;
             claim.handoff=()=>{
                 if (!current() || runId()) return false;
                 const slot=this.followUpSlot(original);
@@ -924,6 +939,24 @@ export class ChatQueue {
                 return true;
             };
             return claim;
+        });
+    }
+
+    /** End just the waiting task. No signal is sent to a CLI that may still own other background jobs. */
+    public stopWait(row:QueueItem,attempt:string,current:()=>boolean):Promise<void> {
+        return this.change(s=>{
+            const item=s.items.find(i=>i.itemId===s.activeItemId && i.itemId===row.itemId);
+            if (!current() || !item || item.state!=='running' || item.revision!==row.revision || !attempt
+                || item.execution?.id!==row.execution?.id || item.execution?.continuationId!==row.execution?.continuationId
+                || this.followUpAttempt(item)!==attempt) throw Error('STALE_TARGET');
+            const settled=this.settle(s,item,'stopped',false);
+            return {...settled,value:undefined,handoff:()=>{
+                if (!current()) return false;
+                const slot=this.followUpSlot(row);
+                if (slot?.attempt!==attempt) return false;
+                slot.release();
+                return true;
+            }};
         });
     }
 
@@ -996,16 +1029,17 @@ export class ChatQueue {
     }
 
     /** End only the failed attempt the viewer selected. Preserve its receipt and any unrelated hold. */
-    public async endFailedRetry(itemId:string, revision:number, version:number, binding:string, current:()=>boolean):Promise<void> {
-        if (current() && this.state.pausedReason==='failed' && this.controls(this.state,binding)) await this.confirmHead(version);
+    public async endFailedRetry(itemId:string, revision:number, version:number, binding:string|undefined, current:()=>boolean):Promise<void> {
+        const controls=(s:QueueSnapshot)=>binding===undefined || this.controls(s,binding);
+        if (current() && this.state.pausedReason==='failed' && controls(this.state)) await this.confirmHead(version);
         return this.change(s=>{
             if (!current() || !this.gate.isCurrent() || s.queueVersion!==version) throw Error('STALE_TARGET');
             const row=s.items.find(i=>i.itemId===itemId);
-            if (!row || row.revision!==revision || !this.manageable(row,binding)) throw Error('NOT_FOUND');
+            if (!row || row.revision!==revision || (binding!==undefined && !this.manageable(row,binding))) throw Error('NOT_FOUND');
             const attempt=this.failedAttempt(row);
             if (!attempt || !row.execution) throw Error('QUEUE_CONFLICT');
             if (s.pausedReason==='failed') {
-                if (this.controls(s,binding)) this.resumeRemaining(s);
+                if (controls(s)) this.resumeRemaining(s);
                 else s.pausedReason='stopped';
             }
             return {changed:true,value:undefined,retryEnd:this.gate.recovery!().reserveRetryEnd(row.execution.id,attempt)};

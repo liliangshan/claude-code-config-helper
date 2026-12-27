@@ -21,6 +21,7 @@
  */
 
 import { EventEmitter } from 'events';
+import { randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
 
 import { Logger } from '../../logger';
@@ -137,7 +138,7 @@ export interface CliApiRetryEvent {
 /** 适配器解析出的 CLI 事件类型。 */
 export type ParsedCliEvent =
     | CliApiRetryEvent
-    | { type: 'segments'; segments: ChatSegment[]; nativeReceipt?:NativeReceipt; done?: boolean; turnFinished?: boolean; turnResult?: CliTurnResult; detachedShellIds?: string[]; sessionId?: string }
+    | { type: 'segments'; segments: ChatSegment[]; nativeReceipt?:NativeReceipt; done?: boolean; turnFinished?: boolean; turnResult?: CliTurnResult }
     | { type: 'error'; message: string; detail?: string }
     /** cwd is the CLI's current location; launchCwd belongs to the emitting process and never follows shell cd. */
     | { type: 'session/init'; sessionId: string; cwd: string; launchCwd: string }
@@ -286,6 +287,14 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
     private parserState: ChatParserState = createChatParserState();
 
     private replyTrace = new ReplyTrace();
+    // Native task notifications can start a separate init/result pair without a stdin command.
+    // A new write may be queued inside that pair. Only `started`, never `queued`, owns its output.
+    private commandId?: string;
+    private startedCommand?: string;
+    private hasCommandLifecycle = false;
+    private notificationPending = false;
+    private notificationTurn = false;
+    public get inNotificationTurn(): boolean { return this.notificationTurn; }
     private stdoutReceivedAt = 0;
     private nestedStream = false;
     private unownedFileStream=false;
@@ -397,8 +406,10 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
         this.hasEmittedAssistantContent = false;
         this.recentAssistantText = '';
         this.streamedMessageIds.clear();
-        const jsonLine = JSON.stringify(this.buildUserMessageLine(text));
-        await this.process.send(jsonLine, observe);
+        const id = this.commandId = randomUUID();
+        const jsonLine = JSON.stringify(this.buildUserMessageLine(text,id));
+        try { await this.process.send(jsonLine, observe); }
+        catch (error) { if (this.commandId === id) this.commandId = undefined; throw error; }
     }
 
     /**
@@ -509,9 +520,9 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
      * @param text 用户输入文本。
      * @returns 可 JSON.stringify 的协议对象。
      */
-    private buildUserMessageLine(text: string): unknown {
+    private buildUserMessageLine(text: string, uuid: string): unknown {
         return {
-            type: 'user',
+            type: 'user', uuid,
             message: {
                 role: 'user',
                 content: [{ type: 'text', text }]
@@ -716,21 +727,40 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
         }
         const record = event as Record<string, unknown>;
 
-        // 1. system / init
+        if (record.type === 'command_lifecycle') {
+            const id = record.command_uuid;
+            if (typeof id === 'string' && id === this.commandId && record.state === 'started') {
+                this.hasCommandLifecycle = true;
+                this.startedCommand = id;
+                this.notificationPending = this.notificationTurn = false;
+            }
+            return {type:'done'};
+        }
+        if (record.type === 'system' && record.subtype === 'init' && this.notificationPending) {
+            // Older CLIs do not echo a command UUID. Never discard an outstanding user turn on those versions.
+            this.notificationTurn = !this.commandId || (this.hasCommandLifecycle && !this.startedCommand);
+            this.notificationPending = false;
+        }
+        const task = this.parseSystemTaskEvent(record) ?? this.parseSystemBackgroundTaskEvent(record);
+        if (task) {
+            if (task.type === 'backgroundTasks/update' && (record.subtype === 'task_notification' || record.subtype === 'tasknotification')) {
+                this.notificationPending = true;
+            }
+            return task;
+        }
+        if (this.notificationTurn) {
+            // Do not bind a background reply to a new assistant, file grant, recovery cycle or CLI turn counter.
+            if (record.type === 'result' && !record.parent_tool_use_id && !record.agent_id) {
+                if (typeof record.uuid === 'string' && record.uuid) this.consumedResults.add(record.uuid);
+                this.notificationTurn = false;
+            }
+            return this.parseToolPermissionRequest(record) ?? {type:'done'};
+        }
         const initEvent = this.parseSystemInitEvent(record);
         if (initEvent) return initEvent;
 
-        // 1.1. system / status → CLI 原生压缩状态
         const statusEvent = this.parseSystemStatusEvent(record);
         if (statusEvent) return statusEvent;
-
-        // 1.2. system / taskstarted / tasknotification → 任务卡片 segment
-        const taskEvent = this.parseSystemTaskEvent(record);
-        if (taskEvent) return taskEvent;
-
-        // 后台列表事件必须先于通用 System 卡片解析。
-        const backgroundTaskEvent = this.parseSystemBackgroundTaskEvent(record);
-        if (backgroundTaskEvent) return backgroundTaskEvent;
 
         // 1.3. 其余 system 事件（api_retry 等）→ 折叠卡片而非原文降级
         const retryEvent = this.parseApiRetryEvent(record);
@@ -828,7 +858,10 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
                 if (this.consumedResults.has(record.uuid)) return {type:'done'};
                 this.consumedResults.add(record.uuid);
             }
-            if (!record.parent_tool_use_id && !record.agent_id && !record.isReplay) channel?.finishTurn(record.subtype==='success' && record.is_error!==true);
+            if (!record.parent_tool_use_id && !record.agent_id && !record.isReplay) {
+                this.startedCommand = this.commandId = undefined;
+                channel?.finishTurn(record.subtype==='success' && record.is_error!==true);
+            }
             const result = this.parseResultEvent(record);
             // Only CLI result ends a turn. Preserve the parsed object's local receipt metadata.
             if (result.type === 'segments' || result.type === 'done') result.turnFinished = true;
@@ -1912,7 +1945,6 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
         const content = (message as Record<string, unknown>).content;
         if (!Array.isArray(content)) return undefined;
 
-        const detachedShellIds: string[] = [];
         const segments: ChatSegment[] = [];
         for (const item of content) {
             if (!item || typeof item !== 'object') continue;
@@ -1973,8 +2005,6 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
                 // Agent 子进程的内部工具结果也会包装成 user 消息向外透传；主会话没有
                 // 对应 tool_use 时不应为其创建孤立的 tool_result 成功卡片。
                 if (this.isNestedOrphanToolResult(record, block)) continue;
-                const detached = type === 'user' && !record.parent_tool_use_id && this.detachedShellReceipt(block, content.length === 1 ? record.tool_use_result ?? record.toolUseResult : undefined);
-                if (detached) detachedShellIds.push(detached);
                 const segment = this.applyToolResult(block);
                 if (segment) segments.push(segment);
                 continue;
@@ -1985,18 +2015,7 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
             }
         }
 
-        const sessionId = typeof record.session_id === 'string' ? record.session_id : undefined;
-        return { type: 'segments', segments, done: false, ...(detachedShellIds.length ? { detachedShellIds, sessionId } : {}) };
-    }
-
-    /** Return the CLI-assigned job ID only for the successful launch receipt of a paired, explicitly detached Bash call. */
-    private detachedShellReceipt(block: Record<string, unknown>, cliResult?: unknown): string | undefined {
-        const call = typeof block.tool_use_id === 'string' && this.toolSegmentById.get(block.tool_use_id);
-        if (!call || call.tool?.name !== 'Bash' || this.asRecord(call.tool.input)?.run_in_background !== true || block.is_error === true) return;
-        const structured = this.asRecord(cliResult)?.backgroundTaskId;
-        if (typeof structured === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(structured)) return structured;
-        const text = this.stringifyToolResultContent(block.content);
-        return /^Command running in background with ID: ([A-Za-z0-9_-]{1,128})\. Output is being written to: \S/.exec(text)?.[1];
+        return { type: 'segments', segments, done: false };
     }
 
     /**
@@ -2202,10 +2221,8 @@ export class StreamJsonCliAdapter implements vscode.Disposable {
         if (this.isNestedOrphanToolResult(record, record)) {
             return { type: 'segments', segments: [], done: false };
         }
-        const detached = !record.parent_tool_use_id && this.detachedShellReceipt(record);
         const segment = this.applyToolResult(record);
-        return { type: 'segments', segments: segment ? [segment] : [], done: false,
-            ...(detached ? { detachedShellIds: [detached], sessionId: typeof record.session_id === 'string' ? record.session_id : undefined } : {}) };
+        return { type: 'segments', segments: segment ? [segment] : [], done: false };
     }
 
     /** Resolve active or still-visible completed calls so late result patches retain their owning message. */

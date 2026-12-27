@@ -18,11 +18,13 @@ export type QueueRequest = {viewGeneration?:string} & ({type:'queue/read'}
     | (QueueAttachmentTarget & {type:'queue/pick'; requestId:string})
     | (QueueAttachmentTarget & {type:'queue/preview'; resourceId:string; requestId:string})
     | (QueueAttachmentTarget & {type:'queue/stopItem'|'queue/reviewStop'|'queue/continueItem';version:number;executionId:string})
+    | (QueueAttachmentTarget & {type:'queue/forceNext'|'queue/forceContinue';version:number;attemptId:string})
     | {type:'queue/pause'|'queue/resume'; queueId:string; version:number; acknowledgeUnknown?:string});
 export interface QueueView {
     queueId:string; version:number; paused:PauseReason|null; items:QueueViewItem[]; unknownId?:string; idleId?:string;
     /** Only the current desktop host can confirm that an original CLI session is available. */
     canContinue?:boolean;
+    recovery?: {itemId:string; revision:number; continueId?:string; forceId?:string; retry:boolean};
     /** Live desktop observation, never committed as queue data. */
     response?: {itemId:string; receivedAt:number};
     /** Current desktop display only; items keeps the actionable FIFO and its live numbering. */

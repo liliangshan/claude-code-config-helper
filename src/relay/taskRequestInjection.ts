@@ -114,6 +114,8 @@ export interface LlsTaskRequestInjectionDeps {
 
 /** 任务流请求注入选项。 */
 export interface InjectLlsTaskRequestOptions {
+    /** An autonomous notification is never the next turn of the current workflow. */
+    notificationTurn?: boolean;
     /** Frozen at admission: forwarded summaries use cache policy, never ordinary chat rules. */
     compactCommandTriggered?: boolean;
     /** 本轮请求是否由 @llsccai-task 触发任务流创建。 */
@@ -152,7 +154,7 @@ export function injectLlsTaskRequestBody(
     try {
         const parsed = JSON.parse(bodyText) as Record<string, unknown>;
         const requestBlockedToolNames = new Set(ALWAYS_BLOCKED_CHAT_TOOL_NAMES);
-        if (options.compactCommandTriggered) {
+        if (options.compactCommandTriggered || options.notificationTurn) {
             requestBlockedToolNames.add(LLS_CCAI_TASK_CREATE_TOOL_NAME);
             requestBlockedToolNames.add(LLS_CCAI_TASK_TOOL_NAME);
         }
@@ -193,6 +195,7 @@ export function injectLlsTaskRequestBody(
         appendSystemRule(parsed, baseSystemText);
 
         // 任务流工具/控制消息注入与 system 提示词解耦：仅在任务流活跃或触发创建时执行。
+        if (options.notificationTurn) return { bodyText: JSON.stringify(parsed), injected: true };
         const shouldInjectWorkflowExecution = !!deps?.llsTaskService.hasActiveWorkflow();
         const shouldInjectWorkflowCreation = !shouldInjectWorkflowExecution && (options.createTriggered === true || !!deps?.llsTaskService.hasPendingWorkflowCreation());
         if (!shouldInjectWorkflowExecution && !shouldInjectWorkflowCreation) {

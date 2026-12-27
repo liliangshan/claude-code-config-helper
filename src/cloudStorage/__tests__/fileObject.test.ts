@@ -4,6 +4,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import dns from 'node:dns';
 import { Socket } from 'node:net';
 import { EventEmitter } from 'node:events';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { isPublicImageAddress, readClipboardImage } from '../../chatRuntime/clipboardImages';
+import { CloudImageService } from '../service';
+import { pixel } from './imageFixture';
 import { RESPONSE_LIMIT } from '../providers/transport';
 import { test, type TestContext } from 'node:test';
 import { connection } from '../config';
@@ -521,12 +527,99 @@ test('D03: cancellation and timeouts drain the current request without replaying
     }
 });
 
-test('D03: default file transport rejects a mixed public/private DNS answer before connecting',async t=>{
-    const {grant,profile}=fileFixture(targets[3]);
+/** Exercise the production lookup, SDK and reply checks, substituting only DNS and HTTPS I/O. */
+function mockStorageNetwork(t:TestContext) {
+    let address='',host='',bucket:OfflineBucket;
+    t.mock.method(require('node:dns/promises'),'lookup',async (name:string)=>{
+        assert.equal(name,host);return [{address,family:address.includes(':')?6:4}];
+    });
+    type Options={method:'HEAD'|'PUT'|'GET'|'DELETE';headers:Record<string,string>;signal:AbortSignal;
+        agent:boolean;rejectUnauthorized:boolean;checkServerIdentity?:unknown;servername?:string;
+        lookup(name:string,opts:{all:boolean},cb:(error:Error|null,ips:{address:string}[])=>void):void};
+    t.mock.method(require('node:https'),'request',(url:URL,options:Options)=>{
+        assert.equal(url.protocol,'https:');assert.equal(url.hostname,host);
+        assert.equal(options.agent,false);assert.equal(options.rejectUnauthorized,true);
+        assert.equal(options.checkServerIdentity,undefined);assert.equal(options.servername??url.hostname,host);
+        const req=Object.assign(new EventEmitter(),{end(body?:Buffer){
+            options.lookup(url.hostname,{all:true},async (error,ips)=>{
+                try {
+                    if (error) throw error;
+                    assert.equal(ips[0].address,address);
+                    const result=await bucket.transport({url,headers:options.headers,method:options.method,body},options.signal);
+                    const res=Object.assign(new EventEmitter(),{statusCode:result.status,headers:result.headers,complete:true});
+                    req.emit('response',res);res.emit('data',result.body);res.emit('end');
+                } catch (e) {req.emit('error',e);} finally {req.emit('close');}
+            });
+        }});
+        return req;
+    });
+    return (target:typeof targets[number],ip:string)=>{
+        const f=fileFixture(target);address=ip;host=target.host.split(':')[0];bucket=f.bucket;
+        return f;
+    };
+}
+
+test('pasted PNG uses the configured COS VPC upload route, not the clipboard URL download rule',async t=>{
+    const ip='169.254.0.47';
+    const {profile,secret,bucket}=mockStorageNetwork(t)(targets[0],ip);
+    assert.equal(isPublicImageAddress(ip),false);
+    const pasted=await readClipboardImage('data:image/png;base64,'+pixel(10,20));
+    assert.equal(bucket.calls.length,0);
+    const root=await realpath(await mkdtemp(join(tmpdir(),'clipboard-cos-')));
+    const images=new CloudImageService();
+    t.after(async()=>{await images.dispose();await rm(root,{recursive:true,force:true});});
+    const source={type:'base64',media_type:pasted.mime,data:pasted.bytes.toString('base64')};
+    const parsedBody={messages:[{role:'user',content:[{type:'image',source}]}]};
+    const prepared=await images.prepare({root,workspaceId:randomUUID(),storageId:profile.id,targetFingerprint:profile.targetFingerprint,
+        grantRevision:1,cleanupRevision:1,cleanupEnabled:false,retentionDays:7,
+        profile:{...profile,prefix:'images/',onFailure:'stop'},
+        model:{providerId:'fixture',apiType:'anthropic',modelId:'vision',baseUrl:'https://model.invalid',updatedAt:1},
+        credentials:async()=>secret,assertCurrent:async()=>{}}, {parsedBody,rawBody:JSON.stringify(parsedBody)}, active);
+    try {
+        assert.equal(prepared.mode,'url');await prepared.assertReady();
+        assert.deepEqual(bucket.calls.map(c=>c.method),['PUT','HEAD']);
+        assert.ok(bucket.calls[0].body?.equals(pasted.bytes));
+        const link=new URL(JSON.parse(prepared.body.rawBody).messages[0].content[0].source.url);
+        assert.equal(link.hostname,targets[0].host);assert.equal(link.protocol,'https:');
+        assert.ok(link.searchParams.has('q-signature'));
+    } finally {await prepared.release?.();}
+});
+
+test('storage probes and uploads accept private DNS while retaining the configured TLS name',async t=>{
+    const network=mockStorageNetwork(t);
+    const routes=[
+        [targets[0],'169.254.0.47'],[targets[1],'100.118.28.15'],[targets[2],'10.20.30.40'],
+        [targets[3],'192.168.12.7'],[targets[4],'172.20.1.8'],[targets[3],'fd12:3456::8']
+    ] as const;
+    for(const [target,ip] of routes){
+        const f=network(target,ip),bucket=f.bucket;
+        const probe=await fileTargetProbe(active,['txt'])(f.profile,f.secret,f.grant.assertCurrent);
+        assert.equal(probe.access,'signed');
+        assert.deepEqual(bucket.calls.map(c=>c.method),['PUT','HEAD','PUT','HEAD','GET','GET']);
+        const pair=probePair(f.profile.prefix,'txt');
+        const client=await createFileStorage(f.grant,pair.original,active);
+        try {
+            assert.equal((await client.putIfAbsent(pair.first,active)).state,'created');
+            assert.equal(new URL((await client.signRead(Date.now()+600_000,active)).url).host,target.host);
+        } finally {client.dispose();}
+        const images=createClient({...f.profile,prefix:'images/'},f.secret);
+        try {
+            const key=`images/_probe/${randomUUID()}.png`;
+            const bytes=probePair(f.profile.prefix,'png');
+            const result=await images.probe(sampleUpload(key,'image/png',bytes.first),sampleUpload(key,'image/png',bytes.other),active);
+            assert.equal(result.publicRead,false);
+            assert.equal(await images.putIfAbsent(sampleUpload('images/fixture/one.png','image/png',bytes.first),active),'created');
+        } finally {images.dispose();}
+    }
+});
+
+test('D03: storage transport still rejects mixed loopback, metadata and private cleanup destinations',async t=>{
+    const {grant,profile,secret}=fileFixture(targets[3]);
     const {original}=probePair(profile.prefix,'txt');
     const calls:string[]=[];
+    let address='127.0.0.1';
     t.mock.method(require('node:dns/promises'),'lookup',async()=>[
-        {address:'1.1.1.1',family:4},{address:'127.0.0.1',family:4}
+        {address:'1.1.1.1',family:4},{address,family:address.includes(':')?6:4}
     ]);
     type RequestOptions={agent:boolean;rejectUnauthorized:boolean;lookup(host:string,options:{all:boolean},
         cb:(error:Error|null)=>void):void};
@@ -543,6 +636,17 @@ test('D03: default file transport rejects a mixed public/private DNS answer befo
     });
     const client=await createFileStorage(grant,original,active);
     t.after(()=>client.dispose());
-    await assert.rejects(client.inspect(active),{code:'UNSUPPORTED_TARGET'});
-    assert.deepEqual(calls,['UNSUPPORTED_TARGET']);
+    const denied={code:'UNSUPPORTED_TARGET'};
+    for (address of ['127.0.0.1','169.254.169.254','169.254.0.47','100.100.100.200','::1','fd00:ec2::254']) {
+        await assert.rejects(client.inspect(active),denied);
+    }
+    const cos=fileFixture(targets[0]);
+    const native=await createFileStorage(cos.grant,probePair(cos.profile.prefix,'txt').original,active);
+    t.after(()=>native.dispose());
+    for(address of ['169.254.0.23','169.254.169.254']) await assert.rejects(native.inspect(active),denied);
+    const cleanup=createClient({...profile,prefix:'images/'},secret,{authorizeDelete:async()=>{}});
+    t.after(()=>cleanup.dispose());
+    address='10.0.0.5';
+    await assert.rejects(cleanup.inspect('images/fixture/one.png',active),denied);
+    assert.deepEqual(calls,Array(9).fill('UNSUPPORTED_TARGET'));
 });

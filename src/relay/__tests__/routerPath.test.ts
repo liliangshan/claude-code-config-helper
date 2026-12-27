@@ -73,7 +73,8 @@ async function requestRouter(
     onStart: (info: RelayUpstreamRequestInfo) => void,
     body: Record<string, unknown> = { model: 'p/same-model', messages: [{role:'user',content:'fixture'}] },
     onHandle?: () => void,
-    llsTaskService?: LlsTaskService
+    llsTaskService?: LlsTaskService,
+    inNotificationTurn?: () => boolean
 ): Promise<{ status: number; body: string; contentType: string }> {
     const provider = buildProvider();
     const adapter: UpstreamAdapter = {
@@ -98,6 +99,7 @@ async function requestRouter(
         adapters: [adapter],
         debugRecorder: new DebugRecorder(() => debugEnabled),
         llsTaskService,
+        inNotificationTurn,
         onUpstreamRequestStart: onStart
     });
     const server = http.createServer((req, res) => { void router(req, res); });
@@ -147,6 +149,14 @@ function buildPreContinueCompactionService(): LlsTaskService {
 
 /** path 解析与 Relay 归因测试集合。 */
 const tests: TestCase[] = [
+    {
+        name: 'a native notification reaches the adapter without occupying the foreground queue',
+        run: async () => {
+            let starts=0,handled=0;
+            const response=await requestRouter('/normal/v1/messages',()=>{starts++;},undefined,()=>{handled++;},undefined,()=>true);
+            assert.equal(response.status,200);assert.equal(handled,1);assert.equal(starts,0);
+        }
+    },
     {
         name: '裸 /v1/messages 应兼容为 normal 路由',
         run: () => {

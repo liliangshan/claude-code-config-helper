@@ -21,7 +21,8 @@ export function uploadRemoteImage(account: Account, binding: { workspacePath: st
             response.on('error', error => reject(new Error(error.message === 'IMAGE_OUTPUT_INVALID' ? 'IMAGE_OUTPUT_INVALID' : 'IMAGE_OUTPUT_UNAVAILABLE')));
             response.on('end', () => {
                 if (response.statusCode !== 200) {
-                    reject(new Error(temporaryStatus(response.statusCode) ? 'IMAGE_OUTPUT_UNAVAILABLE' : 'IMAGE_OUTPUT_INVALID'));
+                    const error = new Error(temporaryStatus(response.statusCode) ? 'IMAGE_OUTPUT_UNAVAILABLE' : 'IMAGE_OUTPUT_INVALID');
+                    reject(Object.assign(error, {statusCode: response.statusCode}));
                     return;
                 }
                 try {

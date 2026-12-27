@@ -49,15 +49,19 @@ import { sendQueuePreview, downloadQueueImage, materializeInputImage, validInput
 import { uploadRemoteImage } from './imageUpload';
 import { publicImageUrl } from '../imageTools/outputSources';
 import { RemoteSocketDiagnostics } from "./socketDiagnostics";
+import { TranscriptDiagnostics, isSnapshotFrame } from './transcriptDiagnostics';
 import { OfficeCancelled, officeErrorCode, type OfficePrompts } from "./officeProtocol";
-import { defaultRemoteRoute, remoteRouteForURL, remoteRouteLabels, remoteRouteURL } from "./routes";
+import { defaultRemoteRoute, remoteRouteForURL, remoteRouteLabels, remoteRouteURL, routeSwitchLabels, type RemoteRouteKey } from "./routes";
 import { setOfficeGuideRoute } from './officeGuide';
 import { parseRemoteQueueInput } from '../chatQueue/remote';
 import { remoteModelPicker } from './modelPicker';
 import { ConfirmedQueues } from './queueAuthority';
 import { registerQueueAuthority } from '../chatQueue/link';
 import { openSubscriptionPanel, subscriptionLabel } from './subscription';
-import { forgetRememberedLogin, readRememberedLogin, rememberLogin, reusableMachine, saveMachine, forgetMachine, type ComputerSummary } from "./localState";
+import { forgetRememberedLogin, readRememberedLogin, rememberLogin, reusableMachine, saveMachine, forgetMachine, loadHostInstance, saveHostInstance, forgetHostInstance, serviceScope, type ComputerSummary } from "./localState";
+import { enrollHost, linkable, pairingCopy, relateComputer } from './hostPairing';
+import { settleDirectory, SETTLED_HERE } from './directoryOwner';
+import { describeWorkspaceRoot } from './directoryKey';
 
 /** Saved authorization for one chat, independently of other areas in the same directory. */
 interface Binding {
@@ -65,9 +69,11 @@ interface Binding {
   artifactOptIn?: string;
   /** One directory opt-in authorizes its two presentation channels. */
   directoryBinding?: boolean;
-  /** Follow a replacement in the left parallel view only for bindings originating in that view. */
+  /** Stable v1 digest seed for already-issued receipts; never used as a transport destination. */
+  legacyRoute?: RemoteRouteKey;
   /** Persisted locally across reconnects; replaced after unbind, not by a fresh socket. */
   queueGrant?: string;
+  /** Follow a replacement in the left parallel view only for bindings originating in that view. */
   followLeft?: boolean;
   chatArea?: RemoteChatArea;
   sessionId?: string;
@@ -83,6 +89,7 @@ interface StatusProbe {
   marker: ConflictMarker;
 }
 interface PresenceRow {
+  directoryBinding?: boolean;
   computerId: string; workspacePath: string; chatArea?: RemoteChatArea; conversationId?: string;
   target: string; targetVersion: number; online: boolean; statusEpoch: string; statusSeq: number;
 }
@@ -107,6 +114,25 @@ const ACCOUNT_KEY = "remoteWorkspace.account.v1",
 function hash(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
+/** The product credential has its own encrypted entry and is never copied into a saved login. */
+function accountRecord({ host: _host, ...login }: Account): string {
+  return JSON.stringify(login);
+}
+/** Refusals about one directory. Every other directory of this window stays connected. */
+const DIRECTORY_REFUSALS = ['DIRECTORY_OWNED', 'DIRECTORY_REVOKED', 'DIRECTORY_FROZEN', 'DEVICE_REVIEW_REQUIRED', 'DIRECTORY_REVIEW_REQUIRED', 'EXTENSION_UPGRADE_REQUIRED'];
+/** Network selection is not a grant. Only an existing v1 record may keep its old digest seed. */
+function identitySeed(base: string, legacy?: RemoteRouteKey): string {
+  return legacy && remoteRouteForURL(base) ? remoteRouteURL(legacy) : serviceScope(base);
+}
+function ownerScope(account: Pick<Account,'base'|'userId'|'computer'>, legacy?: RemoteRouteKey): string {
+  return hash(JSON.stringify([identitySeed(account.base,legacy),account.userId,account.computer.id]));
+}
+
+/** Directory bindings have one target per area; old chat-only bindings are per conversation. */
+function bindingSlot(b:Binding):string {
+  return b.directoryBinding && b.chatArea ? JSON.stringify([b.workspacePath,b.chatArea]) : bindingScope(b);
+}
+
 /** Canonicalize this extension host's real root while retaining its remote execution authority. */
 export function workspaceURI(
   folder: vscode.WorkspaceFolder,
@@ -170,8 +196,11 @@ export class RemoteWorkspaceService {
   private account?: Account;
   private unresolvedAccountScope?: string;
   private bindings: Binding[] = [];
+  /** Retain rejected rows for an explicit repair without publishing or granting them to the live socket. */
+  private inactiveBindings: Binding[] = [];
   private socket?: SocketLike;
   private socketDiagnostics?: RemoteSocketDiagnostics;
+  private transcriptDiagnostics?: TranscriptDiagnostics;
   private fileResultServer=false;
   private splitServer=false;
   private releaseFileWatch?:()=>void;
@@ -225,6 +254,8 @@ export class RemoteWorkspaceService {
   private conflicts = new Map<string, ConflictMarker>();
   private retryConflictsOnPublish = false;
   private ownershipRead?: object;
+  private hostEnrollment = false; // Announced by the controller; an older one is never asked.
+  private hostRenewed = false;
   private lastError = "";
   private officeOperation?: Promise<void>;
   private subscriptionPanel?: vscode.WebviewPanel;
@@ -257,7 +288,7 @@ export class RemoteWorkspaceService {
         && this.queueBinding(account,b)===binding && b.target===runtime.remoteTarget() && b.cwd===runtime.data.cwd);
       if (!row || !row.targetVersion || !this.split?.enabled({computerId:account.computer.id, workspacePath:row.workspacePath,
         chatArea:row.chatArea,conversationId:row.conversationId,sessionId:runtime.data.cliSessionId,target:row.target,targetVersion:row.targetVersion})) return;
-      return {account:hash(this.accountScope()),computerId:account.computer.id,binding,target:row.target,targetVersion:row.targetVersion,epoch:this.epoch};
+      return {account:hash(this.accountScope(row)),computerId:account.computer.id,binding,target:row.target,targetVersion:row.targetVersion,epoch:this.epoch};
     });
     this.releaseRuntime = () => { releaseFiles(); releaseQueue(); releaseDirectory(); releaseMain(); };
     context.subscriptions?.push(vscode.workspace.onDidGrantWorkspaceTrust?.(() => {
@@ -294,6 +325,7 @@ export class RemoteWorkspaceService {
   /** Keep the public guide route in sync without exposing the account or its service credentials. */
   private setAccount(account?: Account): void {
     if (this.account !== account) { this.subscriptionPanel?.dispose(); this.pairPanel?.dispose(); }
+    if (!account || !this.account || ownerScope(account)!==ownerScope(this.account)) this.inactiveBindings=[];
     this.account = account;
     fileResults()?.refresh();
     setOfficeGuideRoute(remoteRouteForURL(account?.base));
@@ -309,33 +341,53 @@ export class RemoteWorkspaceService {
     await this.restoreBindings();
     await this.start();
   }
-  /** Restrict metadata to this account and computer, never inheriting another account's directory choices. */
+  /** Import only this user/computer's grants, keeping the digest used by old queues.
+   * A shared bucket (even an empty one after unbinding) supersedes both v1 buckets. */
+  private savedBindings(account: Account, all: Record<string,Binding[]>): Binding[] {
+    const key=ownerScope(account);
+    if (Object.prototype.hasOwnProperty.call(all,key) || !remoteRouteForURL(account.base)) return all[key] ?? [];
+    const rows:Binding[]=[];
+    for (const legacyRoute of ['cn','global'] as const) {
+      for (const row of all[ownerScope(account,legacyRoute)] ?? []) {
+        if (row) rows.push({...row,legacyRoute});
+      }
+    }
+    return rows;
+  }
+  /** Only grants for the same physical root and URI authority are usable. */
   private async restoreBindings(): Promise<void> {
-    const all = this.context.workspaceState.get<Record<string, Binding[]>>(
-      BINDINGS_KEY,
-      {},
-    );
-    const scope = this.accountScope(), generation = this.generation;
+    const account=this.account, generation=this.generation;
     this.bindings = [];
+    this.inactiveBindings = [];
+    if (!account) return;
     const roots = await folderRoots(vscode.workspace.workspaceFolders);
     const grants = new Map(roots.filter(root => owningFolder(roots, root.cwd)).map(({folder, cwd}) =>
       [folder.uri.with({path: vscode.Uri.file(cwd).path}).toString(), cwd]));
-    if (this.disposed || this.generation !== generation || this.accountScope() !== scope) return;
-    const saved = all[scope] ?? [];
-    this.bindings = saved.filter(binding => binding && typeof binding.cwd === 'string' &&
-      grants.get(binding.workspacePath) === directoryKey(binding.cwd) && (!binding.chatArea || ['main','parallel'].includes(binding.chatArea)) &&
-      typeof binding.target === 'string' && !!binding.conversationId).map(binding => ({...binding, cwd: directoryKey(binding.cwd),queueGrant:binding.queueGrant ?? randomUUID()}));
-    if (saved.some(binding => binding && !binding.queueGrant) && this.bindings.length) await this.saveBindings();
+    if (this.disposed || this.generation !== generation || this.account!==account) return;
+    const saved=this.savedBindings(account,this.context.workspaceState.get<Record<string,Binding[]>>(BINDINGS_KEY,{}));
+    const slots=new Map<string,Binding[]>();
+    for (const row of saved) {
+      if (!row || typeof row.cwd!=='string' || grants.get(row.workspacePath)!==directoryKey(row.cwd) ||
+          (row.chatArea && !['main','parallel'].includes(row.chatArea)) || typeof row.target!=='string' || !row.conversationId) continue;
+      const slot=bindingSlot(row);
+      const candidates=slots.get(slot) ?? [];
+      if (!candidates.length || row.targetVersion>candidates[0].targetVersion) slots.set(slot,[row]);
+      else if (row.targetVersion===candidates[0].targetVersion && !candidates.some(b=>b.target===row.target && b.conversationId===row.conversationId)) {
+        candidates.push(row);
+      }
+    }
+    const rows=[...slots.values()].flat();
+    const normalize=(row:Binding)=>({...row,cwd:directoryKey(row.cwd),queueGrant:row.queueGrant ?? randomUUID()});
+    for (const candidates of slots.values()) {
+      if (candidates.length===1) this.bindings.push(normalize(candidates[0]));
+      else this.inactiveBindings.push(...candidates.map(normalize));
+    }
+    if (rows.some(row=>!row.queueGrant)) await this.saveBindings();
   }
-  /** Derive a storage scope from full system base, account and machine identity. */
-  private accountScope(): string {
-    return hash(
-      JSON.stringify([
-        this.account?.base,
-        this.account?.userId,
-        this.account?.computer.id,
-      ]),
-    );
+  /** The active connection URL never changes ownership; legacy seeds apply to old receipts only. */
+  private accountScope(binding?: Binding): string {
+    if (!this.account) throw Error('UNAUTHORIZED');
+    return ownerScope(this.account,binding?.legacyRoute);
   }
   /** Save opt-in directory metadata only in extension storage, never project settings or Settings Sync. */
   private async saveBindings(): Promise<void> {
@@ -345,7 +397,7 @@ export class RemoteWorkspaceService {
         {},
       ),
     };
-    all[this.accountScope()] = this.bindings;
+    all[this.accountScope()] = [...this.bindings,...this.inactiveBindings];
     fileResults()?.refresh();
     await this.context.workspaceState.update(BINDINGS_KEY, all);
   }
@@ -428,14 +480,14 @@ export class RemoteWorkspaceService {
     const key=await this.context.secrets.get('artifact.key.'+grant);check();if(!key)throw Error('NOT_FOUND');return {index:new ArtifactIndex(binding.cwd,this.artifactScope(binding),key,check,binding.cwd),check};
   }
   /** Keep independent grants and conversations separate across account, route and target changes. */
-  private artifactScope(b:Binding){return hash(JSON.stringify([this.accountScope(),b.artifactOptIn,b.workspacePath,b.chatArea,b.conversationId,b.target,b.targetVersion]));}
+  private artifactScope(b:Binding){return hash(JSON.stringify([this.accountScope(b),b.artifactOptIn,b.workspacePath,b.chatArea,b.conversationId,b.target,b.targetVersion]));}
   /** Capture original tool output locally; never invoke the network simply because a screenshot was taken. */
   async captureArtifact(runtime:RemoteRuntime,event:ArtifactEvent){const binding=this.bindings.find(b=>b.directoryBinding&&b.artifactOptIn&&this.bindingRuntime(b)===runtime&&runtime.data.cwd===b.cwd&&runtime.remoteTarget()===b.target);if(!binding)return;const {index}=await this.artifactIndex(binding,runtime);if(await index.capture(event))notifyRemoteChange();}
   /** Serve only a controller request for this exact, still-enabled desktop binding. */
   private async artifactFrame(f:any){const binding=this.bindings.find(b=>b.directoryBinding&&b.artifactOptIn&&bindingScope(b)===bindingScope(f)&&b.target===f.target&&b.targetVersion===f.targetVersion&&this.artifactScope(b)===f.grant);const runtime=binding&&this.bindingRuntime(binding),a=this.account;if(!binding||!runtime||!a||a.computer.id!==f.computerId||this.epoch!==f.epoch)return;const {index,check}=await this.artifactIndex(binding,runtime);await serveArtifact(a,f,index,()=>{check();if(this.epoch!==f.epoch||Date.now()>f.deadline)throw Error('STALE_TARGET');});}
   /** Derive the same host-only binding digest for desktop admission and authenticated viewer requests. */
   private queueBinding(account: Account, binding: Binding): string {
-    return hash(JSON.stringify([account.base,account.userId,account.computer.id,account.computer.identityVersion,
+    return hash(JSON.stringify([identitySeed(account.base,binding.legacyRoute),account.userId,account.computer.id,account.computer.identityVersion,
       binding.queueGrant,bindingScope(binding),binding.target,binding.targetVersion]));
   }
   /** Resolve the exact original directory or legacy scope; a local record alone never grants dispatch. */
@@ -489,22 +541,27 @@ export class RemoteWorkspaceService {
   private async showUnboundAccount(account: Account, context: RemoteOfficeContext, ui: OfficePrompts, canBind: boolean): Promise<void> {
     const lang=this.manager.getResolvedUiLanguage(), labels=remoteOfficeLabels(lang), pair=pairLabels(lang)[0];
     const route=remoteRouteForURL(account.base);
+    const files=fileLabels(lang).title;
     const action=await ui.showInformationMessage(`${labels.computer}: ${account.computer.name}\n${labels.system}: ${account.base}\n${labels.unbound}`, {modal:true,boundRoute:route},
-      ...(route?[pair]:[]), ...(canBind?[labels.bind]:[]), labels.manage);
+      ...(route?[pair]:[]), ...(canBind?[labels.bind]:[]), labels.manage, files);
     ui.assertActive();
     if(this.account!==account || account.expiresAt<=Date.now())return;
-    if(action===pair && route)await this.pairAccount(account,ui);
+    if(action===files)await manageFiles(ui,lang,fileAssistantAuthorization());
+    else if(action===pair && route)await this.pairAccount(account,ui);
     else if(action===labels.bind && canBind)await this.setup(context,ui);
     else if(action===labels.manage)await this.manage(context,ui);
   }
   /** Show account-level mobile sign-in regardless of chat readiness; only binding management resolves a target. */
   private async showOffice(context: RemoteOfficeContext, ui: OfficePrompts): Promise<void> {
-    const labels = remoteOfficeLabels(this.manager.getResolvedUiLanguage());
+    const lang = this.manager.getResolvedUiLanguage();
+    const labels = remoteOfficeLabels(lang);
+    const files = fileLabels(lang).title;
     try {
       // No account or directory grant is needed to turn off the global assistant.
       if (ui.login && fileAssistantAuthorization() && (!this.account || this.account.expiresAt<=Date.now())) {
-        const lang=this.manager.getResolvedUiLanguage(), login=(remoteLabels[lang] || remoteLabels.en)[0];
-        const action=await ui.showQuickPick([login,labels.manage],{title:labels.title});
+        const login=(remoteLabels[lang] || remoteLabels.en)[0];
+        const action=await ui.showQuickPick([login,labels.manage,files],{title:labels.title});
+        if (action===files) return await manageFiles(ui,lang,fileAssistantAuthorization());
         if (action===labels.manage) return await this.manage(context,ui);
         if (action!==login) return;
       }
@@ -549,9 +606,10 @@ export class RemoteWorkspaceService {
         ready ? labels.ready : labels.unavailable,
       ].join("\n");
       const route = remoteRouteForURL(account.base);
-      const pairLabel = pairLabels(this.manager.getResolvedUiLanguage())[0];
-      const subscription = subscriptionLabel(this.manager.getResolvedUiLanguage());
-      const action = await ui.showInformationMessage(state, { modal: true, boundRoute: route }, labels.manage, labels.website, ...(route ? [pairLabel] : []), subscription, labels.copyDiagnostics);
+      const pairLabel = pairLabels(lang)[0];
+      const subscription = subscriptionLabel(lang);
+      const action = await ui.showInformationMessage(state, { modal: true, boundRoute: route }, labels.manage, files, labels.website, ...(route ? [pairLabel] : []), subscription, labels.copyDiagnostics);
+      if (action === files) return await manageFiles(ui,lang,fileAssistantAuthorization());
       if (action === labels.copyDiagnostics) {
         ui.assertActive();
         // Construct from allowlisted metadata, never copy the status dialog (it contains a path and device name).
@@ -584,8 +642,9 @@ export class RemoteWorkspaceService {
       const pair = pairLabels(this.manager.getResolvedUiLanguage())[0];
       const subscription = subscriptionLabel(this.manager.getResolvedUiLanguage());
       const lang=this.manager.getResolvedUiLanguage(), files=fileLabels(lang).title;
+      const switchRoute=routeSwitchLabels(lang).title;
       const action = await ui.showQuickPick(
-        account && account.expiresAt > Date.now() ? [l[11], ...(remoteRouteForURL(account.base)?[pair]:[]), l[12], l[13], l[14], l[19], l[5], subscription,files] : [l[0],files],
+        account && account.expiresAt > Date.now() ? [l[11], ...(remoteRouteForURL(account.base)?[switchRoute,pair]:[]), l[12], l[13], l[14], l[19], l[5], subscription,files] : [l[0],files],
         {
           title: [l[0], this.account?.computer.name, this.lastError]
             .filter(Boolean)
@@ -596,7 +655,14 @@ export class RemoteWorkspaceService {
       if (action===files) return await manageFiles(ui,lang,fileAssistantAuthorization());
       if (action === l[0]) {
         const signedIn = await this.loginAccount(ui);
-        if (signedIn) await this.showUnboundAccount(signedIn,context,ui,!!vscode.workspace.workspaceFolders?.length);
+        if (signedIn) {
+          if (this.bindings.length) await this.showOffice(context,ui);
+          else await this.showUnboundAccount(signedIn,context,ui,!!vscode.workspace.workspaceFolders?.length);
+        }
+        return;
+      }
+      if (action === switchRoute && account) {
+        if (await this.switchRoute(account,ui,lang)) await this.showOffice(context,ui);
         return;
       }
       if (action === pair && account) { await this.pairAccount(account,ui); return; }
@@ -679,6 +745,106 @@ export class RemoteWorkspaceService {
       await ui.showErrorMessage(l[18] + ": " + code, code);
     }
   }
+  /** Preflight a selected official host without changing the current binding or sending a machine secret. */
+  private async computers(base:string,token:string):Promise<{items:ComputerSummary[];enrollment:boolean}> {
+    const items:ComputerSummary[]=[];
+    let after='';
+    for (;;) {
+      const page=await remoteRequest<{items:ComputerSummary[];nextAfter?:string;hostEnrollmentV1?:boolean}>(base,
+        'computers'+(after?'?after='+encodeURIComponent(after):''),undefined,{token});
+      if (!Array.isArray(page?.items)) throw Error('INVALID_RESPONSE');
+      items.push(...page.items);
+      if (!page.nextAfter) return {items,enrollment:page.hostEnrollmentV1===true};
+      if (typeof page.nextAfter!=='string' || page.nextAfter<=after) throw Error('INVALID_RESPONSE');
+      after=page.nextAfter;
+    }
+  }
+
+  /** The user's picker changes only this host's transport. Old socket ACKs never authorize a new connection. */
+  private async switchRoute(account:Account,ui:OfficePrompts,lang:string):Promise<boolean> {
+    const current=remoteRouteForURL(account.base);
+    if (!current || this.account!==account) return false;
+    const labels=remoteRouteLabels(lang), copy=routeSwitchLabels(lang);
+    const other=current==='cn'?'global':'cn';
+    const choice=await ui.showQuickPick([
+      {label:labels[current],route:current,description:copy.current},
+      {label:labels[other],route:other}
+    ] as const,{title:copy.title});
+    if (!choice) return false;
+    const base=remoteRouteURL(choice.route);
+    const busy=()=>this.stopping.size || this.restarting.size || this.queueEdits.size || this.bindings.some(b=>{
+      const runtime=this.bindingRuntime(b);
+      return runtime && (runtime.remoteBusy() || runtime.remotePreparing?.() || runtime.remoteWaitingApproval());
+    });
+    const generation=this.generation, bindings=this.bindings;
+    const check=()=>{
+      ui.assertActive();
+      if (this.disposed || this.generation!==generation || this.account!==account || this.bindings!==bindings) throw new OfficeCancelled();
+      if (account.expiresAt<=Date.now()) throw Error('UNAUTHORIZED');
+    };
+    check();
+    if (base===account.base && this.socket?.readyState===1 && this.epoch) return true;
+    if (busy()) {await ui.showWarningMessage(copy.busy);return false;}
+    const {items:computers}=await this.computers(base,account.token);
+    check();
+    if (!computers.some(c=>c.id===account.computer.id && c.identityVersion===account.computer.identityVersion)) {
+      throw Error('COMPUTER_AUTH_REQUIRED');
+    }
+    if (busy()) {await ui.showWarningMessage(copy.busy);return false;}
+    const next={...account,base};
+    this.disconnect();
+    const stopped=this.generation;
+    try {
+      await Promise.all([this.registering,this.selecting,this.dispatching,this.queueRequests,this.publishing]);
+      await this.journal?.flush();
+      ui.assertActive();
+      if (this.disposed || this.generation!==stopped || this.account!==account || this.bindings!==bindings) throw new OfficeCancelled();
+      if (busy()) throw Error('BUSY');
+      if (account.expiresAt<=Date.now()) throw Error('UNAUTHORIZED');
+      await this.context.secrets.store(this.accountKey(),accountRecord(next));
+      if (this.disposed || this.generation!==stopped || this.account!==account) return false;
+      this.setAccount(next);
+      await this.start();
+      return this.account===next && !this.disposed;
+    } catch (error) {
+      // Failed preflight never disconnects. A permanent registration failure after cutover
+      // must not strand the next activation on the rejected route.
+      if (!this.disposed && this.account===next) {
+        await this.context.secrets.store(this.accountKey(),accountRecord(account));
+        if (!this.disposed && this.account===next) this.setAccount(account);
+      }
+      if (!this.disposed && this.account===account) await this.start();
+      throw error;
+    }
+  }
+
+  /** Give this installation its own identity. Without one, remote access keeps working under the older rules. */
+  private async enroll(a:Account,password?:string):Promise<void> {
+    const issue=async(proof?:string)=>{
+      a.host=await enrollHost(a,proof);
+      await saveHostInstance(this.context,a.base,a.userId,a.host);
+    };
+    try {await issue();}
+    catch (error) {
+      if (!(error instanceof Error) || !['HOST_EXISTS','HOST_CHALLENGE_EXPIRED'].includes(error.message)) throw error;
+      // Another window of this installation may be enrolling as well. It saves the credential right after the reply.
+      for (let i=0;i<4 && !a.host;i++) {
+        await new Promise(resolve=>setTimeout(resolve,250));
+        a.host=await loadHostInstance(this.context,a.base,a.userId,a.computer);
+      }
+      if (!a.host && password) await issue(password);
+    }
+  }
+
+  /** A refused credential is never presented twice. Another window may have saved its replacement already. */
+  private async renewHost(a:Account):Promise<void> {
+    const refused=a.host;
+    a.host=undefined;
+    if (refused) await forgetHostInstance(this.context,a.base,a.userId,refused);
+    a.host=await loadHostInstance(this.context,a.base,a.userId,a.computer);
+    if (!a.host) await this.enroll(a).catch(()=>{});
+  }
+
   /** Authenticate independently of computer binding; a recovery return keeps its selected public route. */
   private async loginAccount(ui: OfficePrompts, recoveryRoute?: 'cn' | 'global'): Promise<Account | undefined> {
     const language = this.manager.getResolvedUiLanguage();
@@ -745,30 +911,22 @@ export class RemoteWorkspaceService {
       ui.assertActive();
       // Authentication success, not successful computer recovery, defines the last remembered account.
       await rememberLogin(this.context, { email, password });
-      const list = await remoteRequest<{
-        nextAfter?: string;
-        items: ComputerSummary[];
-      }>(base, "computers", undefined, { token: session.token });
-      while (list.nextAfter) {
-        const page = await remoteRequest<typeof list>(
-          base,
-          "computers?after=" + encodeURIComponent(list.nextAfter),
-          undefined,
-          { token: session.token },
-        );
-        list.items.push(...page.items);
-        list.nextAfter = page.nextAfter;
-      }
+      const { items: list, enrollment } = await this.computers(base, session.token);
       ui.assertActive();
-      let computer = await reusableMachine(this.context, base, session.userId, list.items);
+      let computer = await reusableMachine(this.context, base, session.userId, list);
       ui.assertActive();
       if (!computer && this.unresolvedAccountScope)
         throw new Error("RESTORE_ORIGINAL_COMPUTER_REQUIRED");
+      const pairing = pairingCopy(language);
+      let related: ComputerSummary | undefined;
       if (!computer) {
+        // Recovering another product's record would sign that product out. It can only be linked.
+        const others = enrollment ? linkable(list) : [];
         const selected = await ui.showQuickPick(
           [
             { label: l[4], id: "" },
-            ...list.items.map((item) => ({
+            ...(others.length ? [{ label: pairing.link, description: others.map(item => item.name).join(", "), id: "", link: true }] : []),
+            ...list.filter(item => !others.includes(item)).map((item) => ({
               label: item.name,
               description: item.id.slice(0, 10),
               detail: item.lastSeen
@@ -780,12 +938,17 @@ export class RemoteWorkspaceService {
           { title: l[0] },
         );
         if (!selected) return;
+        if ("link" in selected) {
+          related = others.length === 1 ? others[0]
+            : (await ui.showQuickPick(others.map(item => ({ label: item.name, description: item.id.slice(0, 10), item })), { title: pairing.choose }))?.item;
+          if (!related) return;
+        }
         if (selected.id) {
           // Another window may have saved this host's credential while the computer picker was open.
-          const latest = await reusableMachine(this.context, base, session.userId, list.items);
+          const latest = await reusableMachine(this.context, base, session.userId, list);
           if (latest?.id === selected.id) computer = latest;
           else {
-            if (list.items.find(item => item.id === selected.id)?.online) throw new Error("LOCAL_COMPUTER_CREDENTIAL_REQUIRED");
+            if (list.find(item => item.id === selected.id)?.online) throw new Error("LOCAL_COMPUTER_CREDENTIAL_REQUIRED");
             if ((await ui.showWarningMessage(l[7], { modal: true }, l[8])) !== l[8]) return;
             ui.assertActive();
             computer = await remoteRequest<Machine>(
@@ -798,6 +961,7 @@ export class RemoteWorkspaceService {
         } else {
           const name = await ui.showInputBox({
             title: l[6],
+            ...(related ? { prompt: pairing.choose, value: `${related.name} · VS Code`.slice(0, 64) } : {}),
             validateInput: (value) =>
               !value.trim() || value.trim().length > 64 ? l[6] : undefined,
           });
@@ -811,18 +975,31 @@ export class RemoteWorkspaceService {
           );
         }
       }
-      await saveMachine(this.context, base, session.userId, computer);
-      if (
-        this.unresolvedAccountScope &&
-        this.unresolvedAccountScope !==
-          hash(JSON.stringify([base, session.userId, computer.id]))
-      )
+      if (this.unresolvedAccountScope && this.unresolvedAccountScope !== ownerScope({base,userId:session.userId,computer}))
         throw new Error("RELOGIN_ORIGINAL_ACCOUNT_REQUIRED");
+      await saveMachine(this.context, base, session.userId, computer);
       ui.assertActive();
-      this.setAccount({ ...session, base, computer });
+      const signedIn: Account = { ...session, base, computer };
+      this.setAccount(signedIn);
       await this.saveAccount();
       await this.context.globalState.update("remoteWorkspace.lastBase", base);
+      if (enrollment) {
+        signedIn.host = await loadHostInstance(this.context, base, session.userId, computer);
+        if (!signedIn.host) await this.enroll(signedIn, password).catch(() => {});
+      }
+      if (related) {
+        // The login and the new record are already saved. A refused link leaves two separate records, not a failed login.
+        try {
+          if (!signedIn.host) throw new Error("HOST_PROOF_REQUIRED");
+          await relateComputer(signedIn, related.id, true, password, ui, language);
+        } catch (error) {
+          ui.assertActive();
+          await ui.showWarningMessage(pairing.notLinked(officeErrorCode(error)), { modal: true });
+        }
+      }
       await this.restoreBindings();
+      // A login from the status panel need not be followed by a new binding gesture.
+      if (this.bindings.length || this.inactiveBindings.length) await this.start();
     }
     return this.account;
   }
@@ -843,12 +1020,19 @@ export class RemoteWorkspaceService {
     const root = await workspaceURI(folder);
     if (owningFolder(candidates, root.cwd)?.cwd !== root.cwd || (requested && requested !== root.cwd)) return;
     ui.assertActive();
-    if (!await this.loginAccount(ui, recoveryRoute)) return;
+    const account=await this.loginAccount(ui, recoveryRoute);
+    if (!account) return;
     const chatArea = context.chatArea || (context.conversationId ? "parallel" : "main");
     const runtime = chatArea === "main" ? mainRemoteRuntime : context.conversationId ? remoteRuntime(context.conversationId) : undefined;
     if (!runtime || runtime.data.cwd !== root.cwd) throw new Error("TARGET_UNAVAILABLE");
     const identity = { chatArea, conversationId: runtime.data.conversationId };
-    const existing = this.bindings.find(binding => binding.workspacePath === root.workspacePath && this.matchesContext(binding, identity));
+    // A directory opt-in covers both tabs, but one tab can never donate its version or queue grant to the other.
+    const sameArea=[...this.bindings,...this.inactiveBindings].filter(b=>b.workspacePath===root.workspacePath && b.chatArea===chatArea);
+    const existing=sameArea.find(b=>b.conversationId===identity.conversationId && b.target===runtime.remoteTarget())
+      ?? sameArea.find(b=>b.conversationId===identity.conversationId) ?? sameArea.find(b=>b.directoryBinding);
+    const target=runtime.remoteTarget(), generation=this.generation;
+    const current=()=>this.account===account && !this.disposed && this.generation===generation && vscode.workspace.isTrusted &&
+      runtime.remoteTarget()===target && runtime.data.cwd===root.cwd && runtime.data.conversationId===identity.conversationId;
     const details = remoteOfficeLabels(this.manager.getResolvedUiLanguage()).directoryAccess;
     if ((await ui.showWarningMessage(l[9] + "\n\n" + details, { modal: true }, l[10])) !== l[10]) return;
     if (existing && existing.target !== runtime.remoteTarget()) {
@@ -858,6 +1042,7 @@ export class RemoteWorkspaceService {
     const binding: Binding = {
       directoryBinding: true,
       queueGrant: existing?.queueGrant ?? randomUUID(),
+      legacyRoute: existing?.legacyRoute,
       followLeft: chatArea === 'parallel' && getLeftChatView()?.session.activeId === runtime.data.conversationId,
       ...(existing?.directoryBinding && existing.artifactOptIn ? {artifactOptIn:existing.artifactOptIn} : {}),
       ...root,
@@ -871,10 +1056,36 @@ export class RemoteWorkspaceService {
         : 1,
     };
     ui.assertActive();
-    await this.ensure(binding, true);
+    if (!current()) throw Error('STALE_TARGET');
+    try {
+      await this.ensure(binding,true).catch(async error => {
+        if (!(error instanceof Error) || !SETTLED_HERE.includes(error.message) || !account.host || !current()) throw error;
+        await settleDirectory(account,root,{chatArea,conversationId:binding.conversationId,target:binding.target,targetVersion:binding.targetVersion},ui,language);
+        if (!current()) throw Error('STALE_TARGET');
+      });
+    }
+    catch (error) {
+      if (!(error instanceof Error) || error.message!=='STALE_TARGET' || !current()) throw error;
+      // Only an explicit bind can repair a missing or outdated version, never an automatic reconnect.
+      const known=await this.registeredTargets(account,[binding],current);
+      const row=known.get(bindingScope(binding));
+      if (!row || row.targetVersion<=binding.targetVersion) throw error;
+      ui.assertActive();
+      if (row.target!==binding.target) {
+        const labels=remoteOfficeLabels(language);
+        if ((await ui.showWarningMessage(labels.replace+'\n\n'+details,{modal:true},l[20]))!==l[20]) return;
+      }
+      ui.assertActive();
+      if (!current()) throw Error('STALE_TARGET');
+      binding.targetVersion=row.targetVersion+(row.target===binding.target?0:1);
+      await this.ensure(binding,true);
+    }
+    if (this.account!==account || this.disposed || this.generation!==generation) return;
     // Once explicit registration commits, retain its local evidence even if the modal was just closed.
+    this.inactiveBindings=this.inactiveBindings.filter(item=>bindingSlot(item)!==bindingSlot(binding) && bindingScope(item)!==bindingScope(binding));
     this.bindings = this.bindings
-      .filter((item) => bindingScope(item) !== bindingScope(binding))
+      .filter(item => bindingScope(item)!==bindingScope(binding) &&
+        !(item.directoryBinding && item.workspacePath===binding.workspacePath && item.chatArea===binding.chatArea))
       .concat(binding);
     await this.saveBindings();
     await this.start();
@@ -882,10 +1093,8 @@ export class RemoteWorkspaceService {
   }
   /** Store the account token separately from non-secret machine identity metadata. */
   private async saveAccount(): Promise<void> {
-    await this.context.secrets.store(
-      this.accountKey(),
-      JSON.stringify(this.account),
-    );
+    if (!this.account) return;
+    await this.context.secrets.store(this.accountKey(), accountRecord(this.account));
     if (this.account)
       await this.context.globalState.update(
         "remoteWorkspace.computer." +
@@ -896,10 +1105,12 @@ export class RemoteWorkspaceService {
   /** Ensure only an explicitly saved computer/path/target identity is registered remotely. */
   private async ensure(binding: Binding, confirmed = false, previous?: Binding): Promise<void> {
     const a = this.account!;
-    await remoteRequest(
+    const register = async () => remoteRequest<{hostEnrollmentV1?: boolean}>(
       a.base,
       "workspaces/ensure",
       {
+        // How this volume compares names matters only for a new grant, and only a verified product may report it.
+        ...(confirmed && a.host ? { root: await describeWorkspaceRoot(binding) } : {}),
         directoryBinding: binding.directoryBinding,
         computerID: a.computer.id,
         confirmed,
@@ -913,6 +1124,12 @@ export class RemoteWorkspaceService {
       },
       a,
     );
+    const receipt = await register().catch(async error => {
+      if (!(error instanceof Error) || error.message !== 'HOST_PROOF_REQUIRED' || !a.host) throw error;
+      await this.renewHost(a);
+      return register();
+    });
+    this.hostEnrollment = receipt?.hostEnrollmentV1 === true;
   }
   /** Initialize durable receipts and coalesce live progress without starving updates or replaying prompts. */
   private async start(): Promise<void> {
@@ -920,33 +1137,79 @@ export class RemoteWorkspaceService {
     this.disconnect();
     this.reconnectAttempts = 0;
     const a = this.account, generation = this.generation, bindings = this.bindings;
-    this.journal = new CommandJournal(
-      path.join(
-        this.context.globalStorageUri.fsPath,
-        "remote-workspace",
-        this.accountScope(),
-        hash(
-          this.context.storageUri?.fsPath ??
-            JSON.stringify(this.context.workspaceState.get(BINDINGS_KEY, {})),
-        ),
-        "commands.json",
-      ),
-    );
-    await this.journal.load();
+    const directory=hash(this.context.storageUri?.fsPath ?? JSON.stringify(this.context.workspaceState.get(BINDINGS_KEY, {})));
+    const journalFile=(scope:string)=>path.join(this.context.globalStorageUri.fsPath,'remote-workspace',scope,directory,'commands.json');
+    const legacy=remoteRouteForURL(a.base) ? [journalFile(ownerScope(a,'cn')),journalFile(ownerScope(a,'global'))] : [];
+    const journal=new CommandJournal(journalFile(this.accountScope()),legacy);
+    await journal.load();
+    a.host ??= await loadHostInstance(this.context,a.base,a.userId,a.computer).catch(()=>undefined);
+    if (this.disposed || this.generation!==generation || this.account!==a || this.bindings!==bindings) return;
+    this.journal=journal;
     await this.resumeConnection(a, generation, bindings);
   }
+  /** A conflicting pair of old route records must not race to overwrite the live directory. */
+  private async registeredTargets(a:Account,rows:Binding[],current:()=>boolean):Promise<Map<string,PresenceRow>> {
+    const targets=new Map<string,PresenceRow>();
+    let after='';
+    do {
+      const page=await remoteRequest<{items:PresenceRow[];nextAfter?:string}>(a.base,
+        'workspaces'+(after?'?after='+encodeURIComponent(after):''),undefined,a);
+      if (!current()) throw new OfficeCancelled();
+      if (!Array.isArray(page?.items)) throw Error('INVALID_RESPONSE');
+      for (const row of page.items) {
+        if (row.computerId!==a.computer.id || !Number.isSafeInteger(row.targetVersion) || row.targetVersion<1) continue;
+        for (const binding of rows) {
+          if (bindingScope(row)===bindingScope(binding) && !!row.directoryBinding===!!binding.directoryBinding) targets.set(bindingScope(row),row);
+        }
+      }
+      if (!page.nextAfter) break;
+      if (typeof page.nextAfter!=='string' || page.nextAfter<=after) throw Error('INVALID_RESPONSE');
+      after=page.nextAfter;
+    } while (current());
+    return targets;
+  }
+
   /** Retry only directory verification, never journal loading or command dispatch. */
   private async resumeConnection(a: Account, generation: number, bindings: Binding[]): Promise<void> {
     const current = () => !this.disposed && this.account === a && this.generation === generation && this.bindings === bindings;
+    const accepted:Binding[]=[], rejected:Binding[]=[];
+    let refusal='';
     try {
-      for (const binding of bindings) { if (!current()) return; await this.ensure(binding); }
+      const candidates=[...bindings];
+      if (this.inactiveBindings.length) {
+        const known=await this.registeredTargets(a,this.inactiveBindings,current);
+        if (!current()) return;
+        for (const binding of this.inactiveBindings) {
+          const row=known.get(bindingScope(binding));
+          if (row && row.target===binding.target && row.targetVersion===binding.targetVersion) candidates.push(binding);
+          else rejected.push(binding);
+        }
+      }
+      for (const binding of candidates) {
+        if (!current()) return;
+        try { await this.ensure(binding); accepted.push(binding); }
+        catch (error) {
+          if (!(error instanceof Error) || !['STALE_TARGET','BIND_CONFIRM_REQUIRED','UNRESOLVED_TASK',...DIRECTORY_REFUSALS].includes(error.message)) throw error;
+          if (DIRECTORY_REFUSALS.includes(error.message)) refusal=error.message;
+          rejected.push(binding);
+        }
+      }
     } catch (error) {
       if (!current()) return;
-      if (!(error instanceof Error) || !(error.message === 'REMOTE_TRANSPORT_ERROR' || temporaryStatus((error as {statusCode?: number}).statusCode))) throw error;
+      if (!(error instanceof Error) || !(error.message === 'REMOTE_TRANSPORT_ERROR' || error.message === 'REMOTE_TIMEOUT' || temporaryStatus((error as {statusCode?: number}).statusCode))) throw error;
       this.lastError = 'REMOTE_TRANSPORT_ERROR';
       this.scheduleReconnect(() => { void this.resumeConnection(a, generation, bindings).catch(() => { if (current()) this.lastError = 'REMOTE_BINDING_UNAVAILABLE'; }); });
       return;
     }
+    if (!current()) return;
+    if (rejected.length || this.inactiveBindings.length) {
+      const activeSlots=new Set(accepted.map(bindingSlot));
+      this.inactiveBindings=rejected.filter(b=>!activeSlots.has(bindingSlot(b)));
+      this.bindings=bindings=accepted;
+      if (!accepted.length) {this.lastError=refusal || 'REMOTE_BINDING_UNAVAILABLE';return;}
+    }
+    // An upgraded extension enrolls once here, after the controller has answered. It changes no binding.
+    if (!a.host && this.hostEnrollment) await this.enroll(a).catch(()=>{});
     if (!current()) return;
     // Restore and new setup both reach this point only after the controller confirms the saved directories.
     await this.provisionArtifactGrants().catch(() => { this.lastError = 'ARTIFACT_UNAVAILABLE'; });
@@ -975,12 +1238,12 @@ export class RemoteWorkspaceService {
   /** Schedule exactly one generation-fenced retry; authentication and revocation never enter this path. */
   private scheduleReconnect(retry: () => void): void {
     const generation = this.generation, account = this.account;
-    if (this.disposed || this.reconnect || !account || !this.bindings.length || account.expiresAt <= Date.now()) return;
+    if (this.disposed || this.reconnect || !account || (!this.bindings.length && !this.inactiveBindings.length) || account.expiresAt <= Date.now()) return;
     const delay = Math.min(60000, 5000 * 2 ** Math.min(this.reconnectAttempts++, 4)) + Math.random() * 2000;
     this.socketDiagnostics?.retry(delay);
     this.reconnect = setTimeout(() => {
       this.reconnect = undefined;
-      if (!this.disposed && this.generation === generation && this.account === account && account.expiresAt > Date.now() && this.bindings.length) retry();
+      if (!this.disposed && this.generation === generation && this.account === account && account.expiresAt > Date.now() && (this.bindings.length || this.inactiveBindings.length)) retry();
     }, delay);
   }
   /** Establish one authenticated socket; transient handshake failures share the close retry policy. */
@@ -1022,9 +1285,11 @@ export class RemoteWorkspaceService {
         if (typeof frame.epoch !== 'string' || !frame.epoch || !this.account) { socket.close(); return; }
         this.epoch = frame.epoch;
         this.seq = 0;
+        this.transcriptDiagnostics = new TranscriptDiagnostics(frame.connectionId);
         const account = this.account;
         if (this.splitServer || this.fileResultServer) {
           this.split = new SplitPublisher(this.epoch, {
+            diagnostics: this.transcriptDiagnostics,
             wait: kind => this.budget.wait(kind), nextSeq: () => ++this.seq,
             secrets: () => this.projectionSecrets(account), send: (value, kind) => this.send(value,kind),
             refresh: scope => { this.sentStatuses.delete(scope); this.sentSnapshots.delete(scope); void this.publish(); },
@@ -1035,6 +1300,7 @@ export class RemoteWorkspaceService {
         this.imageFailures.clear();
         this.conflicts.clear();
         this.ownershipRead = undefined;
+        this.hostRenewed = false;
         this.retryConflictsOnPublish = false;
         this.lastError = "";
         fileResults()?.refresh();
@@ -1096,14 +1362,20 @@ export class RemoteWorkspaceService {
       } else if (frame.type === "workspace.revoked") {
         this.queueAuthority.invalidate(frame);
         this.releaseQueueEdits();
+        const revokedBinding=(binding:Binding)=>frame.directoryBinding ? binding.workspacePath === frame.workspacePath : bindingScope(binding) === bindingScope(frame);
+        this.inactiveBindings=this.inactiveBindings.filter(binding=>!revokedBinding(binding));
         this.bindings = this.bindings.filter(binding => {
-          const revoked = frame.directoryBinding ? binding.workspacePath === frame.workspacePath : bindingScope(binding) === bindingScope(frame);
+          const revoked = revokedBinding(binding);
           if (revoked) this.dropTranscript(bindingScope(binding));
           return !revoked;
         });
         void this.saveBindings();
       } else if (frame.type === "error") {
         const code = String(frame.code);
+        if (frame.recordsVersion === undefined && typeof frame.workspacePath === 'string' && !frame.commandId &&
+            ['INVALID_RECORD','INVALID_IMAGE','SNAPSHOT_TOO_LARGE'].includes(code)) {
+          this.transcriptDiagnostics?.legacy(frame, code);
+        }
         if (frame.recordsVersion !== undefined && !['COMPUTER_AUTH_REQUIRED','UNAUTHORIZED'].includes(code)) {
           if (!this.split?.reply(frame)) return;
           if (!['RECEIVER_CONFLICT','STALE_TARGET','NOT_FOUND','FORBIDDEN'].includes(code)) return;
@@ -1111,7 +1383,7 @@ export class RemoteWorkspaceService {
           this.sentStatuses.delete(bindingScope(frame));
           this.retryPublication('status');
         }
-        if (frame.workspacePath && ['STALE_TARGET','NOT_FOUND','RECEIVER_CONFLICT','FORBIDDEN'].includes(code)) {
+        if (frame.workspacePath && ['STALE_TARGET','NOT_FOUND','RECEIVER_CONFLICT','FORBIDDEN','DIRECTORY_OWNED'].includes(code)) {
           this.queueAuthority.invalidate(frame);
           this.dropTranscript(bindingScope(frame));
         } else if (typeof frame.workspacePath === 'string' && !frame.commandId) {
@@ -1139,6 +1411,13 @@ export class RemoteWorkspaceService {
       (_request: unknown, response: { statusCode?: number }) => {
         if (generation !== this.generation) return;
         this.lastError = 'REMOTE_HTTP_' + response.statusCode;
+        if (response.statusCode === 403 && this.account?.host && !this.hostRenewed) {
+          // Only the product credential may be outdated. Renew it once and reconnect; a refused login still ends here.
+          this.hostRenewed = true;
+          void this.renewHost(this.account).catch(() => {});
+          socket.close();
+          return;
+        }
         if (!temporaryStatus(response.statusCode)) { this.disconnect(); return; }
         // ws delegates rejected upgrades to this listener; closing aborts the handshake.
         socket.close();
@@ -1160,6 +1439,7 @@ export class RemoteWorkspaceService {
     });
   }
   private dropTranscript(scope: string): void {
+    this.transcriptDiagnostics?.remove(scope);
     this.split?.remove(scope);
     this.sentStatuses.delete(scope);
     this.sentSnapshots.delete(scope);
@@ -1167,6 +1447,7 @@ export class RemoteWorkspaceService {
     for (const b of this.waitingImages.keys()) if (bindingScope(b) === scope) this.waitingImages.delete(b);
   }
   private resetTranscripts(): void {
+    this.transcriptDiagnostics = undefined;
     this.releaseFileWatch?.(); this.releaseFileWatch=undefined;
     this.split?.close(); this.split = undefined;
     this.sentSnapshots.clear(); this.sentStatuses.clear();
@@ -1189,7 +1470,14 @@ export class RemoteWorkspaceService {
     const socket = this.socket;
     if (socket?.readyState !== 1 || !this.epoch) return 'offline';
     const raw = JSON.stringify(value);
-    if (Buffer.byteLength(raw) > FRAME_BYTES) { this.lastError = 'FRAME_TOO_LARGE'; return 'oversize'; }
+    const bytes = Buffer.byteLength(raw);
+    const diagnostics = this.transcriptDiagnostics;
+    const result = this.writeFrame(socket, raw, bytes, kind);
+    if (diagnostics && isSnapshotFrame(value)) diagnostics.snapshot(value, bytes, result);
+    return result;
+  }
+  private writeFrame(socket: SocketLike, raw: string, bytes: number, kind: FrameClass): SendResult {
+    if (bytes > FRAME_BYTES) { this.lastError = 'FRAME_TOO_LARGE'; return 'oversize'; }
     if (socket.bufferedAmount > 512 * 1024) {
       this.lastError = 'REMOTE_BACKPRESSURE';
       socket.close(); return 'failed';
@@ -1205,11 +1493,14 @@ export class RemoteWorkspaceService {
       socket.close(); return 'failed';
     }
   }
-  private cachedCompletion(message: ChatMessage) {
+  private cachedCompletion(message: ChatMessage, binding: Binding) {
     let entry = this.imageCompletions.get(message);
     if (!entry || entry.text !== message.text) {
       entry = { text: message.text, key: randomUUID(), value: imageCompletion(message) };
       this.imageCompletions.set(message, entry);
+      if (entry.value || message.text?.startsWith('[image-generation-result]\n')) {
+        this.transcriptDiagnostics?.image(binding, entry.value?.images);
+      }
     }
     return entry;
   }
@@ -1217,7 +1508,7 @@ export class RemoteWorkspaceService {
   private projectImages(message: ChatMessage, binding: Binding, account: Account, generation: number,
     selected?: () => boolean, changed = notifyRemoteChange): RemoteImageRecord | undefined {
     if (message.role !== 'user' || message.pending) return undefined;
-    const entry = this.cachedCompletion(message);
+    const entry = this.cachedCompletion(message, binding);
     const result = entry.value;
     if (!result) return undefined;
     const images: RemoteImage[] = [];
@@ -1239,21 +1530,24 @@ export class RemoteWorkspaceService {
       const current = () => !this.disposed && generation === this.generation && this.account === account && this.bindings.includes(binding)
         && this.bindingRuntime(binding)?.remoteTarget() === binding.target && entry.text === message.text
         && !this.conflicts.has(bindingScope(binding)) && (!selected || selected());
+      const diagnostics = this.transcriptDiagnostics, attempts = (failure?.attempts ?? 0) + 1;
       const job = Promise.resolve().then(async () => {
         if (!current()) return;
+        diagnostics?.upload(binding, 'started', attempts);
         try {
           const uploaded = await uploadRemoteImage(account, binding, image.src, image.mimeType);
           if (current()) {
+            diagnostics?.upload(binding, 'uploaded', attempts, 200);
             this.imageFailures.delete(key);
             this.uploadedImages.set(key, uploaded);
             if (this.uploadedImages.size > 320) this.uploadedImages.delete(this.uploadedImages.keys().next().value!);
-          }
+          } else diagnostics?.upload(binding, 'discarded', attempts);
         } catch (error) {
           if (current()) {
-            const attempts = (failure?.attempts ?? 0) + 1;
-            const temporary = error instanceof Error && error.message === 'IMAGE_OUTPUT_UNAVAILABLE';
-            this.imageFailures.set(key, { attempts, retryAfter: temporary && attempts < 3 ? Date.now() + 5000 * 2 ** (attempts - 1) : Infinity });
-          }
+            const retry = error instanceof Error && error.message === 'IMAGE_OUTPUT_UNAVAILABLE' && attempts < 3;
+            diagnostics?.upload(binding, retry ? 'retry' : 'failed', attempts, error instanceof Error ? (error as {statusCode?:number}).statusCode : undefined);
+            this.imageFailures.set(key, { attempts, retryAfter: retry ? Date.now() + 5000 * 2 ** (attempts - 1) : Infinity });
+          } else diagnostics?.upload(binding, 'discarded', attempts);
         }
       }).finally(() => {
         this.imageJobs.delete(key);
@@ -1327,11 +1621,12 @@ export class RemoteWorkspaceService {
     const target = runtime.remoteTarget();
     const action = this.registering.then(async () => {
       if (!current() || runtime.remoteTarget() !== target || runtime.data.cwd !== grant.cwd || !vscode.workspace.isTrusted) throw Error('STALE_TARGET');
+      if (this.inactiveBindings.some(b=>b.workspacePath===grant.workspacePath && b.chatArea===area)) throw Error('STALE_TARGET');
       const previous = this.bindings.find(b => b.workspacePath === grant.workspacePath && b.chatArea === area);
       const changed = previous && (previous.target !== target || previous.conversationId !== runtime.data.conversationId);
       const binding: Binding = { ...grant, chatArea: area, conversationId: runtime.data.conversationId, sessionId: runtime.data.cliSessionId,
         target, targetVersion: previous ? previous.targetVersion + (changed ? 1 : 0) : 1, followLeft,
-        queueGrant: previous?.queueGrant ?? randomUUID() };
+        queueGrant: previous?.queueGrant ?? randomUUID(), legacyRoute: previous?.legacyRoute };
       // Preserve the exact grant (including older optional fields) for a no-op confirmation.
       const unchanged = previous && !changed && previous.directoryBinding && previous.sessionId === binding.sessionId && !!previous.followLeft === followLeft && previous.artifactOptIn === binding.artifactOptIn;
       await this.ensure(unchanged ? previous : binding, false, changed && previous.directoryBinding ? previous : undefined);
@@ -1364,7 +1659,7 @@ export class RemoteWorkspaceService {
 
   /** Reuse the existing transcript redaction inputs for on-demand desktop queue projections. */
   private async projectionSecrets(a: Account): Promise<string[]> {
-    const secrets = [a.token, a.computer.credential];
+    const secrets = [a.token, a.computer.credential, ...(a.host ? [a.host.credential] : [])];
     for (const provider of this.manager.listProviders()) {
       const configured = await this.manager.getProviderWithSecret(provider.id);
       if (configured?.apiKey) secrets.push(configured.apiKey);
@@ -1406,7 +1701,7 @@ export class RemoteWorkspaceService {
     publisher.register({route, runtime, current, fileGrant, files, synced, project:(secrets, envelope, rows) => {
       const index=rows.length ? indexFiles(rows,secrets) : undefined;
       if (!this.splitServer) return {snapshot:{records:this.mixedRecords(binding,runtime,account,generation,secrets,index)}};
-      const select = () => selectTranscriptSlots(runtime.data.messages, secrets, message => this.cachedCompletion(message).value,index);
+      const select = () => selectTranscriptSlots(runtime.data.messages, secrets, message => this.cachedCompletion(message, binding).value,index);
       const selected = select();
       const generated = new Map<string, RemoteImageRecord>();
       for (const message of selected.imageSources) {
@@ -1430,12 +1725,17 @@ export class RemoteWorkspaceService {
     const scope = bindingScope(binding);
     const records = this.mixedRecords(binding,runtime,account,generation,secrets);
     const fingerprint = hash(JSON.stringify([binding.target,binding.targetVersion,runtime.data.cliSessionId,records]));
-    if (this.sentSnapshots.get(scope) === fingerprint || this.rejectedLegacy.get(scope) === fingerprint) return;
+    if (this.sentSnapshots.get(scope) === fingerprint) return;
+    if (this.rejectedLegacy.get(scope) === fingerprint) {
+      this.transcriptDiagnostics?.suppressedLegacy(binding);
+      return;
+    }
     this.rejectedLegacy.delete(scope);
     if (this.split) {
       const ids = new Set<string>();
       for (const record of records) {
         if (!record.id || Buffer.byteLength(record.id)>128 || ids.has(record.id) || (record.images?.length ?? 0)>16) {
+          this.transcriptDiagnostics?.invalidLegacy(binding);
           this.lastError = 'TRANSCRIPT_INVALID'; return;
         }
         ids.add(record.id);
@@ -1447,26 +1747,27 @@ export class RemoteWorkspaceService {
     if (result === 'sent') this.sentSnapshots.set(scope,fingerprint);
     else if (result === 'oversize') this.lastError = 'TRANSCRIPT_TOO_LARGE';
   }
-  /** Publish one current snapshot; durable result evidence remains in the journal until server acknowledgement. */
-  private async publishLatest(): Promise<void> {
+  /** Manual queue reads share the normal status projection, but never follow a different
+   * desktop, flush transcripts/receipts, or consume a pending heartbeat for other areas. */
+  private async publishLatest(probe?: {binding:Binding; current():boolean}): Promise<boolean> {
     const generation = this.generation, epoch = this.epoch, publisher = this.split;
-    const forceStatus = this.forceStatus;
-    this.forceStatus = false;
+    const forceStatus = !!probe || this.forceStatus;
+    const probeConflicts = !probe && this.retryConflictsOnPublish;
+    if (!probe) this.forceStatus = this.retryConflictsOnPublish = false;
     const account = this.account;
     const current = () => !this.disposed && generation === this.generation && this.account === account && !!epoch
-      && this.epoch === epoch && publisher === this.split;
+      && this.epoch === epoch && publisher === this.split && (!probe || probe.current());
     const journal = this.journal;
-    const probeConflicts = this.retryConflictsOnPublish;
-    this.retryConflictsOnPublish = false;
+    let published = false;
     await Promise.resolve().then(async () => {
         if (!current() || !account || !journal || account.expiresAt <= Date.now()) return;
         const a = account;
         const secrets = await this.projectionSecrets(a);
         if (!current()) return;
-        await this.followDesktop(generation, account);
+        if (!probe) await this.followDesktop(generation, account);
         if (!current()) return;
         const probes = new Map<string, StatusProbe>();
-        for (const binding of this.bindings) {
+        for (const binding of probe ? [probe.binding] : this.bindings) {
           if (!current()) return;
           if (!this.bindings.includes(binding)) continue;
           const scope = bindingScope(binding), conflict = this.conflicts.get(scope);
@@ -1475,9 +1776,6 @@ export class RemoteWorkspaceService {
             same =
               runtime?.data.cwd === binding.cwd &&
               runtime.remoteTarget() === binding.target;
-          const runId = same && vscode.workspace.isTrusted ? runtime.remoteRunID?.() || "" : "";
-          const running = !!same && (runtime.remoteBusy() || this.stopping.has(runtime) || !!runId);
-          const ready = !!same && runtime.remoteReady() && vscode.workspace.isTrusted && !runtime.remotePreparing?.() && !this.restarting.has(runtime);
           const route: TranscriptRoute = {
             computerId: a.computer.id,
             workspacePath: binding.workspacePath,
@@ -1501,6 +1799,11 @@ export class RemoteWorkspaceService {
               if (!live()) { if (current()) this.retryPublication('status'); continue; }
             }
           }
+          // Sample the run and version together, after any asynchronous grant check.
+          if (!current()) return;
+          const runId = same && vscode.workspace.isTrusted ? runtime.remoteRunID?.() || "" : "";
+          const running = !!same && ((runtime.remoteTurnBusy?.() ?? runtime.remoteBusy()) || this.stopping.has(runtime) || !!runId);
+          const ready = !!same && runtime.remoteReady() && vscode.workspace.isTrusted && !runtime.remotePreparing?.() && !this.restarting.has(runtime);
           const status = {
             type: 'workspace.status', ...route,
             ...(split ? {splitRecordsV1:true} : {}),
@@ -1524,7 +1827,7 @@ export class RemoteWorkspaceService {
             queueVersion: this.queueServer && binding.queueGrant && same && vscode.workspace.isTrusted ? runtime.remoteQueueVersion?.() : undefined,
             taskFlowVersion: this.flowServer && this.queueServer && same && binding.directoryBinding && binding.queueGrant
               && this.directoryQueueBinding(runtime) === this.queueBinding(a, binding) ? runtime.remoteTaskFlow?.()?.version : undefined,
-            canRestartCli: !!same && vscode.workspace.isTrusted && !!runtime.restartRemote && !running && !runtime.remotePreparing?.() && !runtime.remoteWaitingApproval() && !this.restarting.has(runtime),
+            canRestartCli: !!same && vscode.workspace.isTrusted && !!runtime.restartRemote && !running && !runtime.remoteBusy() && !runtime.remotePreparing?.() && !runtime.remoteWaitingApproval() && !this.restarting.has(runtime),
           };
           const previousStatus = this.sentStatuses.get(scope);
           const digest = publisher ? hash(JSON.stringify(status)) : '';
@@ -1533,16 +1836,18 @@ export class RemoteWorkspaceService {
             const statusSeq = ++this.seq;
             const requestId = this.unifiedQueue && same && binding.queueGrant && runtime.remoteQueueReady?.() && vscode.workspace.isTrusted
               ? this.queueAuthority.probe({runtime,binding:this.queueBinding(a,binding),route:{...route,epoch}}) : undefined;
-            const sent = this.send({...status,seq:statusSeq,requestId}, 'status');
+            const sent = this.send({...status,seq:statusSeq,requestId,...(probe ? {refreshStatus:true} : {})}, 'status');
             if (sent === 'limited' || sent === 'offline' || sent === 'failed' || sent === 'oversize') {
               this.sentStatuses.delete(scope);
               if (publisher) publisher.remove(scope);
               continue;
             }
+            published=true;
             if (publisher) this.sentStatuses.set(scope,{digest,at:Date.now(),runtime,sessionId:route.sessionId,fileGrant});
             if (fileGrant !== previousStatus?.fileGrant) {
               this.sentSnapshots.delete(scope); this.rejectedLegacy.delete(scope);
             }
+            if (probe) return;
             if (conflict) {
               conflict.firstProbeSeq ??= statusSeq;
               probes.set(scope, { binding, marker: conflict });
@@ -1590,6 +1895,7 @@ export class RemoteWorkspaceService {
           if (generation !== this.generation || this.account !== account)
             return;
         }
+        if (probe) return;
         if (probes.size && this.epoch && generation === this.generation && this.account === account) {
           this.socketDiagnostics?.binding('status_probe');
           void this.confirmStatusProbes(probes, account, generation, this.epoch);
@@ -1625,8 +1931,12 @@ export class RemoteWorkspaceService {
         if (current()) await publisher?.flush(secrets);
       })
       .catch(() => {
-        if (current() && publisher) { this.lastError = 'TRANSCRIPT_RETRY'; this.retryPublication('status'); }
+        if (!probe && current() && publisher) {
+          this.transcriptDiagnostics?.failure({}, 'TRANSCRIPT_RETRY', 'prepare');
+          this.lastError = 'TRANSCRIPT_RETRY'; this.retryPublication('status');
+        }
       });
+    return published;
   }
   /** Reply only to an existing local AskUserQuestion, fenced by binding, owner epoch and delivery deadline. */
   private async answerQuestionFrame(frame: any, generation: number): Promise<void> {
@@ -1790,6 +2100,8 @@ export class RemoteWorkspaceService {
       if (!current() || !runtime?.receiveRemoteQueue) throw Error('STALE_TARGET');
       const intent = parseRemoteQueueInput(frame.queue);
       if ((intent.op === 'preview') !== (frame.type === 'queue.preview')) throw Error('INVALID_REQUEST');
+      if (frame.refreshStatus && intent.op !== 'read') throw Error('INVALID_REQUEST');
+      const manual = frame.refreshStatus === true && intent.op === 'read';
       const key = `${prefix}:${intent.itemId ?? ''}`;
       const endEdit = () => {
         const old = this.queueEdits.get(key);
@@ -1812,10 +2124,10 @@ export class RemoteWorkspaceService {
         models,unified:this.unifiedQueue,
         taskFlow:this.flowServer && binding?.directoryBinding === true ? () =>
           this.directoryQueueBinding(runtime) === grant ? runtime.remoteTaskFlow?.() : undefined : undefined,
-        account:hash(JSON.stringify([account.base,account.userId])),
+        account:hash(JSON.stringify([identitySeed(account.base,binding!.legacyRoute),account.userId])),
         binding:grant,
         desktopSecrets:binding?.directoryBinding === true ? () => this.projectionSecrets(account) : undefined,
-        editor:`remote:${prefix}`,current,liveGrant,runAfterReply:fn => {start=fn;},endEdit,
+        editor:`remote:${prefix}`,current,liveGrant,runAfterReply:fn => {if (!manual) start=fn;},endEdit,
         sendPreview:bytes=>sendQueuePreview(account,frame.relayId,frame.deadline,bytes,intent.resourceId?.endsWith('.md')),
         downloadImage:(ref,index) => downloadQueueImage(account,frame.relayId,ref,index,frame.deadline),
         trackEdit:detach => {
@@ -1825,6 +2137,11 @@ export class RemoteWorkspaceService {
           timer.unref(); this.queueEdits.set(key,{prefix,detach,timer});
         }
       });
+      // On this ordered socket the controller processes the fresh status before queue.reply.
+      // Do not dispatch, release edits or replay a task to make a stale display look idle.
+      if (manual && current() && binding && !await this.publishLatest({binding,current})) {
+        code = 'QUEUE_UNAVAILABLE'; result = undefined;
+      }
       if (!current()) { code = 'QUEUE_OUTCOME_UNKNOWN'; result = undefined; }
     } catch (error) {
       const detail = error instanceof Error ? error.message : '';
@@ -2043,7 +2360,9 @@ export class RemoteWorkspaceService {
     );
     // A successful DELETE belongs to its original owner, not the account active on receipt.
     if (!stillOwner() || !this.bindings.includes(binding.value)) return;
-    this.bindings = this.bindings.filter((item) => binding.value.directoryBinding ? item.workspacePath !== binding.value.workspacePath : item !== binding.value);
+    const keep=(item:Binding)=>binding.value.directoryBinding ? item.workspacePath!==binding.value.workspacePath : item!==binding.value;
+    this.inactiveBindings=this.inactiveBindings.filter(keep);
+    this.bindings = this.bindings.filter(keep);
     await this.saveBindings();
     if (stillOwner()) await this.start();
   }

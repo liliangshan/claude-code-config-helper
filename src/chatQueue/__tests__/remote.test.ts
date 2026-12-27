@@ -311,6 +311,28 @@ test('a long queue reports the real waiting count independent of the 12-row snap
 });
 
 /** Revalidate the original physical turn even when the public queue version is unchanged. */
+test('a remote force stop can end one idle wait without stopping the CLI or clearing a manual hold',async t=>{
+    const root=await mkdtemp(join(tmpdir(),'queue-wait-'));
+    let attempt='original',released=0;
+    const q=await ChatQueue.open(root,identity,{isCurrent:()=>true,canWrite:()=>true,canDispatchRemote:()=>true,
+        followUp:()=>({attempt,release(){released++;}})});
+    t.after(async()=>{await q.close();await rm(root,{recursive:true,force:true});});
+    const c:RemoteQueueContext={account:'a'.repeat(64),binding:'b'.repeat(64),editor:'phone',current:()=>true,liveGrant:()=>true,
+        unified:true,forceAllowed:()=>true,continueAllowed:()=>true,trackEdit(){},endEdit(){},runAfterReply(){}};
+    const apply=(r:RemoteQueueInput)=>remoteQueueOperation(q,{...r,queueId:q.id},c,async()=>assert.fail('live stop'),()=>'',()=>{},
+        {session:()=>'original-session',outcome:()=>'unknown',release:()=>assert.fail('idle cleanup'),forceNext:async()=>assert.fail('CLI stop')});
+    const grant=(await apply({op:'submit',submissionId,prompt:'A',draftRevision:1})).dispatch!;
+    await q.write(grant,()=>({runId:grant.executionId}));await q.submit('next','B');await q.pause();
+    const read=async()=> (await apply({op:'read'})).snapshot!.items[0];
+    const row=await read();assert.ok(row.forceId && row.continueId && row.forceId!==row.continueId && !row.canStopItem);
+    const request={op:'forceNext' as const,queueVersion:q.version,itemId:row.itemId,itemRevision:row.revision,forceId:row.forceId};
+    await assert.rejects(apply({...request,forceId:row.continueId}),/STALE_TARGET/);
+    attempt='replacement';await assert.rejects(apply(request),/STALE_TARGET/);assert.equal(released,0);
+    await apply({...request,forceId:(await read()).forceId});assert.equal(released,1);
+    assert.deepEqual(q.snapshot().items.map(i=>i.state),['cancelled','waiting']);assert.equal(q.snapshot().pausedReason,'manual');
+    await assert.rejects(apply(request));assert.equal(released,1);assert.equal(await q.claim(),undefined);
+});
+
 test('forceNext: no fallback, no stale turn, no implicitly resumed manual hold',async t=>{
     const root=await mkdtemp(join(tmpdir(),'force-next-'));
     const q=await ChatQueue.open(root,identity,{isCurrent:()=>true,canWrite:()=>true,canDispatchRemote:()=>true});

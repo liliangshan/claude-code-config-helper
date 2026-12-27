@@ -84,7 +84,7 @@ for (const mode of ['refuse','revoked','repeat','manual','private','restart','ra
     await q.finish(first,'failed',first.executionId);await until(()=>wire.length===1);
     if(mode==='manual')await q.submit('next','B');
     const before=q.snapshot();assert.equal(before.displayBatch?.rows[0].itemId,first.itemId);
-    const reserve=()=>q.continueRemote(first.itemId,first.revision,q.version,binding,'one',()=>valid,()=>undefined);
+    const reserve=()=>q.continueAttempt(first.itemId,first.revision,q.version,binding,'one',()=>valid,()=>undefined);
     if(mode==='raced'){
         const save=QueueStore.prototype.save;
         t.mock.method(QueueStore.prototype,'save',async function(this:QueueStore,s:Parameters<typeof save>[0]){
@@ -130,6 +130,27 @@ test('delayed registration does not strand an idle submission; crash recovery em
         if(!n)await q.close();
     }
     assert.deepEqual(notices,['unknown']);
+});
+
+test('a changed wait during force-stop fsync restores the original receipt and answer',async t=>{
+    const root=await storage();let wait='first',releases=0;
+    const q=await ChatQueue.open(root,identity,{isCurrent:()=>true,canWrite:()=>true,desktopBinding:()=>binding,
+        captureHistory:()=>({area:'main',rootKey:'f'.repeat(64),write:async()=>{}}),
+        followUp:()=>({attempt:wait,release:()=>{releases++;}})});
+    cleanup(t,root,()=>q.close());
+    const grant=(await q.submit('one','A')).dispatch!;await q.submit('two','B');
+    await q.write(grant,()=>({runId:grant.executionId}));
+    q.trackAssistant(grant.executionId,{role:'assistant',id:'answer',createdAt:1,segments:[{kind:'markdown',text:'verified answer'}]});
+    const save=QueueStore.prototype.save;
+    const race=t.mock.method(QueueStore.prototype,'save',async function(this:QueueStore,s:Parameters<typeof save>[0]){
+        await save.call(this,s);wait='changed';
+    });
+    const row=q.snapshot().items[0];
+    await assert.rejects(q.stopWait(row,wait,()=>true),/STALE_TARGET/);race.mock.restore();
+    assert.equal(releases,0);assert.equal(q.nextResult(binding),undefined);assert.equal(q.snapshot().activeItemId,grant.itemId);
+    assert.ok(await q.finish(grant,'succeeded',grant.executionId));
+    assert.equal(q.snapshot().displayBatch?.rows[0].resultPreview,'verified answer');
+    assert.equal((await q.claim())?.text,'B');
 });
 
 test('a delayed verified result keeps a resumable hold, never an orphaned review button',async t=>{

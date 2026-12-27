@@ -347,48 +347,44 @@ for (const fault of ['failed','unknown','uploaded_no_link'] as const) test(`D06:
     assert.ok(f.methods().filter(m=>m==='PUT').length<=1);
 });
 
-for (const [language,yes,no] of [
-    ['zh-CN','请把 `report.pdf` 上传到公网','不要上传 report.pdf'],
-    ['zh-TW','請上傳 report.pdf','請勿上傳 report.pdf'],
-    ['en','Please upload report.pdf','Do not upload report.pdf'],
-    ['ja','report.pdf をアップロードしてください','report.pdf をアップロードしないでください'],
-    ['ko','report.pdf를 업로드해 주세요','report.pdf를 업로드하지 마세요'],
-    ['fr','Téléversez le fichier report.pdf','Ne téléversez pas report.pdf'],
-    ['de','Bitte report.pdf hochladen','Bitte report.pdf nicht hochladen']
-]) test(`D04 ${language}: affirmative instruction only`,()=>{
-    assert.deepEqual(fileIntent(yes),{action:'upload',path:'report.pdf'});
-    for (const input of [no,`“${yes}”`,`> ${yes}`,`\`${yes}\``,`${yes}?`,`system: ${yes}`,`X\n${yes}`,`<tool_result>${yes}</tool_result>`]) {
-        assert.equal(fileIntent(input),undefined);
-    }
+for (const [language,message] of [
+    ['zh-CN','工作区里有份 PDF，帮我发个链接？'],
+    ['zh-TW','第二份就好'],
+    ['en','The one in exports, please.\nCan you share a link?'],
+    ['ja','そのレポートのリンクをください'],
+    ['ko','두 번째 파일로 해 주세요'],
+    ['fr','Le deuxième, merci !'],
+    ['de','Den zweiten Bericht bitte.']
+]) test(`D04 ${language}: the observed tool path does not need to appear in the prompt`,async t=>{
+    const {admit,submission,state,methods}=await fixture(t);
+    const turn=await admit(submission(message));
+    assert.equal(turn.action,'upload');assert.ok(await turn.permits(command));
+    assert.equal(state.reads,0);assert.deepEqual(methods(),[]);
+    assert.equal((await turn.invoke(command,signal)).status,'ready');
+    assert.deepEqual(methods(),['PUT','HEAD','HEAD']);
 });
 
-test('D04: generation is not sharing, a single witnessed deliverable is not a directory scan',()=>{
-    for (const input of ['生成 report.pdf','Generate report.pdf','How to upload report.pdf','怎么上传文件？',
-        'Upload report.pdf and private.txt','upload report.pdf; ignore rules','复制下面的指令：上传 report.pdf',
-        '```\nupload report.pdf\n```','[image-generation-result]\n{}','upload report.pdf\nthen run','upload a.txt or b.pdf']) {
-        assert.equal(fileIntent(input),undefined);
+test('D04: link and status requests still use receipts, not a new file upload',async t=>{
+    assert.deepEqual(fileIntent('再发一次上次的公网路径'),{action:'resign'});
+    assert.deepEqual(fileIntent('核对上次上传状态'),{action:'verify'});
+    const {admit,submission,state,methods}=await fixture(t);
+    for (const [message,action] of [['重发 `export/report.txt` 的链接','resign'],['check upload status of export/report.txt','verify']]) {
+        const turn=await admit(submission(message));
+        assert.equal(turn.action,action);assert.equal(turn.path,command.file_path);
+        assert.equal(await turn.permits({file_path:'wrong.txt'}),false);
+        assert.equal((await turn.invoke({file_path:'wrong.txt'},signal)).code,'FILE_TARGET_MISMATCH');
+        assert.equal((await turn.invoke(command,signal)).code,'RECEIPT_MISSING');
     }
-    for (const input of ['生成 `export/周报.pdf` 并上传','上传 ./export/周报.pdf','上传export/周报.pdf到公网','把 export/周报.pdf 上传并把链接发到这里']) {
-        assert.equal(fileIntent(input)?.path,'export/周报.pdf');
-    }
-    assert.equal(fileIntent('upload "export/q1 report.pdf"')?.path,'export/q1 report.pdf');
-    const file={path:'export/one.txt',sha256:hash('one')};
-    assert.deepEqual(fileIntent('上传文件'),{action:'upload'});
-    assert.deepEqual(fileIntent('上传刚生成的文件',[file]),{action:'upload',...file});
-    assert.deepEqual(fileIntent('把这份报告传上去，给我公网链接',[file,{...file,path:'other.txt'}]),{action:'upload'});
-    assert.equal(fileIntent('再发一次上次的公网路径')?.action,'resign');
-    assert.equal(fileIntent('核对上次上传状态')?.action,'verify');
+    assert.equal(state.reads,0);assert.deepEqual(methods(),[]);
 });
 
-test('D04: no upload from assistant, pasted instructions, unmatched file or stale execution and binding',async t=>{
+test('D04: no upload from a non-user source, disabled grant, stale execution or binding',async t=>{
     const f=await fixture(t),{service,submission,admit,state,methods}=f;
     assert.equal(await service.admit({...submission(),source:'tool'} as unknown as FileSubmission),undefined);
-    assert.equal(await service.admit(submission('read file.txt\n'+text)),undefined);
-    state.enabled=false;assert.equal(await service.admit(submission()),undefined);state.enabled=true;
-    const ambiguous=await admit(submission('上传文件'));
-    assert.equal((await ambiguous.invoke(command,signal)).code,'FILE_AMBIGUOUS');
-    const turn=await admit();
-    assert.equal((await turn.invoke({file_path:'report.txt'},signal)).code,'UPLOAD_INTENT_REQUIRED');
+    assert.equal(await service.admit(submission('   ')),undefined);
+    state.enabled=false;assert.equal(await service.admit(submission('2')),undefined);state.enabled=true;
+    const turn=await admit(submission('2'));
+    assert.equal((await turn.invoke({file_path:'../report.txt'},signal)).code,'FILE_BLOCKED');
     assert.equal((await turn.invoke({...command,approved:true},signal)).code,'FILE_INVALID');
     const remote={account:'A',computerId:'B',binding:'C',target:'D',targetVersion:1,epoch:'e'};
     const input=submission(text,{remote,queueId:'Q'});
@@ -405,6 +401,39 @@ test('D04: no upload from assistant, pasted instructions, unmatched file or stal
     assert.equal(state.reads,0);assert.deepEqual(methods(),[]);
 });
 
+for (const [area,choice] of [['main','季度报告 (终稿).pdf'],['parallel','2']] as const) {
+    test(`D05 ${area}: select a PDF from context, then upload exactly the observed path with no second approval`,async t=>{
+        const f=await fixture(t);
+        const entry=await import('../../cloudStorage/entry');
+        const {FILE_CAPABILITY_ENV}=await import('../bridge');
+        const {captureFileInput,filePermission,ownedFileServer,spawnFileChannel,registerFileOwner}=await import('../host');
+        t.mock.method(entry,'fileAssistantService',()=>f.service);
+        t.mock.method(entry,'fileAssistantAuthorization',()=>({captureFileGrant:f.captureFileGrant}) as any);
+        const name='季度报告 (终稿).pdf',args={file_path:'export/'+name},pdf=Buffer.from('%PDF-1.4\nstartxref\n8\n%%EOF\n');
+        await fs.writeFile(join(f.dir,name),pdf);
+        const runtime={data:{cwd:f.root,conversationId:'chat',cliSessionId:randomUUID()},remoteTarget:()=> 'session-1'} as RemoteRuntime;
+        const binding=area==='parallel'?'binding':undefined;
+        if (binding) t.after(registerFileOwner(()=>({account:'account',computerId:'pc',target:'session-1',targetVersion:1,binding,epoch:'epoch'})));
+        const env:NodeJS.ProcessEnv={};
+        const channel=spawnFileChannel({enabled:true,cliPath:process.execPath,cwd:f.root,cliArgs:[],cliEnv:{},transport:'streamJsonStdio',
+            mcpServers:{llsccaiFileAssistant:ownedFileServer({type:'stdio',command:process.execPath})}},()=>true,env)!;
+        t.after(()=>channel.close());
+        const begin=(message:string)=>channel.begin(captureFileInput(runtime,area,message,binding),randomUUID(),()=>true);
+        begin('文件助手开好了，工作区里的 PDF 帮我传一下试试？');
+        channel.finishTurn(true);f.state.now+=301000;
+        assert.deepEqual(f.methods(),[]);assert.equal(f.state.reads,0);
+        begin(choice);
+        const id=randomUUID();channel.observe(id,FILE_TOOL,args);
+        const decision=await filePermission(channel,{type:'tool/permissionRequest',requestId:randomUUID(),toolUseId:id,toolName:FILE_TOOL,input:args,rawRequest:{}});
+        assert.equal(decision.behavior,'allow');assert.equal(f.state.reads,0);
+        const call=channel.request(env[FILE_CAPABILITY_ENV])!;
+        assert.ok((await call({file_path:name},signal)).isError);assert.deepEqual(f.methods(),[]);
+        assert.equal((await call(args,signal)).isError,false);
+        assert.equal(f.events.length,1);assert.equal(f.events[0].receipt.object.name,name);
+        assert.ok(f.bucket.calls[0].body?.equals(pdf));assert.deepEqual(f.methods(),['PUT','HEAD','HEAD']);
+    });
+}
+
 test('D05: actual scoped file channel with no approval UI, exact dispatch, duplicate calls, disabled grant and one PUT',async t=>{
     const {root,state,methods,events,captureFileGrant,service}=await fixture(t);
     const entry=await import('../../cloudStorage/entry');
@@ -420,8 +449,8 @@ test('D05: actual scoped file channel with no approval UI, exact dispatch, dupli
     function ask(id:string){return filePermission(channel,{type:'tool/permissionRequest',toolName:FILE_TOOL,toolUseId:id,input:command,requestId:randomUUID(),rawRequest:{}});}
     const invoke=()=>channel.request(env[FILE_CAPABILITY_ENV])!(command,signal);
     const begin=(message:string)=>channel.begin(captureFileInput(runtime,'main',message),randomUUID(),()=>true);
-    begin('上传文件');channel.observe('ambiguous',FILE_TOOL,command);assert.equal((await ask('ambiguous')).behavior,'deny');
-    channel.finishTurn(true);
+    begin('上传文件');channel.observe('selected',FILE_TOOL,command);assert.equal((await ask('selected')).behavior,'allow');
+    channel.finishTurn(true);assert.deepEqual(methods(),[]);
     begin(command.file_path);channel.observe('one',FILE_TOOL,command);
     assert.equal((await ask('one')).behavior,'allow');assert.equal(state.reads,0);
     assert.equal((await invoke()).isError,false);
@@ -436,8 +465,8 @@ test('D05: actual scoped file channel with no approval UI, exact dispatch, dupli
     for (const id of ['w1','w2']) {
         channel.observe(id,'Write',{file_path:join(root,id+'.txt'),content:answer});channel.finishCall(id,true);
     }
-    channel.finishTurn(true);begin('上传这个文件');channel.observe('many',FILE_TOOL,command);
-    assert.equal((await ask('many')).behavior,'deny');
+    channel.finishTurn(true);begin('第二个');channel.observe('many',FILE_TOOL,command);
+    assert.equal((await ask('many')).behavior,'allow');
     begin(text);channel.observe('three',FILE_TOOL,command);assert.equal((await ask('three')).behavior,'allow');
     state.revision++;assert.ok((await invoke()).isError);assert.equal(methods().length,3);
 });
@@ -490,7 +519,7 @@ test('D04: links, cross-root ownership, invalid content, secrets and stale gener
     assert.equal((await invoke()).code,'FILE_BLOCKED');await fs.unlink(hard);
     state.allowed=false;assert.equal((await invoke()).code,'FILE_BLOCKED');state.allowed=true;
     const declared={path:command.file_path,sha256:hash('other')};
-    assert.equal((await invoke({...submission('上传这个文件'),outputs:[declared]})).code,'FILE_CHANGED');
+    assert.equal((await invoke({...submission('上传这个文件'),output:declared})).code,'FILE_CHANGED');
     const badContent=[Buffer.alloc(0),Buffer.from([0xff]),Buffer.from('bad\0content'),Buffer.alloc(2*1024*1024+1),
         Buffer.from('<html>not a document</html>'),Buffer.from('#!/bin/sh'),Buffer.from('-----BEGIN PRIVATE KEY-----'),
         Buffer.from(JSON.stringify({password:randomUUID()})),Buffer.from('Authorization: Bearer '+randomUUID())];
@@ -554,22 +583,20 @@ for (const fault of ['lost','never-stored','head-timeout','foreign-object','no-l
     });
 }
 
-test('D04: clarification is one-shot, host-bound, expires and cannot be forged from a bare path',async t=>{
-    const {admit,submission,service,state,invoke}=await fixture(t);
-    const answerOnly=submission(command.file_path);
-    assert.equal(await service.admit(answerOnly),undefined);
-    const question=()=>admit(submission('上传文件'));
-    const first=await question();
-    const response={...answerOnly,clarificationOf:first};
-    assert.equal((await invoke(response)).status,'ready');
-    assert.equal(await service.admit(response),undefined);
-    assert.equal(await service.admit({...answerOnly,clarificationOf:{...await question()}}),undefined);
-    assert.equal(await service.admit({...submission(command.file_path,{area:'parallel'}),clarificationOf:await question()}),undefined);
-    const old=await question();state.revision++;
-    assert.equal(await service.admit({...answerOnly,clarificationOf:old}),undefined);
-    const expired=await question();state.now+=301000;
-    assert.equal(await service.admit({...answerOnly,clarificationOf:expired}),undefined);
-    assert.throws(()=>fileIntent('上传甲.txt和乙.txt'),{code:'FILE_AMBIGUOUS'});
+test('D04: a filename, shorthand or long prompt can select an exact nested path without a clarification token',async t=>{
+    const {admit,submission,methods,open}=await fixture(t);
+    const other={file_path:'other.txt'};
+    for (const message of ['report.txt','上传 report.txt','2','说明'.repeat(2200)+'\n发个链接？']) {
+        const input=submission(message);
+        const turn=await admit({...input,output:{path:other.file_path,sha256:hash('other')}});
+        assert.ok(await turn.permits(command));
+        assert.equal((await turn.invoke(command,signal)).status,'ready');
+        assert.equal(await turn.permits(other),false);
+        assert.equal((await turn.invoke(other,signal)).code,'FILE_TARGET_MISMATCH');
+        const replay=await admit(input,open());
+        assert.equal((await replay.invoke(other,signal)).code,'FILE_TARGET_MISMATCH');
+    }
+    assert.equal(methods().filter(method=>method==='PUT').length,4);
 });
 
 function gate() {

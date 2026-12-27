@@ -102,6 +102,18 @@ test('R03: admission fence permits terminal commits and cannot turn a disconnect
     t.diagnostic(`R03 queue offline ${JSON.stringify({from:offline.queueVersion,to:q.version,paused:q.snapshot().pausedReason,stdin:writes})}`);
 });
 
+test('transient relay occupancy after claim keeps FIFO and cannot requeue a written prompt',async t=>{
+    const f=await fixture(t),q=await f.open();
+    const first=(await q.submit('a','A')).dispatch!;await q.submit('b','B');f.ready(false);
+    assert.equal(await q.deferUnstarted(first),true);assert.equal(q.snapshot().pausedReason,null);
+    assert.equal(await q.claim(),undefined);f.ready(true);
+    const next=(await q.claim())!;assert.equal(next.itemId,first.itemId);assert.notEqual(next.executionId,first.executionId);
+    assert.equal(await q.write(first,f.stdin),false);assert.ok(await q.write(next,f.stdin));
+    assert.equal(await q.deferUnstarted(next),false);assert.equal(await q.claim(),undefined);
+    await q.finish(next,'succeeded',next.executionId);await q.write((await q.claim())!,f.stdin);
+    assert.deepEqual(f.writes,['A','B']);
+});
+
 test('R03: validated switch withdraws only unwritten claims and does not rewrite idle or held checkpoints',{timeout:5000},async t=>{
     const f=await fixture(t),q=await f.open();await q.holdForSwitch();assert.equal(q.version,0);
     const first=(await q.submit('a','sample')).dispatch!;assert.ok(q.ownsClaim(first));

@@ -141,6 +141,16 @@ window.createChatQueuePanel = function (root, post, language, stopLabel, copyTex
 };
     /** Short text on the live stop control; its tooltip retains the full response-specific label. */
     const stopLabels = {en:'Stop task',zh:'停止任务',tw:'停止任務',ja:'タスクを停止',ko:'작업 중지',fr:'Arrêter la tâche',de:'Aufgabe stoppen'};
+    let confirmStop;
+    const recoveryLabels = {
+        zh:['强制继续','强制终止','确认终止','终止重试','终止当前任务？已执行的操作不会撤销。若队列未暂停，将继续下一条。'],
+        tw:['強制繼續','強制終止','確認終止','終止重試','終止目前任務？已執行的操作不會復原。若佇列未暫停，將繼續下一項。'],
+        en:['Force continue','Force stop','Confirm stop','End retry','Stop this task? Changes cannot be undone. The next task starts unless paused.'],
+        ja:['強制続行','強制終了','終了する','再試行を終了','終了しますか？操作は元に戻せません。一時停止中でなければ次に進みます。'],
+        ko:['강제 계속','강제 종료','종료 확인','재시도 중지','종료할까요? 작업은 되돌릴 수 없습니다. 일시 중지가 아니면 다음 작업을 시작합니다.'],
+        fr:['Forcer la reprise','Forcer l’arrêt','Confirmer l’arrêt','Arrêter les essais','Arrêter la tâche ? Les actions sont irréversibles. La suite démarre sauf en pause.'],
+        de:['Fortsetzen erzwingen','Abbruch erzwingen','Abbruch bestätigen','Wiederholung beenden','Aufgabe stoppen? Änderungen bleiben bestehen. Ohne Pause startet die nächste Aufgabe.']
+    };
     const continueHints = {
         zh:'继续当前任务：只发送「继续」，不重发原文或附件', tw:'繼續目前任務：只傳送「继续」，不重送原文或附件',
         en:'Continue the current task without resending its prompt or files', ja:'元の指示や添付ファイルを再送せずに現在のタスクを再開',
@@ -323,17 +333,46 @@ window.createChatQueuePanel = function (root, post, language, stopLabel, copyTex
         bar.append(toggle);
         if (s?.paused) bar.append(label('task-queue__paused', w[12]));
         const actions = document.createElement('div'); actions.className = 'task-queue__actions';
-        if (active || waiting || review || s?.paused) {
+        const recovery = !running && s?.recovery;
+        const selected = recovery && live.get(recovery.itemId);
+        const recover = selected && selected.revision===recovery.revision && ['running','unknown','failed'].includes(selected.state);
+        const labels = recoveryLabels[locale()] || recoveryLabels.en;
+        const confirming = recover && recovery.forceId && confirmStop===s;
+        if (!confirming && !recovery?.retry && (active || waiting || review || s?.paused)) {
             const control = button(s.unknownId ? w[4] : s.paused ? w[3] : w[2], () => post({type:s.paused?'queue/resume':'queue/pause',queueId:s.queueId,version:s.version,acknowledgeUnknown:s.unknownId}), 'pause');
             control.className = s.paused ? 'task-queue__resume' : 'task-queue__pause';
             actions.append(control);
         }
         const reason = reasons[locale()] || reasons.en;
         const held = !running && items.find(i => i.state === (s?.unknownId ? 'unknown' : 'running'));
-        if (held && (s.unknownId || s.idleId)) {
+        if (recover) {
+            const target={queueId:s.queueId,version:s.version,itemId:selected.itemId,revision:selected.revision};
+            const send=(type,attemptId)=>{
+                if (running || snap!==s || !attemptId) return;
+                confirmStop=undefined;
+                for(const control of actions.querySelectorAll('button')) control.disabled=true;
+                post({type,...target,attemptId});
+            };
+            if (confirming) {
+                actions.append(button(w[8],()=>{confirmStop=undefined;render();},'cancel-force'));
+            } else if (recovery.continueId) {
+                const follow=button(labels[0],()=>send('queue/forceContinue',recovery.continueId),'force-continue');
+                follow.className='task-queue__resume';follow.title=continueHints[locale()] || continueHints.en;
+                actions.append(follow);
+            }
+            if (recovery.forceId) {
+                const stop=button(labels[confirming?2:recovery.retry?3:1],()=>{
+                    if (running || snap!==s) return;
+                    if (confirming && confirmStop===s) send('queue/forceNext',recovery.forceId);
+                    else { confirmStop=s; render(); }
+                },confirming?'confirm-force':'ask-force');
+                stop.className='task-queue__stop';actions.append(stop);
+            }
+        }
+        if (held && !confirming && !recovery?.forceId && (s.unknownId || s.idleId)) {
             const executionId = s.unknownId || s.idleId;
             const target = {queueId:s.queueId,version:s.version,itemId:held.itemId,revision:held.revision,executionId};
-            if (s.unknownId && s.canContinue) {
+            if (s.unknownId && s.canContinue && !recovery?.continueId) {
                 const follow = button(w[3], () => post({type:'queue/continueItem',...target}), 'continue');
                 follow.className = 'task-queue__resume';
                 follow.title = continueHints[locale()] || continueHints.en;
@@ -369,8 +408,8 @@ window.createChatQueuePanel = function (root, post, language, stopLabel, copyTex
             meter.setAttribute('aria-valuetext', count);
             bar.after(meter);
         }
-        if (s?.paused && reason[s.paused]) {
-            const note = label('task-queue__reason', reason[s.paused]);
+        if (confirming || (s?.paused && reason[s.paused])) {
+            const note = label('task-queue__reason', confirming ? labels[4] : reason[s.paused]);
             note.setAttribute('role','status');list.before(note);
         }
         const rows = new Map();
@@ -478,6 +517,7 @@ window.createChatQueuePanel = function (root, post, language, stopLabel, copyTex
                 picked = preview = pendingPreview = undefined;
                 expanded = !!s?.batch?.rows?.length;
             }
+            confirmStop=undefined;
             snap = s;
             if (reset || (response && !s?.items.some(i => i.itemId === response.itemId && i.state === 'running'))) response = undefined;
             rememberResponse(s?.response);
@@ -501,7 +541,7 @@ window.createChatQueuePanel = function (root, post, language, stopLabel, copyTex
             }
         },
         /** Show the stop action in the queue bar, independent of draft changes or queue availability. */
-        controls(active) { if (running === active && renderedLanguage === language()) return; running = active; render(); },
+        controls(active) { if (running === active && renderedLanguage === language()) return; confirmStop=undefined; running = active; render(); },
         get state() { return snap; }
     };
 };

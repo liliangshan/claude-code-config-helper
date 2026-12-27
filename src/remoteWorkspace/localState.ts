@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { hostname, homedir } from "node:os";
-import type { Machine } from "./client";
+import type { HostProof, Machine } from "./client";
 import { remoteRouteForURL, remoteRouteURL } from "./routes";
 
 type Storage = Pick<vscode.ExtensionContext, 'secrets' | 'globalState'> & Partial<Pick<vscode.ExtensionContext, 'extensionUri' | 'globalStorageUri' | 'extension'>>;
@@ -22,6 +22,8 @@ export interface ComputerSummary {
   identityVersion: number;
   lastSeen: number;
   online?: boolean;
+  /** Installed products that enrolled on this computer, for display only. Absent on an older controller. */
+  products?: string[];
 }
 
 /** Hash storage identifiers without exposing credentials or workspace paths in storage keys. */
@@ -72,7 +74,7 @@ export async function remoteHostScope(storage: Storage): Promise<string> {
 }
 
 /** Only the two build-owned routes share credentials; custom servers never inherit a public-service identity. */
-function serviceScope(base: string): string {
+export function serviceScope(base: string): string {
   return remoteRouteForURL(base) ? "zhineng-workspace-v1" : base;
 }
 
@@ -135,6 +137,36 @@ export async function saveMachine(storage: Storage, base: string, userId: string
   await storage.secrets.store("remoteWorkspace.machine.v2." + digest(JSON.stringify([host, serviceScope(base), userId])), JSON.stringify(machine));
 }
 
+/** The product credential has its own encrypted entry, so replacing it never rewrites the machine identity or a login. */
+function hostKey(host: string, base: string, userId: string): string {
+  return "remoteWorkspace.host.v1." + digest(JSON.stringify([host, serviceScope(base), userId]));
+}
+
+/** Read the product credential only if it was issued for exactly this computer identity. */
+export async function loadHostInstance(storage: Storage, base: string, userId: string, machine: Machine, host?: string): Promise<HostProof | undefined> {
+  host ??= await remoteHostScope(storage);
+  try {
+    const value = JSON.parse(await storage.secrets.get(hostKey(host, base, userId)) || "null");
+    if (value && typeof value.id === "string" && value.id && typeof value.credential === "string" && value.credential.length >= 8
+      && Number.isSafeInteger(value.version) && value.version > 0
+      && value.computerId === machine.id && value.identityVersion === machine.identityVersion) return value;
+  } catch { /* A damaged entry must not become another product's identity. */ }
+  return undefined;
+}
+
+/** Save the credential right after it was issued. The controller never shows it again. */
+export async function saveHostInstance(storage: Storage, base: string, userId: string, proof: HostProof, host?: string): Promise<void> {
+  host ??= await remoteHostScope(storage);
+  await storage.secrets.store(hostKey(host, base, userId), JSON.stringify(proof));
+}
+
+/** Drop a refused credential unless another window has already stored a newer one. */
+export async function forgetHostInstance(storage: Storage, base: string, userId: string, refused: HostProof, host?: string): Promise<void> {
+  host ??= await remoteHostScope(storage);
+  const key = hostKey(host, base, userId), saved = await storage.secrets.get(key);
+  if (saved && saved.includes(JSON.stringify(refused.credential))) await storage.secrets.delete(key);
+}
+
 /** Explicit identity recovery clears only this host's selected service/account identity, including local legacy aliases. */
 export async function forgetMachine(storage: Storage, base: string, userId: string, host?: string, expected?: Machine): Promise<void> {
   host ??= await remoteHostScope(storage);
@@ -151,4 +183,7 @@ export async function forgetMachine(storage: Storage, base: string, userId: stri
     }
     await storage.secrets.delete(key);
   }
+  // The product credential was issued for this machine identity and ends with it.
+  const proof = expected ? await loadHostInstance(storage, base, userId, expected, host) : undefined;
+  if (!expected || proof) await storage.secrets.delete(hostKey(host, base, userId));
 }

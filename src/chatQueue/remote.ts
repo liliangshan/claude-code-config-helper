@@ -1,9 +1,9 @@
 /** @file Text queue protocol shared by the main and independent remote receivers. */
 import { createHash } from 'node:crypto';
 import type { ChatQueue } from './queue';
-import type { Dispatch, Outcome, PauseReason, QueueItem, RemoteQueueOwner, SubmissionReceipt } from './model';
+import type { Dispatch, Outcome, PauseReason, QueueItem, QueueSnapshot, RemoteQueueOwner, SubmissionReceipt } from './model';
 import { resultRows } from './remoteResults';
-import { pendingQueueItems, requiresDirectQueueSend } from './protocol';
+import { pendingQueueItems, requiresDirectQueueSend, type QueueView, type QueueRequest } from './protocol';
 import type { QueueJPEG, QueueMarkdown } from './attachments';
 import { validInputImage } from '../remoteWorkspace/inputImage';
 import { safeToolResult, clipToolText } from '../remoteWorkspace/toolResult';
@@ -144,12 +144,70 @@ export type RemoteQueueResult = {
     desktopText?:string;
 };
 
+type IdleOwner = {
+    outcome:(executionId:string)=>Outcome|undefined; release:()=>void;
+    session?:()=>string|undefined; confirmSession?:(sid:string)=>Promise<boolean>;
+    forceTarget?:(id:string)=>string|undefined; forceNext?:(current:()=>boolean)=>Promise<void>;
+};
+
+/** Seal a single physical attempt, not a position, and never expose native session or process IDs. */
+function attemptId(op:'continueItem'|'forceNext', q:ChatQueue, row:QueueItem, binding:string|undefined, attempt:string, sid?:string) {
+    return createHash('sha256').update(JSON.stringify([op,q.id,q.version,binding,sid,row.itemId,row.revision,
+        row.execution!.id,row.execution!.continuationId,row.state,attempt])).digest('hex');
+}
+function stopTarget(q:ChatQueue, row:QueueItem, idle:IdleOwner, binding?:string) {
+    const ex=row.execution;
+    if (!ex || ex.stage!=='written' || ex.runId!==ex.id) return;
+    const outcome=row.state==='running' && idle.outcome(ex.id);
+    const physical=row.state==='running' && !outcome && idle.forceTarget?.(ex.id);
+    // A dormant wait can be retired without killing a CLI that owns a different background job.
+    const wait=row.state==='running' && (!outcome || outcome==='unknown') && !physical && q.followUpAttempt(row);
+    const attempt=row.state==='failed' ? q.failedAttempt(row) : physical ? 'cli:'+physical : wait ? 'wait:'+wait : undefined;
+    return attempt ? {id:attemptId('forceNext',q,row,binding,attempt),wait} : undefined;
+}
+async function stopAttempt(q:ChatQueue,row:QueueItem,idle:IdleOwner,binding:string|undefined,version:number,current:()=>boolean) {
+    const target=stopTarget(q,row,idle,binding);
+    if (!target || !current()) throw Error('STALE_TARGET');
+    if (row.state==='failed') return q.endFailedRetry(row.itemId,row.revision,version,binding,current);
+    if (target.wait) return q.stopWait(row,target.wait,current);
+    if (!idle.forceNext) throw Error('STALE_TARGET');
+    await idle.forceNext(current);
+}
+
+/** Local views can manage private items too. Never synthesize a remote grant for a Webview. */
+export function desktopRecovery(q:ChatQueue,s:QueueSnapshot,idle:IdleOwner):QueueView['recovery'] {
+    if (s.queueVersion!==q.version) return;
+    const row=s.activeItemId ? s.items.find(i=>i.itemId===s.activeItemId) : s.pausedReason && s.items.find(i=>i.state==='failed' && q.failedAttempt(i));
+    if (!row || row.state==='dispatching') return;
+    const forceId=stopTarget(q,row,idle)?.id, sid=idle.session?.();
+    const wait=sid && q.followUpAttempt(row);
+    const continueId=wait ? attemptId('continueItem',q,row,undefined,wait,sid) : undefined;
+    return forceId || continueId ? {itemId:row.itemId,revision:row.revision,forceId,continueId,retry:row.state==='failed'} : undefined;
+}
+
+export async function recoverDesktop(q:ChatQueue,m:Extract<QueueRequest,{attemptId:string}>,idle:IdleOwner,
+    current:()=>boolean,runId:()=>string|undefined):Promise<Dispatch|undefined> {
+    const valid=()=>current() && !runId() && m.queueId===q.id && q.version===m.version;
+    const s=await q.readCommitted(valid);
+    const row=s.items.find(i=>i.itemId===m.itemId && i.revision===m.revision);
+    if (!row || !m.attemptId || !valid() || (s.activeItemId ? s.activeItemId!==m.itemId : row.state!=='failed')) throw Error('STALE_TARGET');
+    if (m.type==='queue/forceContinue') {
+        const sid=idle.session?.();
+        if (!sid || (idle.confirmSession && !await idle.confirmSession(sid))) throw Error('STALE_TARGET');
+        const selected=()=>current() && idle.session?.()===sid;
+        const attempt=q.followUpAttempt(row);
+        if (!valid() || !selected() || !attempt || attemptId('continueItem',q,row,undefined,attempt,sid)!==m.attemptId) throw Error('STALE_TARGET');
+        return q.continueAttempt(row.itemId,row.revision,m.version,undefined,attempt,selected,runId);
+    }
+    const exact=()=>valid() && stopTarget(q,row,idle)?.id===m.attemptId;
+    await stopAttempt(q,row,idle,undefined,m.version,exact);
+    return undefined;
+}
+
 /** Serialize remote operations on the same queue as the local composer. Results contain only consented text. */
 export async function remoteQueueOperation(q: ChatQueue, r: RemoteQueueInput, c: RemoteQueueContext,
     stop: (current: () => boolean) => Promise<void>, runId: () => string | undefined, publish: () => void,
-    idle?: { outcome:(executionId:string)=>Outcome|undefined; release:()=>void;
-        session?:()=>string|undefined; confirmSession?:(sid:string)=>Promise<boolean>;
-        forceTarget?:(id:string)=>string|undefined; forceNext?:(current:()=>boolean)=>Promise<void> }):Promise<RemoteQueueResult> {
+    idle?:IdleOwner):Promise<RemoteQueueResult> {
     // Only the host can bind a follow-up to the CLI session. The viewer gets a one-revision target, never the SID.
     const continuation = async (i:QueueItem,version:number) => {
         if (!c.unified || !c.continueAllowed?.() || runId() || !q.manageable(i,c.binding)) return;
@@ -160,18 +218,14 @@ export async function remoteQueueOperation(q: ChatQueue, r: RemoteQueueInput, c:
         if (!current() || q.version!==version || runId()) return;
         const attempt=q.followUpAttempt(i);
         if (!attempt) return;
-        const id=createHash('sha256').update(JSON.stringify(['continueItem',q.id,version,c.binding,sid,i.itemId,i.revision,
-            i.execution!.id,i.execution!.continuationId,i.state,attempt])).digest('hex');
+        const id=attemptId('continueItem',q,i,c.binding,attempt,sid);
         return {id,current,attempt};
     };
     // Never send an execution ID or a stale composer ID to the client. Pin the exact physical attempt,
     // including a retry within the same queue revision, and re-evaluate before stopping the process.
     const forceId = (i:QueueItem) => {
-        if (!c.unified || !c.forceAllowed?.() || !idle?.forceNext || !c.current() || runId() || !q.manageable(i,c.binding)
-            || i.execution?.stage!=='written' || i.execution.runId!==i.execution.id) return;
-        const attempt=i.state==='failed' ? q.failedAttempt(i) : i.state==='running' && !idle.outcome(i.execution.id)
-            ? idle.forceTarget?.(i.execution.id) : undefined;
-        return attempt ? createHash('sha256').update(JSON.stringify([q.id,c.binding,i.itemId,i.execution.id,i.state,attempt])).digest('hex') : undefined;
+        if (!c.unified || !c.forceAllowed?.() || !idle?.forceNext || !c.current() || runId() || !q.manageable(i,c.binding)) return;
+        return stopTarget(q,i,idle,c.binding)?.id;
     };
     if (!c.current() || (r.op !== 'read' && q.snapshot().queueId !== r.queueId)) throw Error('STALE_TARGET');
     // Read-only results use the already-bound host path, never the edit or dispatch path below.
@@ -264,7 +318,7 @@ export async function remoteQueueOperation(q: ChatQueue, r: RemoteQueueInput, c:
                     ...(manageable ? {failureReason:i.failureReason} : {}),
                     ...(desktop ? {desktop:true,summary:desktop.summary,hasLocalAttachments:!!i.attachments?.length} : {}),
                     // Idle cleanup is a distinct capability, not permission to stop an unnamed process.
-                    ...(manageable && i.state==='running' && i.itemId===s.activeItemId && i.execution?.stage==='written'
+                    ...(!force && manageable && i.state==='running' && i.itemId===s.activeItemId && i.execution?.stage==='written'
                         && !runId() && idle?.outcome(i.execution.id) ? {canStopItem:true} : {}),
                     // The caller must acknowledge this exact unknown execution, not the most recent run.
                     ...(review ? {reviewId:review} : {}),
@@ -291,7 +345,7 @@ export async function remoteQueueOperation(q: ChatQueue, r: RemoteQueueInput, c:
             if (s.queueVersion!==r.queueVersion || item.revision!==r.itemRevision) throw Error('QUEUE_CONFLICT');
             const follow=await continuation(item,s.queueVersion);
             if (!follow || follow.id!==r.continueId || runId()) throw Error('STALE_TARGET');
-            const dispatch=await q.continueRemote(item.itemId,item.revision,s.queueVersion,c.binding,follow.attempt,follow.current,runId);
+            const dispatch=await q.continueAttempt(item.itemId,item.revision,s.queueVersion,c.binding,follow.attempt,follow.current,runId);
             return {dispatch};
         }
         if (r.op === 'reviewStop' || r.op === 'reviewResume') {
@@ -307,14 +361,8 @@ export async function remoteQueueOperation(q: ChatQueue, r: RemoteQueueInput, c:
             if (seen.queueVersion!==r.queueVersion || item.revision!==r.itemRevision) throw Error('QUEUE_CONFLICT');
             const current=()=>q.version===seen.queueVersion && !!r.forceId && forceId(item)===r.forceId;
             if (!current()) throw Error('STALE_TARGET');
-            if (item.state==='failed') {
-                await q.endFailedRetry(item.itemId,item.revision,seen.queueVersion,c.binding,current);
-                return {};
-            }
-            if (!idle?.forceNext) throw Error('STALE_TARGET');
-            // Never hold the writer across process exit. The runtime commits the original
-            // cancelled receipt, preserving manual holds, before its normal FIFO pump wakes.
-            await idle.forceNext(current);
+            if (!idle) throw Error('STALE_TARGET');
+            await stopAttempt(q,item,idle,c.binding,seen.queueVersion,current);
             return {};
         }
         if (r.op === 'stopItem') {

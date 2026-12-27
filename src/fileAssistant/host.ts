@@ -10,7 +10,6 @@ import type {McpToolResult} from '../mcpKit/types';
 import {digest} from '../cloudStorage/config';
 import type {FileTask,FileTurn} from './service';
 import {FILE_SERVER,FILE_TOOL,FILE_CAPABILITY_ENV,fileArguments,fileError} from './bridge';
-import {fileAnswer,fileIntent} from './intent';
 import {sharePath} from './source';
 
 const builtins=new WeakSet<McpServerConfig>();
@@ -60,19 +59,16 @@ export function captureFileInput(runtime:RemoteRuntime,area:FileTask['area'],tex
         const sequence=++gesture;
         const auth=storage().fileAssistantAuthorization();
         if (!auth) return;
-        const intent=fileIntent(text);
-        let relevant=!!intent;
-        if (!intent) try {relevant=!!fileAnswer(text);} catch { /* ordinary text, not a path */ }
         const cwd=fileRoot(runtime,remoteBinding!==undefined),target=runtime.remoteTarget();
-        const audience=remoteBinding!==undefined || relevant ? resolveRemote?.(runtime) : undefined;
+        const audience=resolveRemote?.(runtime);
         const remote=remoteBinding!==undefined ? audience : undefined;
         if (remoteBinding!==undefined && (!remote || remote.binding!==remoteBinding)) {
-            return relevant ? {sequence,text,runtime,area,cwd,target,pinned:Promise.resolve(undefined),error:'FILE_REMOTE_UPGRADE_REQUIRED'} : undefined;
+            return {sequence,text,runtime,area,cwd,target,pinned:Promise.resolve(undefined),error:'FILE_REMOTE_UPGRADE_REQUIRED'};
         }
-        // A normal turn may produce a file. Do not read the catalog or store a second prompt for that reason.
-        const pinned=relevant ? auth.captureFileGrant(cwd,()=>runtime.remoteTarget()===target && fileRoot(runtime,!!remote)===cwd)
-            .then(grant=>grant && {key:grant.key,revision:grant.grantRevision}).catch(()=>undefined) : Promise.resolve(undefined);
-        return {sequence,text:relevant ? text : '',runtime,area,cwd,target,pinned,remote,audience};
+        // Pin the switch and target before queuing, not when the model chooses a file. No file or secret is read here.
+        const pinned=auth.captureFileGrant(cwd,()=>runtime.remoteTarget()===target && fileRoot(runtime,!!remote)===cwd)
+            .then(grant=>grant && {key:grant.key,revision:grant.grantRevision}).catch(()=>undefined);
+        return {sequence,text,runtime,area,cwd,target,pinned,remote,audience};
     } catch {return;}
 }
 
@@ -91,7 +87,8 @@ export function filePolicy(config:ChatCliConfig):boolean {
 }
 
 interface Active {
-    turn:Promise<FileTurn|undefined>;
+    admit():Promise<FileTurn|undefined>;
+    turn?:Promise<FileTurn|undefined>;
     current():boolean;
     calls:Map<string,string>;
     root:string;
@@ -101,9 +98,8 @@ interface Active {
     requiresRemote:boolean;
     scope:string;
     writes:Map<string,Deliverable|undefined>;
-    outputs:Map<string,Deliverable>;
-    ambiguous:boolean;
-    completedAt?:number;
+    /** null means more than one write or no verifiable snapshot. */
+    output?:Deliverable|null;
     error?:string;
 }
 
@@ -120,17 +116,23 @@ export function spawnFileChannel(config:ChatCliConfig,current:()=>boolean,env:No
 export class FileChannel {
     private readonly generation=randomUUID();
     private active?:Active;
+    private previous?:{scope:string;completedAt:number;output:Deliverable};
     private closed=false;
     constructor(private readonly secret:Buffer,private readonly running:()=>boolean) {}
+    private endTurn() {
+        const active=this.active;
+        this.active=undefined;
+        void active?.turn?.then(turn=>turn?.cancel());
+    }
     close() {
         this.closed=true;this.secret.fill(0);
-        void this.active?.turn.then(turn=>turn?.cancel());this.active=undefined;
+        this.endTurn();this.previous=undefined;
     }
     /** Called at the same synchronous boundary as stdin, including for non-user turns. */
     begin(input:FileInput|undefined,userId:string,live:()=>boolean,dispatch?:Dispatch) {
-        const prior=this.active;this.active=undefined;
-        const cancel=()=>{void prior?.turn.then(turn=>turn?.cancel());};
-        if (this.closed || !input || !userId || dispatch?.continuationId || (dispatch && input.text && dispatch.text!==input.text)) {cancel();return;}
+        this.endTurn();
+        const previous=this.previous;this.previous=undefined;
+        if (this.closed || !input || !userId || dispatch?.continuationId || (dispatch && dispatch.text!==input.text)) return;
         const {runtime,cwd,target,area,remote}=input;
         const generation=fileGeneration(runtime);
         const task:FileTask={area,cwd,conversationId:runtime.data.conversationId,generation,cliGeneration:this.generation,
@@ -138,7 +140,7 @@ export class FileChannel {
             queueId:dispatch?.queueId,remote};
         const current=()=>{
             try {
-                return !this.closed && this.active===active && !active.completedAt && this.running() && live() && fileRoot(runtime,!!remote)===cwd
+                return !this.closed && this.active===active && this.running() && live() && fileRoot(runtime,!!remote)===cwd
                     && runtime.data.conversationId===task.conversationId && runtime.remoteTarget()===target
                     && fileGeneration(runtime)===generation
                     && (!remote || ((!active.remoteSession || runtime.data.cliSessionId===active.remoteSession)
@@ -146,32 +148,29 @@ export class FileChannel {
             } catch {return false;}
         };
         const scope=JSON.stringify([task.conversationId,area,cwd,target,remote]);
-        const previous=prior?.scope===scope && prior.completedAt && prior.completedAt<input.sequence ? prior : undefined;
-        const outputs=previous && !previous.ambiguous && previous.outputs.size===1 ? [...previous.outputs.values()] : [];
-        const active:Active={turn:Promise.resolve(undefined),runtime,root:cwd,audience:input.audience,scope,
-            requiresRemote:!!remote,remoteSession:remote ? runtime.data.cliSessionId : undefined,writes:new Map(),outputs:new Map(),ambiguous:false,
-            calls:new Map(),current,error:input.error};
-        this.active=active;
-        active.turn=(async()=>{
+        const output=previous?.scope===scope && previous.completedAt<input.sequence ? previous.output : undefined;
+        // Ordinary chat never needs a second catalog read. Revalidate on the first observed upload call.
+        const admit=async()=>{
             try {
                 const pinned=await input.pinned;
                 if (!pinned || !current()) return;
-                const clarificationOf=await previous?.turn;
-                if (!current()) return;
-                return await storage().fileAssistantService()?.admit({source:'user',text:input.text,task,outputs,
+                return await storage().fileAssistantService()?.admit({source:'user',text:input.text,task,output,
                     notify:()=>notifyTranscriptChange(area==='main'?'main':runtime,'final'),
-                    current:()=>current()?task:undefined,clarificationOf,pinned});
-            } catch {return;} finally {cancel();}
-        })();
+                    current:()=>current()?task:undefined,pinned});
+            } catch {return;}
+        };
+        const active:Active={admit,runtime,root:cwd,audience:input.audience,scope,
+            requiresRemote:!!remote,remoteSession:remote ? runtime.data.cliSessionId : undefined,writes:new Map(),
+            calls:new Map(),current,error:input.error};
+        this.active=active;
     }
-    /** A reference may only mean the preceding completed turn’s single successful Write.
-     * Pin the exact UTF-8 bytes the CLI wrote. An edit, unsupported output or ambiguous set needs clarification. */
+    /** A single successful Write provides a digest if the next turn selects that same file. */
     observe(id:unknown,name:unknown,args:unknown) {
         const active=this.active;
         if (!active || (name!==FILE_TOOL && name!=='Write' && name!=='Edit') || !active.current()
             || typeof id!=='string' || !id || id.length>256) return;
         if (name!==FILE_TOOL) {
-            if (active.writes.size>=16) {active.ambiguous=true;return;}
+            if (active.writes.size>=16) {active.output=null;return;}
             try {
                 const {file_path,content}=args as {file_path:string;content:string};
                 if (name!=='Write' || typeof content!=='string' || !content || content.length>2097152 || !isAbsolute(file_path)) throw Error();
@@ -190,24 +189,24 @@ export class FileChannel {
         if (!active.writes.has(id)) return;
         const output=active.writes.get(id);active.writes.delete(id);
         if (!success || !active.current()) return;
-        if (output && active.outputs.size===0) active.outputs.set(output.path,output);
-        else active.ambiguous=true;
+        active.output=active.output===undefined && output ? output : null;
     }
     finishTurn(success:boolean) {
         const active=this.active;
-        if (!active?.current()) return;
-        active.calls.clear();
-        if (success && !active.writes.size) active.completedAt=++gesture;
-        else {this.active=undefined;void active.turn.then(turn=>turn?.cancel());}
+        if (!active) return;
+        if (success && active.current() && !active.writes.size && active.output) {
+            this.previous={scope:active.scope,completedAt:++gesture,output:active.output};
+        }
+        this.endTurn();
     }
     private async check(active:Active,args:unknown,id?:string) {
         if (!active.current() || !fileArguments(args)) return;
         try {
             const path=sharePath(args.file_path);
-            const turn=await active.turn;
-            if (!turn || !await turn.permits(args) || !active.current()) return;
             const use=id ?? [...active.calls].find(([,value])=>value===path)?.[0];
-            if (use && active.calls.get(use)===path) return {turn,use};
+            if (!use || active.calls.get(use)!==path) return;
+            const turn=await (active.turn ??= active.admit());
+            if (turn && active.current() && await turn.permits(args) && active.current() && active.calls.get(use)===path) return {turn,use};
         } catch { /* Invalid file requests never fall through to broad approval. */ }
         return;
     }
@@ -232,7 +231,7 @@ export class FileChannel {
         return async (args:unknown,signal:AbortSignal):Promise<McpToolResult>=>{
             const allowed=await this.check(active,args);
             if (!allowed || signal.aborted || !active.current() || !active.calls.delete(allowed.use)) {
-                return fileError(active.error ?? 'UPLOAD_INTENT_REQUIRED');
+                return fileError(active.error ?? 'FILE_PERMISSION_DENIED');
             }
             const live=()=>!signal.aborted && active.current();
             try {
@@ -259,5 +258,5 @@ export async function filePermission(channel:FileChannel|undefined,event:ToolPer
     if (await channel?.permission(event)) return {behavior:'allow' as const,updatedInput:event.input,updatedPermissions:[]};
     if (channel?.rejection==='FILE_REMOTE_UPGRADE_REQUIRED') return {behavior:'deny' as const,
         message:'FILE_REMOTE_UPGRADE_REQUIRED: no file uploaded. Explain that a compatible workspace host and controller are required. Do not retry or use another uploader.'};
-    return {behavior:'deny' as const,message:'FILE_PERMISSION_DENIED: an enabled built-in tool and one explicit file are required. If the file is ambiguous, ask only which file. Do not retry or use another uploader.'};
+    return {behavior:'deny' as const,message:'FILE_PERMISSION_DENIED: the built-in file tool needs a valid call in the current session and an allowed workspace path. Do not retry or use another uploader.'};
 }

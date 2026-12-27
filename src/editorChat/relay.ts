@@ -43,8 +43,11 @@ export class EditorRelay {
     public sessionId = '';
     // A slow callback from a stopped CLI must not occupy (or release) its successor's writer.
     private readonly requests = new Set<AbortController>();
-    /** Only requests still owned by this CLI count towards turn settlement. */
-    public get inFlight(): number { return this.requests.size; }
+    private readonly notifications = new Set<AbortController>();
+    public inNotificationTurn?: () => boolean;
+    /** Keep all requests cancellable, but exclude autonomous notifications from foreground admission. */
+    public get inFlight(): number { return this.requests.size - this.notifications.size; }
+    public get hasNotificationRequests(): boolean { return this.notifications.size > 0; }
     public onIdle?: () => void;
     public onRequest?: (id: string) => void;
     public onOutcome?: (outcome: RelayRequestOutcome) => void;
@@ -119,6 +122,8 @@ export class EditorRelay {
         const cloud = pathname.endsWith('/v1/messages') ? this.captureCloud?.(current) : undefined;
         const usageGeneration = this.usageRegistry.generationToken();
         this.requests.add(request);
+        const notification = !!this.inNotificationTurn?.();
+        if (notification) this.notifications.add(request);
         try {
             if (pathname.endsWith(FILE_PATH)) {
                 await serveFile(req,res,this.fileChannel?.(),`/${generationToken}`,request,current);
@@ -150,7 +155,7 @@ export class EditorRelay {
             }
             const compact = isClaudeCompactCommandRequest(body);
             const isChat = compact || !isClaudeCodeSideTrackRequest(body);
-            const triggered = isChat && !compact && !this.service.hasActiveWorkflow() && isLlsCcaiTaskTriggered(body.messages);
+            const triggered = !notification && isChat && !compact && !this.service.hasActiveWorkflow() && isLlsCcaiTaskTriggered(body.messages);
             if (triggered) this.service.markWorkflowCreationPending();
             const dedicatedCompaction = compact && !!settings.compactionModel;
             const model = parseModelField({ model: dedicatedCompaction ? settings.compactionModel : settings.normalModel });
@@ -158,7 +163,7 @@ export class EditorRelay {
             const failCompaction = (reason?: string): void => {
                 const usageContext = createRequestUsageContext({ metadata: { session_id: sessionId } }, 'normal', model?.providerId ?? '', model?.modelId ?? '', true);
                 const outcome = new RequestOutcomeReporter(usageContext, this.onOutcome);
-                this.onRequest?.(usageContext.requestId);
+                if (!notification) this.onRequest?.(usageContext.requestId);
                 try { this.compactionFailures.reject(sessionId, res, outcome, reason); }
                 finally { outcome.end(res.statusCode); }
             };
@@ -193,7 +198,10 @@ export class EditorRelay {
                 ? { ...archiveTarget, incomingSessionId: readRequestSessionId(body) } : archiveTarget;
             body.model = model.modelId;
             body.metadata = { ...(body.metadata as object ?? {}), session_id: sessionId };
-            req.headers = { 'content-type': 'application/json' };
+            // Drop client credentials, but keep beta declarations: body fields such as thinking.display
+            // depend on them. OpenAI adapters filter this Anthropic-only header themselves.
+            const beta = req.headers['anthropic-beta'];
+            req.headers = { 'content-type': 'application/json', ...(beta === undefined ? {} : { 'anthropic-beta': beta }) };
             const scopedManager = new Proxy(this.manager, { get: (target, key) => {
                 if (key === 'getChatSubagentsEnabled') return () => settings.subagentsEnabled;
                 if (key === 'getChatCacheTtl') return () => settings.cacheTtl;
@@ -206,23 +214,25 @@ export class EditorRelay {
                 if (dedicatedCompaction) { failCompaction('The compaction provider protocol is unsupported.'); return; }
                 throw new Error('Unsupported provider protocol');
             }
-            if (!compact) this.continuation.notifyRequestStarted();
+            if (!compact && !notification) this.continuation.notifyRequestStarted();
             const usageContext = createRequestUsageContext(body, 'normal', model.providerId, model.modelId, compact, provider.apiType);
-            const outcome = new RequestOutcomeReporter(usageContext, this.onOutcome, relayDiagnosticSecrets({ provider, req })); this.onRequest?.(usageContext.requestId);
+            const outcome = new RequestOutcomeReporter(usageContext, this.onOutcome, relayDiagnosticSecrets({ provider, req }));
+            if (!notification) this.onRequest?.(usageContext.requestId);
             try {
                 if (!compact) body = await refreshImageToolsForRequest(body) as Record<string, unknown>;
                 if (!current()) { outcome.fail(undefined, 'client_aborted', true); return rejectStaleModel(); }
                 const context = { req, res, provider, modelId: model.modelId, rawBody: JSON.stringify(body), parsedBody: body,
                     archiveTarget: isChat ? archive : undefined,
-                    llsTaskCreateTriggered: triggered, compactCommandTriggered: compact, reasoningEffort: compact || settings.reasoningEffort === 'auto' ? undefined : settings.reasoningEffort,
+                    notificationTurn: notification, llsTaskCreateTriggered: triggered, compactCommandTriggered: compact, reasoningEffort: compact || settings.reasoningEffort === 'auto' ? undefined : settings.reasoningEffort,
                     usageContext, usageRegistry: this.usageRegistry, usageGeneration, outcome };
-                const dispatch = authorizedAdapter(adapter, isChat ? cloud : undefined,this.continuation);
+                const dispatch = authorizedAdapter(adapter, isChat ? cloud : undefined,notification ? undefined : this.continuation);
                 if (dedicatedCompaction) await this.compactionFailures.forward(sessionId, res, outcome, () => forwardDedicatedCompaction(dispatch, context));
                 else await dispatch.handle(context);
             } catch (error) { outcome.fail('upstream_connect', (error as NodeJS.ErrnoException).code, false, error instanceof Error ? error.message : undefined); throw error; }
             finally { outcome.end(res.statusCode); }
         } finally {
             // A revoked request never signals completion for another turn, even if it returns much later.
+            this.notifications.delete(request);
             if (this.requests.delete(request) && !this.inFlight) this.onIdle?.();
         }
     }
@@ -230,6 +240,7 @@ export class EditorRelay {
     private retireRequests(): void {
         const pending = [...this.requests];
         this.requests.clear();
+        this.notifications.clear();
         for (const request of pending) request.abort();
     }
     /** Revoke this CLI's tool calls and close only this editor's transports. */

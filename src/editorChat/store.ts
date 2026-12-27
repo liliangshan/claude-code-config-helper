@@ -146,6 +146,14 @@ export class EditorConversationStore {
         const lock = JSON.parse(await fs.readFile(path.join(this.directory, 'runtime.lock'), 'utf8'));
         if (lock.ownerToken !== this.ownerToken || lock.pid !== process.pid) throw new Error('Session owner changed');
     }
+    /** 手动重启可以容忍写盘失败，但不能在锁丢失或历史被其他写入者替换后再启动同一会话。 */
+    public async verifyRestartOwner(): Promise<void> {
+        await this.queue;
+        await this.assertOwner();
+        if (this.verified && this.verified.identity !== await checkpointIdentity(path.join(this.directory, 'meta.json'))) {
+            throw new Error('Conversation changed since load');
+        }
+    }
     /** Freeze input at admission; commit page bodies before publishing their manifest. */
     public async save(value: EditorConversation): Promise<void> {
         if (this.releasing) return Promise.reject(new Error('Session ownership is being released'));

@@ -62,7 +62,13 @@ async function check(driver,dir,width,theme){
     const {RemoteWorkspaceService}=require('../out/remoteWorkspace/service');
     const entry=require('../out/cloudStorage/entry');
     const {fileLabels}=require('../out/fileAssistant/settings');
+    const {remoteOfficeLabels}=require('../out/remoteWorkspace/status');
+    const {remoteRouteLabels,routeSwitchLabels,remoteRouteURL}=require('../out/remoteWorkspace/routes');
     const {randomUUID}=require('node:crypto');
+    const vs=require('vscode'),cwd=await fs.realpath(dir);
+    const folder=dir=>({scheme:'file',authority:'',fsPath:dir,path:dir,with:change=>folder(change.path),toString:()=>pathToFileURL(dir).href});
+    vs.Uri.file=folder;vs.workspace.isTrusted=true;
+    Object.defineProperty(vs.workspace,'workspaceFolders',{configurable:true,value:[{uri:folder(cwd),name:'Fixture',index:0}]});
     for(const lang of langs){
         const labels=fileLabels(lang);await ev(`deliver({type:'i18n/update',language:'${lang}'})`);
         await pointer(`$('[data-role="remote-office-open"]')`);
@@ -76,17 +82,53 @@ async function check(driver,dir,width,theme){
             assert.ok(live() && view.revision===rev);if(on)assert.ok(await accept(view));view.enabled=on;view.revision++;
         }};
         entry.fileAssistantAuthorization=()=>auth;
-        const service=Object.assign(Object.create(RemoteWorkspaceService.prototype),{manager:{getResolvedUiLanguage:()=>lang}});
-        const done=service.manage({},ui);
-        const frame=async()=>{for(let n=0;n<100 && !frames.length;n++)await new Promise(r=>setImmediate(r));
+        const binding={cwd,workspacePath:pathToFileURL(cwd).href,chatArea:'main',conversationId:'main',target:'main:initial',directoryBinding:true};
+        let routeWrites=0;
+        const service=Object.assign(Object.create(RemoteWorkspaceService.prototype),{
+            manager:{getResolvedUiLanguage:()=>lang},bindings:[binding],conflicts:new Map(),epoch:'fixture',socket:{readyState:1},
+            account:{base:remoteRouteURL('cn'),expiresAt:Date.now()+60000,computer:{name:'Desktop',id:'fixture',identityVersion:1}},
+            bindingRuntime:()=>({data:{cwd},remoteTarget:()=>binding.target,remoteReady:()=>true,remoteBusy:()=>false,remoteWaitingApproval:()=>false}),
+            generation:1,stopping:new Set(),restarting:new Set(),queueEdits:new Map(),
+            computers:async()=>({items:[{id:'fixture',identityVersion:1}],enrollment:false}),disconnect(){this.generation++;this.epoch='';},
+            context:{storageUri:{fsPath:cwd},secrets:{store:async()=>{routeWrites++;}}},
+            setAccount(account){this.account=account;},start:async()=>{service.epoch='next';}
+        });
+        const done=service.openOffice({cwd,chatArea:'main'},ui);
+        const frame=async()=>{for(let n=0;n<150 && !frames.length;n++)await new Promise(r=>setTimeout(r,5));
             const m=frames.shift();assert.ok(m && !JSON.stringify(m).includes(id));await ev(`deliver(${JSON.stringify(m)})`);
             assert.ok(await ev('fits()'),`${width} ${lang} ${m.prompt.kind} overflow`);};
         const reply=async()=>{const m=await ev('officeQueue.shift()');assert.equal(m?.type,'remoteOffice/reply');ui.reply(m.promptId,m.reply);await frame();};
-        await frame();const original=await ev('styleOf(choices()[0])');assert.equal(await ev('styleOf(choices()[1])'),original);
-        await pointer('choices()[1]',false);assert.ok(await ev(`choices()[1].matches(':hover')`));
-        await key('Tab',9);assert.ok(await ev('document.activeElement===choices()[1]'));await key('Enter',13);await reply();
+        await frame();const office=remoteOfficeLabels(lang);
+        const buttons=`[...document.querySelectorAll('dialog[open] footer .remote-office-dialog__primary')]`;
+        const button=`${buttons}[1]`;
+        const status=await ev(`(()=>{const b=${buttons};return {labels:b.map(x=>x.innerText),same:styleOf(b[0])===styleOf(b[1]),
+            fit:b.every(x=>x.clientWidth>=x.scrollWidth-1),scan:!!$('.remote-scan')};})()`);
+        assert.deepEqual(status.labels.slice(0,3),[office.manage,labels.title,office.website]);
+        assert.ok(status.same && status.fit && status.scan && status.labels.includes(office.copyDiagnostics));
+        await pointer(button,false);assert.ok(await ev(`${button}.matches(':hover')`));
+        if(lang==='zh-cn' || lang==='de')await shot('bound-'+lang);
+        const routes=remoteRouteLabels(lang),switcher=routeSwitchLabels(lang);
+        for (const dest of ['global','cn']) {
+            await pointer(`${buttons}[0]`);await reply();
+            assert.equal(await ev(`choices()[1].innerText`),switcher.title);
+            assert.equal(await ev('styleOf(choices()[0])'),await ev('styleOf(choices()[1])'));
+            await pointer('choices()[1]',false);assert.ok(await ev(`choices()[1].matches(':hover')`));
+            if(lang==='zh-cn' && dest==='global')await shot('manage');
+            await pointer('choices()[1]');await reply();
+            assert.ok(await ev(`choices().length===2 && choices()[0].innerText.includes(${JSON.stringify(switcher.current)})`));
+            assert.equal(await ev('choices()[1].innerText'),routes[dest]);
+            if((lang==='zh-cn'||lang==='fr') && dest==='cn')await shot('route-'+lang);
+            if(theme==='dark'){await ev('choices()[0].focus()');await key('Tab',9);assert.ok(await ev('document.activeElement===choices()[1]'));await key('Enter',13);}
+            else await pointer('choices()[1]');
+            await reply();assert.equal(service.account.base,remoteRouteURL(dest));
+            assert.ok(await ev(`$('.remote-office-dialog__detail').innerText.includes(${JSON.stringify(remoteRouteURL(dest))})`));
+        }
+        assert.equal(routeWrites,2);
+        if(theme==='light')await pointer(button);
+        else {await ev(`${buttons}[0].focus()`);await key('Tab',9);assert.ok(await ev(`document.activeElement===${button}`));await key('Enter',13);}
+        await reply();
         assert.ok(await ev(`choices().length===3 && choices()[0].innerText.includes(${JSON.stringify(labels.enable)})`));
-        assert.equal(await ev('styleOf(choices()[0])'),original);await pointer('choices()[1]',false);
+        assert.equal(await ev('styleOf(choices()[0])'),await ev('styleOf(choices()[1])'));await pointer('choices()[1]',false);
         if(lang==='zh-cn') await shot('global');
         await pointer('choices()[0]');await reply();assert.ok(await ev(`$('.remote-office-dialog__detail').innerText.includes(${JSON.stringify(labels.scope)})`));
         if(lang==='de')await shot('consent');
@@ -96,7 +138,7 @@ async function check(driver,dir,width,theme){
         await key('Escape',27);assert.equal(await ev('officeQueue.shift()?.type'),'remoteOffice/close');ui.cancel();await done;
         assert.ok(await ev(`!$('dialog[open]')`));
     }
-    await close();console.log(JSON.stringify({width,theme,languages:langs.length,enableDisable:true,fit:true,keyboard:true}));
+    await close();console.log(JSON.stringify({width,theme,languages:langs.length,routeRoundTrips:langs.length,enableDisable:true,fit:true,keyboard:true}));
 }
 async function main(){
     const dir=await fs.mkdtemp(path.join(os.tmpdir(),'file-settings-'));let driver;
@@ -104,6 +146,6 @@ async function main(){
         await fs.writeFile(path.join(dir,'settings.html'),config.html(path.resolve(__dirname,'..'),settingsHost));
         await fs.writeFile(path.join(dir,'chat.html'),await html(chatHost));driver=browser(dir);
         for(const width of [320,760])for(const theme of ['light','dark'])await check(driver,dir,width,theme);
-    } finally {await driver?.close();await fs.rm(dir,{recursive:true,force:true});}
+    } finally {await driver?.close();await fs.rm(dir,{recursive:true,force:true,maxRetries:4});}
 }
 main().catch(error=>{console.error(error.message,error.stack?.split('\n').find(line=>line.includes('check-file-assistant.cjs')));process.exitCode=1;});

@@ -71,6 +71,29 @@ function parseSingleStdoutLine(json: string) {
     return events;
 }
 
+for (const race of ['before-init','after-init'] as const) test(`background notification cannot complete queued stdin: ${race}`,async()=>{
+    const process=createFakeCliProcess();let uuid='';
+    process.send=async line=>{uuid=JSON.parse(line).uuid;};
+    const adapter=new StreamJsonCliAdapter(process);
+    const parse=(record:object)=>adapter.parseOutput({source:'stdout',text:JSON.stringify(record)+'\n',receivedAt:Date.now()})[0];
+    const init={type:'system',subtype:'init',session_id:'fixture'},result={type:'result',subtype:'success',is_error:false};
+    const state=(state:string)=>parse({type:'command_lifecycle',command_uuid:uuid,state});
+    await adapter.sendUserMessage('first');assert.ok(uuid);state('started');parse(init);parse(result);
+    const first=uuid;
+    parse({type:'system',subtype:'task_notification',task_id:'bg',status:'completed',session_id:'fixture'});
+    if(race==='before-init')await adapter.sendUserMessage('second');
+    assert.equal(parse(init).type,'done');assert.equal(adapter.inNotificationTurn,true);
+    if(race==='after-init')await adapter.sendUserMessage('second');
+    assert.notEqual(uuid,first);state('queued');
+    parse({type:'command_lifecycle',command_uuid:first,state:'completed'});
+    assert.deepEqual(parse({type:'assistant',message:{content:[{type:'text',text:'autonomous'}]}}),{type:'done'});
+    assert.deepEqual(parse({...result,uuid:'background'}),{type:'done'});
+    assert.equal(adapter.inNotificationTurn,false);state('started');assert.equal(parse(init).type,'session/init');
+    assert.deepEqual(parse({...result,uuid:'background'}),{type:'done'});
+    const last=parse({...result,uuid:'second'});assert.ok((last.type==='done'||last.type==='segments') && last.turnFinished);
+    adapter.dispose();
+});
+
 test('session_title_changed 顶层事件静默过滤，不生成 System 卡片或结束回合', () => {
     const events = parseSingleStdoutLine(JSON.stringify({ type: 'system', subtype: 'session_title_changed', title: '青山现用', uuid: '9c5f9ef0-8c3a-4a31-8630-b66037960977', session_id: 'c1a49706-4692-43d2-aeae-31204081bd04' }));
     assert.equal(events.length, 1);

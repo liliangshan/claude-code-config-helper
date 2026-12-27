@@ -35,6 +35,18 @@
             de: 'Dialog schließen und zur gebundenen Unterhaltung zurückkehren oder das aktuelle Verzeichnis in der Bindungsverwaltung neu binden. Danach einen neuen QR-Code erzeugen.'
         };
         for (const lang of Object.keys(staleTargetHint)) errors[lang].STALE_TARGET = staleTargetHint[lang];
+        /** Refusals about who manages a folder. Each one says what to do in which app; nothing was changed. */
+        const ownershipCodes = ['DIRECTORY_OWNED', 'DIRECTORY_REVOKED', 'DIRECTORY_FROZEN', 'DEVICE_REVIEW_REQUIRED', 'DIRECTORY_REVIEW_REQUIRED', 'EXTENSION_UPGRADE_REQUIRED', 'ACCOUNT_VERIFY_FAILED'];
+        const ownershipHints = {
+            'zh-cn': ['此目录由另一款应用管理。如需切换，请在「管理绑定 → 绑定当前目录」中确认。', '此目录的授权已解除。请在「管理绑定 → 绑定当前目录」中重新授权。', '此目录正在更换管理应用，请稍后再试。', '另一台电脑登记了相同路径，请先确认它是不是这台电脑。', '已登记一个仅大小写或字符写法不同的目录，请先核对。', '另一款应用需要先更新，才能证明身份。', '账号密码不正确。'],
+            'zh-tw': ['此目錄由另一款應用程式管理。如需切換，請在「管理綁定 → 綁定目前目錄」中確認。', '此目錄的授權已解除。請在「管理綁定 → 綁定目前目錄」中重新授權。', '此目錄正在更換管理應用程式，請稍後再試。', '另一台電腦登記了相同路徑，請先確認它是不是這台電腦。', '已登記一個僅大小寫或字元寫法不同的目錄，請先核對。', '另一款應用程式需要先更新，才能證明身分。', '帳號密碼不正確。'],
+            en: ['Another app manages this folder. To switch it, choose Manage binding → Bind current directory.', 'Access to this folder was withdrawn. Grant it again with Manage binding → Bind current directory.', 'This folder is being moved to another app. Try again later.', 'Another computer registered the same path. Confirm first whether it is this computer.', 'A folder that differs only in letter case or accents is already registered. Check it first.', 'The other app has to be updated before it can prove its identity.', 'The account password is incorrect.'],
+            ja: ['このフォルダーは別のアプリが管理しています。切り替えるには「登録を管理 → 現在のディレクトリを登録」で確認してください。', 'このフォルダーの許可は解除されています。「登録を管理 → 現在のディレクトリを登録」で再度許可してください。', 'このフォルダーの管理アプリを変更中です。後でもう一度お試しください。', '別のコンピューターが同じパスを登録しています。このコンピューターかどうかを先に確認してください。', '大文字小文字や文字の表記だけが異なるフォルダーが登録済みです。先に確認してください。', '別のアプリを更新しないと本人証明ができません。', 'アカウントのパスワードが違います。'],
+            ko: ['다른 앱이 이 폴더를 관리합니다. 전환하려면 “연결 관리 → 현재 디렉터리 연결”에서 확인하세요.', '이 폴더의 권한이 해제되었습니다. “연결 관리 → 현재 디렉터리 연결”에서 다시 허용하세요.', '이 폴더의 관리 앱을 변경하는 중입니다. 잠시 후 다시 시도하세요.', '다른 컴퓨터가 같은 경로를 등록했습니다. 이 컴퓨터인지 먼저 확인하세요.', '대소문자나 문자 표기만 다른 폴더가 이미 등록되어 있습니다. 먼저 확인하세요.', '다른 앱을 업데이트해야 신원을 증명할 수 있습니다.', '계정 비밀번호가 올바르지 않습니다.'],
+            fr: ['Une autre application gère ce dossier. Pour changer, utilisez « Gérer l’association → Associer ce dossier ».', 'L’accès à ce dossier a été retiré. Autorisez-le de nouveau avec « Gérer l’association → Associer ce dossier ».', 'Ce dossier change d’application. Réessayez plus tard.', 'Un autre ordinateur a enregistré le même chemin. Confirmez d’abord s’il s’agit de celui-ci.', 'Un dossier qui ne diffère que par la casse ou les accents est déjà enregistré. Vérifiez-le d’abord.', 'L’autre application doit être mise à jour pour prouver son identité.', 'Le mot de passe du compte est incorrect.'],
+            de: ['Eine andere App verwaltet dieses Verzeichnis. Zum Wechseln wählen Sie „Bindung verwalten → Aktuelles Verzeichnis verbinden“.', 'Der Zugriff auf dieses Verzeichnis wurde entzogen. Erteilen Sie ihn erneut unter „Bindung verwalten → Aktuelles Verzeichnis verbinden“.', 'Dieses Verzeichnis wechselt gerade die App. Versuchen Sie es später erneut.', 'Ein anderer Computer hat denselben Pfad registriert. Bestätigen Sie zuerst, ob es dieser Computer ist.', 'Ein Verzeichnis, das sich nur in Groß-/Kleinschreibung oder Akzenten unterscheidet, ist bereits registriert. Prüfen Sie es zuerst.', 'Die andere App muss aktualisiert werden, um sich auszuweisen.', 'Das Kontopasswort ist falsch.']
+        };
+        for (const lang of Object.keys(ownershipHints)) ownershipCodes.forEach((code, index) => { errors[lang][code] = ownershipHints[lang][index]; });
         /** Saved-password hints contain no secret; plaintext never leaves the host for autofill. */
         const savedCopy = {
             'zh-cn': ['已保存密码，留空直接使用；输入可替换', '登录成功后仅记住最后一个账号；密码由 VS Code 加密保存，不写入聊天。', '本机缺少这台在线电脑的凭据，不能恢复或接管。请在原 VS Code 配置中绑定新目录，或为不同电脑创建新身份。', '请输入密码'],
@@ -276,9 +288,11 @@
                 const button = node('button', 'remote-office-dialog__choice', [option.label, option.description, option.detail].filter(Boolean).join('\n'));
                 button.type = 'button'; button.onclick = () => reply(option.id); body.append(button);
             });
-            (prompt.actions || []).slice(0, 8).forEach(action => {
+            (prompt.actions || []).slice(0, 8).forEach((action, index) => {
                 const accountAction = action.id === 'register' || action.id === 'recover';
-                const button = node('button', accountAction ? '' : 'remote-office-dialog__primary', action.label); button.type = 'button';
+                // A warning recommends its first answer. A second one is the exception and must not look like the advice.
+                const secondary = accountAction || prompt.kind === 'warning' && index > 0;
+                const button = node('button', secondary ? '' : 'remote-office-dialog__primary', action.label); button.type = 'button';
                 button.onclick = () => {
                     if (!accountAction) { reply(action.id); return; }
                     const form = body.querySelector('form');

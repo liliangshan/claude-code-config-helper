@@ -11,7 +11,7 @@ export const REQUEST_LIMIT=8192, RESULT_LIMIT=32768;
 
 const upload={
     name:'upload_file' as const,
-    description:'Upload one specific workspace file only when the user expressly requests it. Use the same path for an explicit link renewal or status check. If ambiguous, ask only which file. Never ask for a second approval. The host posts the complete link to the original chat automatically. Do not repeat the link, poll, retry on timeout, or use another uploader.',
+    description:'Upload one workspace file based on the conversation. Resolve the path from context, including a filename or numbered choice in a follow-up. If still ambiguous, ask only which file. Do not ask for a special phrase or additional approval. Use the original path for link renewal or status checks. The host posts the complete link to the original chat automatically. Do not repeat the link, poll, retry on timeout, or use another uploader.',
     inputSchema:{type:'object' as const,additionalProperties:false,required:['file_path'],properties:{
         file_path:{type:'string',minLength:1,description:'Single slash-separated path relative to this conversation’s workspace root. No URL, glob, directory or inline data.'}
     }},

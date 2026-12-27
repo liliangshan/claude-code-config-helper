@@ -227,6 +227,7 @@ export function setupRelayPipeline(
                 autoContinueScheduler.notifyRequestStarted();
             }
         },
+        inNotificationTurn:()=>!!routes.normal.adapter?.inNotificationTurn,
         captureRecoveryStart,
         onUpstreamRequestStart: (info) => {
             // Busy accounting includes summaries; the router separately notifies the ordinary-turn watchdog.

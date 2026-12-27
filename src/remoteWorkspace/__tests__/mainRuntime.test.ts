@@ -229,8 +229,8 @@ test('main streamed remote reply survives tool and usage message splits', async 
   }
 });
 
-/** Local mail waits for authoritative completion, conversation-owned background work and a current target. */
-test('local main notification does not treat HTTP gaps, pending questions or background work as completion', () => {
+/** Background work protects the process, not the foreground notification. */
+test('local main completion still requires a CLI result and answered questions', () => {
   const previous = { ...session.chatSessionState };
   const { beginMainNotificationRun } = require('../mainRuntime') as typeof import('../mainRuntime');
   const { pendingAskUserRequests, chatCliCancelState } = require('../../chatRuntime/routeState') as typeof import('../../chatRuntime/routeState');
@@ -248,8 +248,10 @@ test('local main notification does not treat HTTP gaps, pending questions or bac
     ] });
     observeMainRemoteEvent({ type: 'backgroundTasks/snapshot', sessionId: 'local-mail-session', tasks: [{ taskId: 'local-background' }] } as any);
     observeMainRemoteEvent({ type: 'done', turnFinished: true, turnResult: { isError: false } });
-    assert.deepEqual(mainRemoteRuntime.runCompletions?.(), []);
+    assert.equal(mainRemoteRuntime.remoteBusy(), true);
+    assert.equal(mainRemoteRuntime.remoteTurnBusy?.(), false);
     pendingAskUserRequests.set('local-question', { route: 'normal', input: {}, viewId:'local-test', adapter:routes.normal.adapter!,epoch:session.chatSessionState.remoteTargetEpoch });
+    assert.deepEqual(mainRemoteRuntime.runCompletions?.(), []);
     observeMainRemoteEvent({ type: 'backgroundTasks/update', taskId: 'local-background', patch: { status: 'completed' }, sessionId: 'local-mail-session' } as any);
     assert.deepEqual(mainRemoteRuntime.runCompletions?.(), []);
     session.chatSessionState.messages.push({ id: 'usage-tail', role: 'assistant', createdAt: 3, segments: [{ kind: 'usage', usage: { inputTokens: 5, outputTokens: 5 } }] });

@@ -39,14 +39,17 @@ export class QueueLink {
     committed=(q:ChatQueue, event:Omit<QueueEvent,'binding'>):void=>{
         // During crash recovery the owning slot is installed only once open() returns.
         setImmediate(()=>{try {authority?.flush(this.runtime,q);} catch { /* Still pending on disk. */ }});
+        // Keep delivering every result remotely, but leave successful tasks in the queue UI only.
+        const {status}=event;
+        if (status==='succeeded') return;
         void import('vscode').then(v=>{
             const zh=v.env?.language?.toLowerCase().startsWith('zh') ?? true;
-            const label=zh?{succeeded:'任务完成',failed:'任务失败',cancelled:'任务已停止',unknown:'结果待核对'}:{succeeded:'Completed',failed:'Failed',cancelled:'Cancelled',unknown:'Review required'};
+            const label=zh?{failed:'任务失败',cancelled:'任务已停止',unknown:'结果待核对'}:{failed:'Failed',cancelled:'Cancelled',unknown:'Review required'};
             const area=this.runtime.data.conversationId==='main'?(zh?'主工作区':'Main'):(zh?'并行任务区':'Parallel');
             const project=this.runtime.data.cwd?.split(/[\\/]/).filter(Boolean).pop() || '';
-            const text=`${project} · ${area} · ${event.itemId.slice(0,8)} · ${label[event.status]} · ${new Date(event.occurredAt).toLocaleTimeString()}`;
-            if(event.status==='unknown'||event.status==='failed')void v.window.showWarningMessage?.(text);
-            else void v.window.showInformationMessage?.(text);
+            const text=`${project} · ${area} · ${event.itemId.slice(0,8)} · ${label[status]} · ${new Date(event.occurredAt).toLocaleTimeString()}`;
+            if(status==='cancelled')void v.window.showInformationMessage?.(text);
+            else void v.window.showWarningMessage?.(text);
         }).catch(()=>{});
     };
 }

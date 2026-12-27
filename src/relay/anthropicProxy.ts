@@ -79,11 +79,27 @@ export function rewriteRequestBody(
     if (parsedBody && typeof parsedBody === 'object') {
         const cloned: Record<string, unknown> = { ...(parsedBody as Record<string, unknown>) };
         cloned.model = modelId;
+        stripInternalSessionId(cloned);
         sanitizeReplayedThinkingBlocks(cloned);
         return JSON.stringify(cloned);
     }
     // 解析失败时退回原样；保证调用方拿到字符串。
     return rawBody;
+}
+
+/**
+ * 移除扩展内部使用的 metadata.session_id。
+ *
+ * 并行会话 relay 用它绑定用量与缓存归属，但 Anthropic 的 metadata 只接受 user_id，
+ * 原样转发会返回 400 Extra inputs are not permitted。用浅拷贝保留共享 parsedBody 中的值。
+ *
+ * @param body 已克隆的 Anthropic 请求体对象。
+ */
+function stripInternalSessionId(body: Record<string, unknown>): void {
+    if (!isObject(body.metadata) || !('session_id' in body.metadata)) return;
+    const { session_id: _internal, ...metadata } = body.metadata as Record<string, unknown>;
+    if (Object.keys(metadata).length) body.metadata = metadata;
+    else delete body.metadata;
 }
 
 /**
@@ -215,7 +231,7 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
         let bodyText: string;
         try {
             bodyText = injectLlsTaskRequestBody(rewriteRequestBody(rawBody, parsedBody, modelId), this.taskDeps,
-                { createTriggered: ctx.llsTaskCreateTriggered, compactCommandTriggered: ctx.compactCommandTriggered, modelName: modelId }).bodyText;
+                { notificationTurn: ctx.notificationTurn, createTriggered: ctx.llsTaskCreateTriggered, compactCommandTriggered: ctx.compactCommandTriggered, modelName: modelId }).bodyText;
         } catch (error) {
             if (!(error instanceof InvalidMessagesRequest)) throw error;
             return rejectInvalidConversion(ctx, getRequestUsageReporter(ctx, this.usageSink), error);
@@ -344,7 +360,7 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
                 const streamDecoder = new StringDecoder('utf8');
                 const echo = new CloudEchoStream(ctx);
                 const imageKeys = imageSecrets(ctx.parsedBody);
-                const streamInterceptor = isStream && !ctx.compactCommandTriggered && this.taskDeps
+                const streamInterceptor = isStream && !ctx.compactCommandTriggered && !ctx.notificationTurn && this.taskDeps
                     ? new LlsTaskStreamingInterceptor({
                         service: this.taskDeps.llsTaskService,
                         autoContinueScheduler: this.taskDeps.autoContinueScheduler,
@@ -422,7 +438,7 @@ export class AnthropicProxyAdapter implements UpstreamAdapter {
                         }
                         const safeBody=cleanResponseJson(rawResponseBody,ctx);
                         try { ctx.outcome?.json(JSON.parse(safeBody)); } catch { ctx.outcome?.fail('upstream_inline_error', 'invalid_json'); }
-                        const finalBody = usageReporter.forwardJson(!ctx.compactCommandTriggered && this.taskDeps
+                        const finalBody = usageReporter.forwardJson(!ctx.compactCommandTriggered && !ctx.notificationTurn && this.taskDeps
                             ? interceptAnthropicResponse(safeBody, upstreamRes.headers['content-type'], {
                                 service: this.taskDeps.llsTaskService,
                                 autoContinueScheduler: this.taskDeps.autoContinueScheduler,

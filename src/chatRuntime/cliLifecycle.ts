@@ -117,7 +117,7 @@ function showNativeCompactionNotice(config: ChatCliConfig): void {
 /** 判断当前实例能否安全应用环境变更；HTTP 工具间隙不算整轮空闲。 */
 function canApplyNativePolicy(): boolean {
     const recoveryState = requestRecoveryController.getSnapshot()?.state;
-    return !isCliUpdateInProgress() && !isAnyRouteBusy() && !pendingAskUserRequests.size
+    return !isCliUpdateInProgress() && !isAnyRouteBusy() && !pendingAskUserRequests.size && !routes.normal.adapter?.inNotificationTurn
         && !['native_retry', 'waiting_recovery', 'recovering'].includes(recoveryState || '')
         && !deps?.getCompactionService?.()?.isCompactionInFlight(getSessionIdForRoute('normal'));
 }

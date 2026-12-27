@@ -1,4 +1,4 @@
-/** Host policy for file sharing. File selection and upload intent are checked separately at dispatch. */
+/** Host policy for file sharing. The channel checks the live task and tool path separately. */
 import type { CloudConfigStore } from '../cloudStorage/configStore';
 import { workspaceIdentity, type CloudHost } from '../cloudStorage/authorization';
 import { CloudError } from '../cloudStorage/errors';

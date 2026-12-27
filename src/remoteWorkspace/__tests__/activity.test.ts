@@ -94,6 +94,22 @@ test("remote journal persists acceptance and converts interrupted execution to u
     await fs.rm(cwd, { recursive: true, force: true });
   }
 });
+test('shared journal retains both routes, honors prior claims and never replays an acknowledged outcome',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'office-routes-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const file=(scope:string)=>path.join(root,scope,'host','commands.json');
+  const cn=new CommandJournal(file('cn')),global=new CommandJournal(file('global'));
+  const first={id:'command-first',hash:'one',path:'file:///sample',target:'main:one',targetVersion:4,status:'running',seq:2};
+  const second={...first,id:'command-second',hash:'two',status:'succeeded'};
+  const interrupted={...first,id:'claimed-only'};
+  await cn.put(first);await global.put(second);assert.ok(await global.claim(interrupted));
+  const open=async()=>{const journal=new CommandJournal(file('shared'),[file('cn'),file('global')]);await journal.load();return journal;};
+  const merged=await open();assert.equal(merged.get(first.id)?.status,'unknown');assert.equal(merged.pending().length,2);
+  assert.equal(await merged.claim(interrupted),false);await merged.put({...second,acked:true});
+  const restored=await open();assert.deepEqual(restored.pending().map(e=>e.id),[first.id]);
+  assert.equal(await restored.claim(interrupted),false);
+});
+
 /** Prefix and credentials must never be redirected or silently normalized to the existing marketing site. */
 test("remote system URL requires the exact workspace prefix and TLS outside loopback", () => {
   assert.equal(

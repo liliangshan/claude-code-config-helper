@@ -1,6 +1,6 @@
 /** @file Offline main-chat adapter: the host owns scheduling; the Webview owns only its draft. */
 import { getChatViewHost, getExtensionContext, getLlsTaskService } from '../runtime';
-import { mainRemoteRuntime, mainQueueBackgroundBusy, interruptMainRemote } from '../remoteWorkspace/mainRuntime';
+import { mainRemoteRuntime, mainHasBackgroundTasks, interruptMainRemote } from '../remoteWorkspace/mainRuntime';
 import { DesktopSubmissions, observeSubmission, submissionReceipt } from './submissions';
 import { cliOutcome } from '../chat/cli/replyEvidence';
 import type { CliTurnResult } from '../chat/cli/cliAdapter';
@@ -36,7 +36,7 @@ import { desktopQueueView, modelResponseUpdate, requiresDirectQueueSend, type Qu
 import { handleQueueAttachment } from './desktopAttachments';
 import { attachmentRowId, bindAttachments, cacheAttachmentRow, canBindAttachments } from './attachmentProjection';
 import { QueueAttachmentError } from './attachments';
-import { isResultRead, remoteQueueOperation, type RemoteQueueContext, type RemoteQueueInput } from './remote';
+import { desktopRecovery, recoverDesktop, isResultRead, remoteQueueOperation, type RemoteQueueContext, type RemoteQueueInput } from './remote';
 import { staleQueueResult, reserveMain, releaseMain, mainLease, queuePermissionPending, reserveResend, resendPending, releaseResend, ownsResend, type MainLease } from './mainAdmission';
 
 interface Host { binding:MainBinding; location:MainLocation; sid?:string; conflict?:boolean; target:string; key:string; queue:ChatQueue; link:QueueLink; timer?:NodeJS.Timeout; pumping:boolean; stopping?:boolean; waiting?:{lease:MainLease; grant:Dispatch; delivered:Promise<void>}; abort?:AbortController }
@@ -100,7 +100,7 @@ function ready(ownPreparing = false,replaceWait=false):boolean {
         && (replaceWait || (!AutoContinueScheduler.hasPendingWork() && !requestRecoveryController.hasPendingRecovery()))
         && !getTokenBudgetServiceRef()?.isCompactionInFlight(routes.normal.sessionId)
         && (!mainRemoteToken.commandId || mainRemoteToken.completed === true)
-        && (ownPreparing || !hasConversationSend(mainRemoteToken)) && !mainQueueBackgroundBusy();
+        && (ownPreparing || !hasConversationSend(mainRemoteToken));
 }
 /** Idle cleanup requires the original in-memory writer, not merely a missing run ID. */
 function idleMain(h:Host,w=h.waiting){
@@ -117,6 +117,7 @@ function idleMain(h:Host,w=h.waiting){
             if (!w || h.waiting!==w || mainLease()!==w.lease || w.grant.executionId!==id || !w.lease.owner || !adapter
                 || staleQueueResult(getRecoveryAdapterIdentity(adapter)) || !routes.normal.process?.isRunning() || !here(h)
                 || h.abort || changing || resendPending() || isCliUpdateInProgress() || hasConversationSend(mainRemoteToken)
+                || adapter.inNotificationTurn || mainHasBackgroundTasks() || isAnyRouteBusy()
                 || mainRemoteToken.commandId || pendingAskUserRequests.size || queuePermissionPending() || terminalOutcome(w)) return;
             return w.lease.runId;
         },
@@ -127,11 +128,16 @@ function idleMain(h:Host,w=h.waiting){
         release:()=>{if(w && h.waiting===w){releaseMain(w.lease);h.waiting=undefined;}}
     };
 }
+const lastAvailability = new WeakMap<Host,string>();
 /** Publish the live positions and retained failures, not the unbounded receipt history. */
 function publish(h:Host):void {
     if (!here(h)) return;
     const source=h.queue.snapshot();
-    const snapshot = desktopQueueView(source,id=>idleMain(h).outcome(id),h.waiting?.grant,!!h.sid);
+    const idle=idleMain(h);
+    const snapshot = desktopQueueView(source,idle.outcome,h.waiting?.grant,!!h.sid);
+    const recovery=!mainComposerRunID() && !h.stopping ? desktopRecovery(h.queue,source,idle) : undefined;
+    if (recovery) snapshot.recovery=recovery;
+    lastAvailability.set(h,JSON.stringify([snapshot.idleId,snapshot.recovery]));
     const editors = new Set(source.items.filter(i=>i.state==='editing' && i.editor==='main-view').map(i=>i.itemId));
     for (const row of snapshot.items) if (row.state==='editing') row.editableHere=editors.has(row.itemId);
     void getChatViewHost()?.postMessage({type:'queue/snapshot',snapshot});
@@ -392,6 +398,10 @@ async function deliver(h:Host, grant:Dispatch, attachments?:ChatComposerAttachme
     let completeDelivery!:()=>void;
     const delivered = new Promise<void>(resolve => { completeDelivery = resolve; });
     try {
+        // A relay can arrive during the claim fsync. Nothing has been displayed, resolved or sent yet.
+        if (isAnyRouteBusy() && !routes.normal.pendingTurns && !mainLease()) {
+            if (await h.queue.deferUnstarted(grant) || !here(h) || !h.queue.ownsClaim(grant)) return false;
+        }
         if (!ready()) throw new Error('已有其他任务占用主区，本次未写入');
         reserveMain(lease); h.waiting = {lease,grant,delivered}; h.abort = abort;
         const current = () => here(h) && !abort.signal.aborted && mainLease() === lease;
@@ -459,6 +469,12 @@ async function pump(h:Host):Promise<void> {
         if (w && !h.abort) {
             const outcome = terminalOutcome(w);
             if (outcome) await settleMainTurn(h,w,outcome);
+            else if (!mainComposerRunID()) {
+                // A lost run ID or a replacement recovery timer need not change the checkpoint version.
+                const idle=idleMain(h,w), recovery=desktopRecovery(h.queue,h.queue.snapshot(),idle);
+                const availability=JSON.stringify([idle.outcome(w.grant.executionId) ? w.grant.executionId : undefined,recovery]);
+                if (lastAvailability.get(h)!==availability) publish(h);
+            }
         }
         if (here(h) && !changing && !resendPending() && !h.waiting && ready() && !h.queue.snapshot().pausedReason) {
             const grant = await h.queue.claim();
@@ -517,7 +533,7 @@ export function beginMainResend(row:ChatMessage, current:()=>boolean) {
         if (!sourceCurrent() || isCliUpdateInProgress()
             || pendingAskUserRequests.size || queuePermissionPending() || AutoContinueScheduler.hasPendingWork()
             || requestRecoveryController.hasPendingRecovery() || getTokenBudgetServiceRef()?.isCompactionInFlight(routes.normal.sessionId)
-            || mainQueueBackgroundBusy() || (mainRemoteToken.commandId && !mainRemoteToken.completed)
+            || mainHasBackgroundTasks() || (mainRemoteToken.commandId && !mainRemoteToken.completed)
             || getLlsTaskService()?.hasActiveWorkflow()) throw Error('RESEND_BUSY');
     };
     check();
@@ -782,6 +798,13 @@ export async function receiveMainQueue(m:QueueRequest):Promise<void> {
             await h.queue.edit(m.action,m.itemId,m.revision,'main-view',m.text,m.attachments,undefined,live,true);
         } else if (m.type === 'queue/pick' || m.type === 'queue/preview') {
             await handleQueueAttachment(h.queue,m,'main-view',live,v=>{if(live())void presenter?.postMessage(v);});
+        } else if (m.type==='queue/forceContinue' || m.type==='queue/forceNext') {
+            const selected=()=>!!view && owner===h && live() && !presenter?.mainHistoryReadOnly;
+            const grant=await recoverDesktop(h.queue,m,idleMain(h),selected,mainComposerRunID);
+            if (grant) {
+                publish(h);
+                if (!selected() || !await deliver(h,grant)) await h.queue.refuse(grant);
+            }
         } else if (m.type === 'queue/continueItem') {
             // A continuation must resume the displayed CLI session, never a new or fallback conversation.
             const sid = h.sid;

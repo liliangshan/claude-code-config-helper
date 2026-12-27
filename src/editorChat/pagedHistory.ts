@@ -5,18 +5,20 @@ import { createHash, randomUUID } from 'node:crypto';
 import { cacheAttachmentRow } from '../chatQueue/attachmentProjection';
 import type { ChatMessage } from '../chat/protocol';
 import type { EditorConversation } from './store';
+import { checkedChunks, planChunks, readChunks, type Body, type ChunkedBody } from './historyChunks';
 
 const MiB = 1024 * 1024;
 export const HISTORY_PAGE_BYTES = 8 * MiB;
 const HOT_BYTES = 16 * MiB;
 const HOT_COUNT = 160;
 const MAX_HEADER = 8 * MiB;
+/** 仅限制旧版单文件记录，分块后的消息不再依赖单个 64 MiB 缓冲区。 */
 const MAX_MESSAGE = 64 * MiB;
-interface Body { sha256:string; bytes:number }
-interface Location extends Body { offset?:number }
+/** v1 用字节偏移，v2 用单文件，v3 允许在同一清单中混用单文件和分块引用。 */
+type Location = (Body | ChunkedBody) & {offset?: number};
 const locations = new WeakMap<ChatMessage, Location>();
-/** Hydrated rows may still have an unchanged immutable body on disk. */
-const stored = new WeakMap<ChatMessage, Body>();
+/** 只在检查点提交后记录消息已经写入的不可变块。 */
+const stored = new WeakMap<ChatMessage, Location>();
 const summaries = new WeakSet<ChatMessage[]>();
 const sizes = new WeakMap<ChatMessage, number>();
 
@@ -53,17 +55,22 @@ function messageRow(value:ChatMessage):ChatMessage {
     return value;
 }
 
-/** Decode a compact manifest. Older extensions reject version 2 instead of overwriting its references. */
+/** 分块记录只写 v3，旧版会拒绝打开，不能误把分块引用当作空消息保存。 */
 function decode(raw:Record<string,unknown>, metadataOnly:boolean):EditorConversation {
     if (!Array.isArray(raw.messages)) throw Error('Invalid history array');
-    if (raw.version===2) {
-        raw.messages=raw.messages.map((item:ChatMessage & {historyBody?:Body})=>{
+    if (raw.version===2 || raw.version===3) {
+        raw.messages=raw.messages.map((item:ChatMessage & {historyBody?:Body | ChunkedBody})=>{
             const body=item?.historyBody;
             if (body===undefined) return messageRow(item);
             if (!body || typeof body.sha256!=='string' || !/^[a-f0-9]{64}$/.test(body.sha256) ||
-                !Number.isSafeInteger(body.bytes) || body.bytes<=0 || body.bytes>MAX_MESSAGE || messageRow(item).segments.length) {
+                !Number.isSafeInteger(body.bytes) || body.bytes<=0 || messageRow(item).segments.length) {
                 throw Error('Invalid history reference');
             }
+            if ('chunks' in body) {
+                if (raw.version!==3) throw Error('Invalid history version');
+                return stub(item,checkedChunks(body));
+            }
+            if (body.bytes>MAX_MESSAGE) throw Error('Invalid history reference');
             return stub(item,{sha256:body.sha256,bytes:body.bytes});
         });
         raw.version=1;
@@ -152,7 +159,7 @@ async function readLarge(handle:fs.FileHandle,metadataOnly:boolean):Promise<Edit
 }
 
 const locationsForLegacy=new WeakMap<ChatMessage,Location>();
-/** Small v1 or v2 metadata is read directly. Only legacy files need an initial streaming pass. */
+/** 只有旧版大文件需要流式扫描；v2/v3 只预热有限的最新消息。 */
 export async function readConversation(file:string, metadataOnly=false):Promise<EditorConversation> {
     const info=await fs.lstat(file);
     if(!info.isFile())throw Error('Invalid conversation metadata file');
@@ -163,7 +170,7 @@ export async function readConversation(file:string, metadataOnly=false):Promise<
         let value:EditorConversation;
         const prefix=Buffer.alloc(32);
         await handle.read(prefix,0,prefix.length,0);
-        if(stat.size>HOT_BYTES && !prefix.toString().startsWith('{"version":2,')) {
+        if(stat.size>HOT_BYTES && !/^\{"version":[23],/.test(prefix.toString())) {
             value=await readLarge(handle,metadataOnly);
         } else {
             if(stat.size>MAX_HEADER+MAX_MESSAGE+HOT_BYTES) throw Error('Oversized history manifest');
@@ -243,14 +250,22 @@ export function interruptHistory(messages:ChatMessage[]):boolean {
     return changed;
 }
 
-/** Return selected messages without materializing the rest of the transcript, even on repeated backward navigation. */
+/** 每块沿用只读校验，合并后还要核对消息身份；磁盘引用不能进入界面或归档。 */
+async function loadBody(directory:string, row:ChatMessage, ref:Location):Promise<ChatMessage> {
+    const msg=messageRow('chunks' in ref
+        ? await readChunks(ref, part=>bytesFor(directory,part))
+        : parseHistoryJson<ChatMessage>((await bytesFor(directory,ref)).toString('utf8')));
+    if(msg.id!==row.id || msg.role!==row.role || msg.createdAt!==row.createdAt) throw Error('History message identity mismatch');
+    return msg;
+}
+
+/** 只读选中页；旧进程的未完成卡片按中断展示，不影响当前进程里可回填的对象。 */
 export async function readPage(directory:string,rows:ChatMessage[]):Promise<ChatMessage[]> {
     const page:ChatMessage[]=[];
     for(const row of rows){
         const ref=locations.get(row);
         if(!ref){page.push(row);continue;}
-        const msg=messageRow(parseHistoryJson<ChatMessage>((await bytesFor(directory,ref)).toString('utf8')));
-        if(msg.id!==row.id || msg.role!==row.role || msg.createdAt!==row.createdAt) throw Error('History message identity mismatch');
+        const msg=await loadBody(directory,row,ref);
         interruptHistory([msg]);page.push(cacheAttachmentRow(msg));
     }
     return page;
@@ -272,72 +287,111 @@ async function putBody(directory:string,ref:Body,bytes:Buffer):Promise<void> {
     } finally {await fs.rm(temp,{force:true});}
 }
 
-/** Freeze only resident messages before waiting on the writer. Already paged rows retain their immutable references.
- * On success, replace only unchanged old rows; a patch arriving during I/O must survive for the next checkpoint. */
+/** 小消息保留原格式。大回复第一次保存时按片段探测上限，之后直接走分块，不拼整条 JSON。 */
+function singleBody(row:ChatMessage, limit:number):string|undefined {
+    // 常规小气泡只序列化一次；长轮次在触及阈值时停止探测，不生成整条字符串。
+    if (row.segments.length>128) {
+        let bytes=0;
+        for (const segment of row.segments) {
+            bytes+=Buffer.byteLength(JSON.stringify(segment));
+            if (bytes>limit) return undefined;
+        }
+    }
+    const encoded=JSON.stringify(row);
+    return Buffer.byteLength(encoded)<=limit ? encoded : undefined;
+}
+
+/** 在入队时冻结消息。可变消息即使已有磁盘分块也保留原对象，允许迟到的工具结果继续回填。 */
 export function planHistory(value:EditorConversation) {
     if (summaries.has(value.messages)) throw Error('Cannot save a list entry without its history');
     const source=value.messages, entries=source.slice();
     const header=JSON.stringify({...value,messages:undefined,draft:undefined});
     if(Buffer.byteLength(header)>MAX_HEADER)throw Error('Conversation metadata too large');
-    // Small conversations stay readable by older builds. Once paged, only mutable messages
-    // remain inline. Completed bodies are published once, independently of the hot cache.
     const parts:string[]=[], writes:Array<{index:number;ref:Location;bytes?:Buffer;evict?:boolean}>=[];
-    let hot=0, inline=0;
+    const blocks=new Map<string,Buffer>();
+    let hot=0, inline=0, chunked=false;
     let paged=entries.length>HOT_COUNT || entries.some(row=>locations.has(row) || stored.has(row));
     for(let index=entries.length-1;index>=0;index--){
         const row=entries[index];let ref=locations.get(row);
         if(!ref){
-            const encoded=JSON.stringify(cacheAttachmentRow(messageRow(row)));
-            const length=Buffer.byteLength(encoded);
-            if(length>MAX_MESSAGE)throw Error('History message too large; previous checkpoint preserved');
-            sizes.set(row,length);
+            const message=cacheAttachmentRow(messageRow(row)), old=stored.get(row);
             const mutable=row.pending || row.segments.some(s=>s.tool?.status==='running'||s.tool?.status==='pending');
+            const previous=old && 'chunks' in old ? old : undefined;
+            const encoded=previous ? undefined : singleBody(message,mutable ? HISTORY_PAGE_BYTES : MAX_MESSAGE);
+            if(encoded===undefined){
+                const plan=planChunks(message,previous,mutable ? HOT_BYTES-inline : 0);
+                ref=plan.ref;
+                for(const [sha,bytes] of plan.writes)blocks.set(sha,bytes);
+                if(plan.ref.tail) inline+=Buffer.byteLength(JSON.stringify(plan.ref.tail));
+            }
+            const length=ref?.bytes ?? Buffer.byteLength(encoded!);
+            sizes.set(row,length);
             const keep=!!mutable || index===entries.length-1 || (entries.length-index<=HOT_COUNT && hot+length<=HOT_BYTES);
             if(keep)hot+=length;
-            if(inline+length>HOT_BYTES || !keep)paged=true;
-            if(!paged || mutable){
+            if(ref || inline+length>HOT_BYTES || !keep)paged=true;
+            if(!ref && (!paged || (mutable && inline+length<=HOT_BYTES))){
                 inline+=length;
-                if(inline>MAX_MESSAGE+HOT_BYTES)throw Error('Too much active history; previous checkpoint preserved');
-                parts[index]=encoded;continue;
+                parts[index]=encoded!;continue;
             }
-            ref={sha256:createHash('sha256').update(encoded).digest('hex'),bytes:length};
-            const old=stored.get(row);
-            if(old?.sha256!==ref.sha256)writes.push({index,ref,bytes:Buffer.from(encoded),evict:!keep});
-            else if(!keep)writes.push({index,ref,evict:true});
+            if(!ref)ref={sha256:createHash('sha256').update(encoded!).digest('hex'),bytes:length};
+            if(old?.sha256!==ref.sha256 || !keep) {
+                const bytes=old?.sha256!==ref.sha256 && encoded!==undefined ? Buffer.from(encoded) : undefined;
+                writes.push({index,ref,bytes,evict:!keep});
+            }
         } else if(ref.offset!==undefined)writes.push({index,ref});
+        const historyBody='chunks' in ref ? ref : {bytes:ref.bytes,sha256:ref.sha256};
+        if('chunks' in ref)chunked=true;
         parts[index]=JSON.stringify({id:row.id,role:row.role,createdAt:row.createdAt,segments:[],
-            ...(row.privateAttachmentPrompt===true?{privateAttachmentPrompt:true}:{}),historyBody:{bytes:ref.bytes,sha256:ref.sha256}});
+            ...(row.privateAttachmentPrompt===true?{privateAttachmentPrompt:true}:{}),historyBody});
     }
-    const version=paged || hot>HOT_BYTES ? 2 : 1;
+    const version=chunked ? 3 : paged || hot>HOT_BYTES ? 2 : 1;
     const {version: _version,...meta}=JSON.parse(header);
     const prefix=JSON.stringify({version,...meta}).slice(0,-1);
     const serialized=prefix+',"messages":['+parts.join(',')+']}';
     if(Buffer.byteLength(serialized)>MAX_HEADER+MAX_MESSAGE+HOT_BYTES)throw Error('Too much active history; previous checkpoint preserved');
     return {
         serialized,
-        /** First migrate legacy ranges sequentially; never hold all pages in memory or invalidate a failed save. */
+        /** 先发布新增块和旧版范围；只有全部成功后调用方才会原子替换清单。 */
         async prepare(directory:string){
+            for(const [sha256,bytes] of blocks)await putBody(directory,{sha256,bytes:bytes.length},bytes);
             for(const {ref,bytes} of writes){
                 if(!bytes && ref.offset===undefined)continue;
                 await putBody(directory,ref,bytes??await bytesFor(directory,ref));
                 delete ref.offset;
             }
         },
-        /** Do not mutate the live array until the corresponding manifest is durable. */
+        /** 仅在清单落盘后更新缓存；异步写入期间收到的补丁不能被旧快照淘汰。 */
         committed(){
-            for(const {index,ref,bytes,evict} of writes){
+            for(const {index,ref,evict} of writes){
                 const row=entries[index];
                 if (source[index]!==row || locations.has(row)) continue;
-                if (bytes) stored.set(row,ref);
-                if (evict && createHash('sha256').update(JSON.stringify(cacheAttachmentRow(row))).digest('hex')===ref.sha256) {
-                    source[index]=stub(row,ref);
-                }
+                stored.set(row,ref);
+                if (!evict) continue;
+                const current=cacheAttachmentRow(row);
+                const sha='chunks' in ref ? planChunks(current,ref).ref.sha256
+                    : createHash('sha256').update(JSON.stringify(current)).digest('hex');
+                if (sha===ref.sha256)source[index]=stub(row,ref);
             }
         }
     };
 }
 
-/** Stream standalone v1 archives to an exclusive temporary file. A partial copy never becomes an archive. */
+/** 归档保持独立 v1 格式。分块消息逐段写出，避免再分配整条回复的 JSON 字符串。 */
+async function archiveRow(handle:fs.FileHandle,directory:string,row:ChatMessage):Promise<void> {
+    const ref=locations.get(row);
+    if(ref && !('chunks' in ref))return handle.writeFile(await bytesFor(directory,ref));
+    const message=ref ? await loadBody(directory,row,ref) : cacheAttachmentRow(row);
+    if(!ref && !stored.has(row) && !message.segments.length)return handle.writeFile(JSON.stringify(message));
+    await handle.writeFile(JSON.stringify({...message,segments:undefined}).slice(0,-1)+',"segments":[');
+    let buffer='';
+    for(const [index,segment] of message.segments.entries()) {
+        buffer+=(index?',':'')+JSON.stringify(segment);
+        if(buffer.length>=128*1024){await handle.writeFile(buffer);buffer='';}
+    }
+    await handle.writeFile(buffer+']}');
+}
+
+/** 先写私有临时文件并校验分块；损坏或缺失时不发布残缺归档。 */
 export async function writeHistoryArchive(directory:string,value:EditorConversation):Promise<void> {
     const folder=path.join(directory,'archive');
     await fs.mkdir(folder,{recursive:true,mode:0o700});
@@ -352,8 +406,7 @@ export async function writeHistoryArchive(directory:string,value:EditorConversat
             await handle.writeFile(header+',"messages":[');
             for(const [index,row] of rows.entries()){
                 if(index)await handle.writeFile(',');
-                const ref=locations.get(row);
-                await handle.writeFile(ref ? await bytesFor(directory,ref) : JSON.stringify(row));
+                await archiveRow(handle,directory,row);
             }
             await handle.writeFile(']}');
             await handle.sync();

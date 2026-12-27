@@ -67,6 +67,41 @@ async function fixture(t: TestContext, count = 1) {
         auto:()=>{auto=true;},fail:()=>{fail=true;}};
 }
 
+test('manual queue read forces only its bound status before reply, even at an unchanged version',async t=>{
+    const f=await fixture(t,2),binding=f.bindings[1];
+    Object.assign(binding,{directoryBinding:true,queueGrant:randomUUID()});
+    let wake=0,reads=0;
+    Object.assign(f.runtimes[1],{
+        remoteQueueReady:()=>true,remoteQueueVersion:()=>7,remoteRunID:()=> 'current-run-00001',
+        receiveRemoteQueue:async (_:unknown,context:import('../../chatQueue/remote').RemoteQueueContext)=>{
+            reads++;context.runAfterReply(()=>wake++);
+            return {snapshot:{version:7,items:[]}};
+        }
+    });
+    f.emit({type:'hello',epoch:'fixture',splitRecordsV1:true,remoteQueueV1:true,identityVersion:1,connectionId:'c'.repeat(48)});
+    await f.service.publishing;await turn();
+    const previous=f.statuses().find(s=>s.chatArea==='parallel');assert.ok(previous);
+    const request=async(extra:object)=>{
+        f.frames.length=0;
+        f.emit({type:'queue.request',computerId:'pc',workspacePath:binding.workspacePath,chatArea:'parallel',conversationId:'p1',
+            target:binding.target,targetVersion:1,epoch:'fixture',identityVersion:1,browserId:randomUUID(),requestId:randomUUID(),
+            relayId:randomUUID(),deadline:Date.now()+10000,queue:{op:'read'},refreshStatus:true,...extra});
+        await f.service.queueRequests;
+    };
+    await request({});
+    assert.deepEqual(f.frames.map(x=>x.type),['workspace.status','queue.reply']);
+    const [status,answer]=f.frames;
+    assert.equal(status.chatArea,'parallel');assert.equal(status.conversationId,'p1');assert.ok(status.seq>previous.seq);
+    assert.equal(status.isGenerating,true);assert.equal(status.runId,'current-run-00001');
+    assert.equal(status.refreshStatus,true);assert.equal(previous.refreshStatus,undefined);
+    assert.equal(status.queueVersion,answer.queue.snapshot.version);assert.equal(answer.code,'');assert.equal(wake,0);
+    await request({targetVersion:2});assert.deepEqual(f.frames.map(x=>x.code),['STALE_TARGET']);
+    await request({queue:{op:'pause',queueId:'a'.repeat(64),queueVersion:7}});
+    assert.deepEqual(f.frames.map(x=>x.code),['INVALID_REQUEST']);assert.equal(reads,1);
+    await request({refreshStatus:undefined});assert.deepEqual(f.frames.map(x=>x.type),['queue.reply']);
+    assert.equal(reads,2);
+});
+
 test('strict boolean negotiation, old controller projection and clean reconnect to an old controller',async t=>{
     const f = await fixture(t);
     f.runtimes[0].data.messages.unshift({role:'user',id:'U',text:'sent',segments:[],createdAt:1});
@@ -356,4 +391,62 @@ test('selected generated images: cached text first, same-ID image later; discard
     notifyTranscriptChange(runtime as never,'content');waiting.shift()!(uploaded);await turn();await f.tick(1100);
     assert.equal(f.service.uploadedImages.size,1);assert.ok(!JSON.stringify(f.snapshots().at(-1)).includes('pic2'));
     assert.ok(!JSON.stringify(f.frames).includes('data:image/'));
+});
+
+function transcriptEvents(t: TestContext) {
+    const {Logger}=require('../../logger') as typeof import('../../logger');
+    const events: Record<string,unknown>[]=[];
+    t.mock.method(Logger,'info',(name:string, value:Record<string,unknown>)=>{
+        if(name==='remote-workspace.transcript') events.push(value);
+    });
+    return events;
+}
+
+test('image diagnostics correlate only matching ACKs, throttle by category and never log source data',async t=>{
+    const f=await fixture(t), events=transcriptEvents(t);
+    const {imageResultMessage}=require('../../imageTools/results') as typeof import('../../imageTools/results');
+    const uploads=require('../imageUpload') as typeof import('../imageUpload');
+    const uuid=randomUUID(), connectionId='a'.repeat(48);
+    const picture=imageResultMessage({taskId:`20261219T110000000Z_${uuid}`,scopeId:'b'.repeat(64),
+        version:1, operation:'generate',prompt:'PRIVATE_INPUT',status:'succeeded',size:'1x1',configRevision:1,model:'PRIVATE_MODEL',createdAt:1,
+        images:[{id:uuid,relativePath:`images/${uuid}.png`,mimeType:'image/png',bytes:8,dataUrl:'data:image/png;base64,iVBORw0KGgo='}]},'en');
+    const runtime=f.runtimes[0];runtime.data.messages=[picture];
+    let attempt=0;
+    t.mock.method(uploads,'uploadRemoteImage',async()=>{
+        if(++attempt===1) throw Object.assign(Error('IMAGE_OUTPUT_UNAVAILABLE'),{statusCode:503,raw:'PRIVATE_RESPONSE'});
+        return {src:'/workspace/api/v1/computers/pc/images/'+'a'.repeat(64)+'?chatArea=main',mimeType:'image/png'};
+    });
+    f.emit({type:'hello',splitRecordsV1:true,epoch:'PRIVATE_EPOCH',connectionId});
+    await f.service.publishing;await f.tick(1);
+    f.ack(f.snapshots()[0]);
+    assert.ok(events.some(e=>e.event==='image.source' && e.inline===1));
+    assert.ok(events.some(e=>e.event==='image.upload' && e.attempt===1 && e.outcome==='retry' && e.httpStatus===503));
+    await f.tick(5100);await f.service.publish();await f.tick(1100);
+    const image=f.snapshots().at(-1);
+    assert.ok(events.some(e=>e.event==='image.upload' && e.attempt===2 && e.outcome==='uploaded'));
+    assert.ok(events.some(e=>e.event==='snapshot.sent' && e.images===1 && e.frameBytes===image.size && e.seq===image.seq));
+    assert.ok(events.some(e=>e.event==='snapshot.saved' && e.state==='image_summary'));
+    f.ack(image,{epoch:'wrong'});assert.ok(!events.some(e=>e.event==='snapshot.saved' && e.seq===image.seq));
+    f.ack(image);assert.equal(events.filter(e=>e.event==='snapshot.saved' && e.seq===image.seq).length,1);
+    for(let i=0;i<4;i++) {
+        runtime.data.messages.push({role:'user',createdAt:2+i,id:'PRIVATE_ID_'+i,segments:[],text:'PRIVATE_FOLLOWUP'});
+        await f.service.publish();await f.tick(1100);f.ack(f.snapshots().at(-1));
+    }
+    assert.equal(events.filter(e=>e.event==='snapshot.sent' && e.images===1).length,1);
+    assert.ok(events.every(e=>e.connectionId===connectionId && e.chatArea==='main'));
+    assert.doesNotMatch(JSON.stringify(events),/PRIVATE|fixture|workspacePath|sessionId|image-result-|base64|iVBOR|\/images\//);
+});
+
+test('projection, ACK timeout and untrusted error codes have distinct bounded diagnostics',async t=>{
+    const f=await fixture(t), events=transcriptEvents(t);
+    await f.hello();const sent=f.snapshots()[0];
+    f.ack(sent,{type:'error',code:'PRIVATE_SERVER_TEXT'});
+    await f.tick(1000);await f.tick(8000);
+    assert.ok(events.some(e=>e.event==='snapshot.rejected' && e.code==='OTHER'));
+    assert.ok(events.some(e=>e.reason==='ack_timeout' && e.retryMs===2000));
+    f.runtimes[0].data.messages[0].remoteCommandId='x'.repeat(256*1024);
+    f.change(0,'PRIVATE_BODY',true);await f.tick(2000);await f.tick(1);
+    assert.ok(events.some(e=>e.event==='snapshot.fallback' && e.reason==='over_budget' && e.code==='TRANSCRIPT_TOO_LARGE'));
+    assert.ok(events.some(e=>e.event==='snapshot.unsent' && e.outcome==='oversize' && Number(e.frameBytes)>256*1024));
+    assert.doesNotMatch(JSON.stringify(events),/PRIVATE|fixture|file:|xxxxx/);
 });

@@ -119,10 +119,11 @@ test('independent relay rechecks generation after asynchronous request-body read
 });
 
 test('parallel editor relays freeze separate settings and closing A leaves B available', async () => {
-    const requests: any[] = [];
+    const requests: any[] = [], headers: http.IncomingHttpHeaders[] = [];
+    const beta = 'thinking-display-updates-2026-08-18, future-feature-2099-01-01';
     const upstream = http.createServer((req, res) => {
         let body = ''; req.on('data', chunk => body += chunk); req.on('end', () => {
-            const value = JSON.parse(body); requests.push(value);
+            const value = JSON.parse(body); requests.push(value); headers.push(req.headers);
             res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ id: 'same', type: 'message', role: 'assistant', model: value.model, content: [{ type: 'text', text: 'OK' }], stop_reason: 'end_turn', usage: { input_tokens: 5, output_tokens: 1 } }));
         });
     });
@@ -135,13 +136,27 @@ test('parallel editor relays freeze separate settings and closing A leaves B ava
     try {
         await Promise.all(relays.map(relay => relay.start()));
         relays.forEach((relay, i) => { relay.configure({ normalModel: `p/model-${i}`, taskFlowModel: '', compactionModel: 'p/compact', reasoningEffort: i ? 'low' : 'high', permissionMode: 'acceptEdits', subagentsEnabled: !!i, autoCompactEnabled: false, codePreviewEnabled: false, cacheTtl: 'default' }); relay.active = true; relay.sessionId = `session-${i}`; });
-        const send = (relay: InstanceType<typeof EditorRelay>, text: string) => fetch(`${relay.url}/v1/messages?beta=true`, { method: 'POST', body: JSON.stringify({ messages: [{ role: 'user', content: text }], tools: [{ name: 'Agent', input_schema: { type: 'object' } }], model: 'wrong', max_tokens: 20 }) });
+        const send = (relay: InstanceType<typeof EditorRelay>, text: string) => fetch(`${relay.url}/v1/messages?beta=true`, { method: 'POST', headers: { 'anthropic-beta': beta, authorization: 'Bearer client-secret', 'x-api-key': 'client-key' }, body: JSON.stringify({ thinking: { type: 'adaptive', display: 'updates' }, messages: [{ role: 'user', content: text }], tools: [{ name: 'Agent', input_schema: { type: 'object' } }], model: 'wrong', max_tokens: 20, metadata: { user_id: 'native-user' } }) });
         await Promise.all(relays.map(async relay => { const response = await send(relay, 'hello'); assert.equal(response.status, 200); await response.text(); }));
         assert.equal(requests.find(r => r.model === 'model-0').output_config.effort, 'high');
         assert.equal(requests.find(r => r.model === 'model-1').output_config.effort, 'low');
         assert.equal(requests.find(r => r.model === 'model-0').tools.length, 0);
         relays[0].dispose(); const b = await send(relays[1], '/compact'); assert.equal(b.status, 200); await b.text();
         assert.equal(requests[requests.length - 1].model, 'compact');
+        // Anthropic rejects unknown metadata keys; the relay's internal session binding must stay local.
+        assert.equal(requests.length, 3);
+        for (const sent of requests) assert.deepEqual(sent.metadata, { user_id: 'native-user' });
+        // Beta-gated body fields must travel with their declaration, never with client credentials.
+        assert.equal(requests[0].thinking.display, 'updates');
+        for (const sent of headers) {
+            assert.equal(sent['anthropic-beta'], beta);
+            assert.equal(JSON.stringify(sent).includes('client-'), false);
+        }
+        // Without CLI metadata, the internal binding must not leave an empty object behind either.
+        const bare = await fetch(`${relays[1].url}/v1/messages`, { method: 'POST', body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }], model: 'wrong', max_tokens: 20 }) });
+        assert.equal(bare.status, 200); await bare.text();
+        assert.equal('metadata' in requests[requests.length - 1], false);
+        assert.equal(headers[headers.length - 1]['anthropic-beta'], undefined);
     } finally { relays.forEach(relay => relay.dispose()); services.forEach(service => service.dispose()); upstream.closeAllConnections(); await new Promise<void>(resolve => upstream.close(() => resolve())); }
 });
 

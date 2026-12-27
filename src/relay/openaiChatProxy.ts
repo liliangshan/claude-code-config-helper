@@ -97,7 +97,7 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
         let injectedBodyText: string;
         try {
             injectedBodyText = !ctx.compactCommandTriggered && requiresNativeWebSearch(parsedBody) ? rewrittenBody : injectLlsTaskRequestBody(
-                rewrittenBody, this.taskDeps, { createTriggered: ctx.llsTaskCreateTriggered, compactCommandTriggered: ctx.compactCommandTriggered, modelName: modelId }
+                rewrittenBody, this.taskDeps, { notificationTurn: ctx.notificationTurn, createTriggered: ctx.llsTaskCreateTriggered, compactCommandTriggered: ctx.compactCommandTriggered, modelName: modelId }
             ).bodyText;
         } catch (error) {
             if (!(error instanceof InvalidMessagesRequest)) throw error;
@@ -311,7 +311,7 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
             ctx.outcome?.json(parsed);
             const converted = convertOpenAIChatJsonToAnthropic(parsed, reasoningMode, chatSearchQuery(ctx.parsedBody));
             const anthropicBody = JSON.stringify(converted.body);
-            const intercepted = this.taskDeps && !ctx.compactCommandTriggered && !requiresNativeWebSearch(ctx.parsedBody)
+            const intercepted = this.taskDeps && !ctx.compactCommandTriggered && !ctx.notificationTurn && !requiresNativeWebSearch(ctx.parsedBody)
                 ? interceptAnthropicResponse(anthropicBody, 'application/json', this.toInterceptorDeps())
                 : { body: anthropicBody };
             // 在 Anthropic 转换完成后立即抽取 usage 并上报给 Chat UI。
@@ -355,7 +355,7 @@ export class OpenAIChatProxyAdapter implements UpstreamAdapter {
         this.copyResponseHeaders(ctx, upstreamRes.headers, 'text/event-stream; charset=utf-8');
         const usageReporter = getRequestUsageReporter(ctx, this.usageSink);
         const converter = new OpenAIChatToAnthropicStreamConverter(reasoningMode, chatSearchQuery(ctx.parsedBody), usageReporter.observeOpenAIUsage('chat'));
-        const interceptor = this.taskDeps && !ctx.compactCommandTriggered && !requiresNativeWebSearch(ctx.parsedBody) ? new LlsTaskStreamingInterceptor(this.toInterceptorDeps()) : undefined;
+        const interceptor = this.taskDeps && !ctx.compactCommandTriggered && !ctx.notificationTurn && !requiresNativeWebSearch(ctx.parsedBody) ? new LlsTaskStreamingInterceptor(this.toInterceptorDeps()) : undefined;
         const chunks: string[] = [];
         const decoder = new StringDecoder('utf8');
         const echo = new CloudEchoStream(ctx);

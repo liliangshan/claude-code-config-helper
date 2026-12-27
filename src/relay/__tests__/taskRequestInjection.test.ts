@@ -31,6 +31,18 @@ interface TestCase {
 /** 请求注入测试集合。 */
 const tests: TestCase[] = [
     {
+        name: '后台通知不消费前台工作流定时器，也不注入工作流工具',
+        run: () => {
+            let cancelled=0;
+            const deps={configManager:{getChatCacheTtl:()=> 'default',getGlobalSystemPrompt:()=>'',getWorkspaceSystemPrompt:()=>''},
+                llsTaskService:{hasActiveWorkflow:()=>true},autoContinueScheduler:{cancel:()=>{cancelled++;}}};
+            const input={messages:[{role:'user',content:'fixture'}],tools:['Read','update_llsccai_task_workflow'].map(name=>({name,input_schema:{type:'object'}}))};
+            const result=injectLlsTaskRequestBody(JSON.stringify(input),deps as never,{notificationTurn:true});
+            assert.ok(result.injected);assert.equal(cancelled,0);
+            assert.deepEqual(JSON.parse(result.bodyText).tools.map((tool:{name:string})=>tool.name),['Read']);
+        }
+    },
+    {
         name: '子智能体开关统一控制所有请求，Ask 保持原任务流规则',
         /** 覆盖默认、开启、关闭及再次开启，检查普通、执行、创建和标题侧轨。 */
         run: () => {

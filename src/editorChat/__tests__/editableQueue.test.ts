@@ -658,6 +658,37 @@ for(const state of ['unknown','running','failed'] as const) test(`mobile force c
     }
 });
 
+test('parallel queue advances past a running process and handles a late job exit independently',async t=>{
+    const {create}=await independentFixture(t),x=await create(randomUUID());
+    await x.send('first','A');await x.send('second','B');
+    await x.owned.onEvent({type:'backgroundTasks/snapshot',tasks:[{taskId:'still-running',taskType:'local_bash',description:'fixture'}]});
+    assert.deepEqual(x.writes,['A']);await x.finish();await until(()=>x.writes.length===2 && !!x.r.remoteRunID());
+    const run=x.r.remoteRunID();assert.deepEqual(x.writes,['A','B']);assert.equal(x.v.state().paused,null);
+    await x.owned.onEvent({type:'backgroundTasks/update',taskId:'still-running',patch:{status:'completed'}});
+    assert.equal(x.r.remoteRunID(),run);await x.finish();assert.equal(x.v.state().items.length,0);
+});
+
+for(const action of ['forceContinue','forceNext'] as const)test(`parallel desktop ${action} is scoped to a single idle attempt`,async t=>{
+    const {create}=await independentFixture(t),x=await create(randomUUID());
+    x.r.data.cliSessionId=randomUUID();await x.send('first','A');await x.send('second','B');
+    x.owned.cli={isRunning:()=>true,stop:async()=>assert.fail('must not kill an unrelated background job'),dispose(){}};
+    x.owned.background.add('older-process');x.owned.busy=false;x.owned.post({type:'chat/running',running:false});
+    x.owned.continuationTimer=setTimeout(()=>assert.fail('old timer was not cancelled'),10000);
+    await x.r.receive({type:'queue/read'},'left:fixture');
+    const s=x.v.state(),r=s.recovery!;assert.ok(r.forceId && r.continueId);
+    const request={type:'queue/'+action,viewGeneration:x.v.messages.filter(m=>m.type==='queue/snapshot').at(-1).viewGeneration,
+        itemId:r.itemId,queueId:s.queueId,version:s.version,revision:r.revision,attemptId:action==='forceNext'?r.forceId:r.continueId};
+    const click=(patch={})=>x.r.receive({...request,...patch},'left:fixture');
+    await click({viewGeneration:'stale'});await click({attemptId:'bad'});await click({revision:r.revision+1});assert.deepEqual(x.writes,['A']);
+    await click();await click();await until(()=>x.writes.length===2 && !!x.r.remoteRunID());
+    assert.equal(x.owned.continuationTimer,undefined);assert.equal(x.owned.background.has('older-process'),true);
+    if(action==='forceContinue'){
+        assert.deepEqual(x.inputs[1],{prompt:'继续',files:[]});await x.finish();await until(()=>x.writes.length===3);
+    }
+    assert.equal(x.writes.at(-1),'B');await x.finish();assert.equal(x.v.state().items.length,0);
+    x.owned.cli=undefined;
+});
+
 /** Between two attempts a real process may still own the written task, despite no visible composer run. */
 test('parallel forceNext waits for exit and releases exactly the original task',async t=>{
     const {create}=await independentFixture(t),x=await create(randomUUID()),other=await create(randomUUID());

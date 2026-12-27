@@ -3,9 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { digest, object, positive } from '../cloudStorage/config';
 import { CloudError } from '../cloudStorage/errors';
 import { createFileStorage, type FileStorageOptions } from '../cloudStorage/providers/fileStorage';
+import { httpsTransport } from '../cloudStorage/providers/transport';
 import type { FileAuthorization, FileRequestScope } from './authorization';
 import { newFileObject, fileHeaders } from './fileObject';
-import { fileAnswer, fileIntent, type Deliverable, type FileAction, type FileIntent } from './intent';
+import { fileIntent, type Deliverable, type FileAction, type FileIntent } from './intent';
 import { readSource, sharePath } from './source';
 import { FileReceipts, type FileReceipt, type ReceiptScope } from './receipts';
 
@@ -30,10 +31,8 @@ export interface FileSubmission {
     readonly task:FileTask;
     /** Re-read the actual runtime and active dispatch, including the current remote binding. */
     current():FileTask|undefined;
-    /** File paths and digests previously witnessed by this host in this conversation. */
-    readonly outputs?:readonly Deliverable[];
-    /** Host-only pointer to the preceding unresolved turn, never a boolean from the sender. */
-    readonly clarificationOf?:FileTurn;
+    /** Optional snapshot of the previous turn's single successful Write, not a path restriction. */
+    readonly output?:Deliverable;
     /** Optional live, host-only proof captured before a user submission waited in the queue. */
     readonly pinned?:{key:string;revision:number};
     /** A notification only, after the host committed the outbox. Never a CLI continuation. */
@@ -100,11 +99,10 @@ function identities(task:FileTask) {
             || ![remote.account,remote.computerId,remote.binding,remote.target,remote.epoch].every(nonempty)))) {
         throw new CloudError('SCOPE_CHANGED');
     }
-    const {physical,conversation}=conversationKeys(task);
+    const {conversation}=conversationKeys(task);
     // A replacement CLI or a fresh attempt is not another user's instruction to PUT these bytes.
     const execution=digest([conversation,task.queueId,task.taskId,task.revision]);
-    return {physical,conversation,execution,live:digest([execution,task.executionId,task.cwd,task.cliGeneration,remote?.epoch]),
-        dialog:digest([conversation,task.cwd,task.cliGeneration,remote?.epoch])};
+    return {execution,live:digest([execution,task.executionId,task.cwd,task.cliGeneration,remote?.epoch])};
 }
 
 const failure=(error:unknown):FileOutcome=>({status:'failed',code:error instanceof CloudError ? error.code : 'STORAGE_UNAVAILABLE'});
@@ -117,7 +115,6 @@ export class FileAssistantService {
     private readonly now:()=>number;
     private readonly closed=new AbortController();
     private readonly active=new Set<string>();
-    private readonly questions=new WeakMap<FileTurn,{dialog:string;grant:number;key:string;until:number}>();
     private bytes=0;
     constructor(home:string,private readonly auth:Pick<FileAuthorization,'captureFileGrant'>,private readonly options:ServiceOptions={}) {
         this.receipts=new FileReceipts(home);
@@ -127,17 +124,9 @@ export class FileAssistantService {
 
     /** Untrusted input, stale executions and model-generated continuations cannot manufacture a turn. */
     async admit(submission:FileSubmission):Promise<FileTurn|undefined> {
-        if (submission.source!=='user' || this.closed.signal.aborted) return;
+        if (submission.source!=='user' || this.closed.signal.aborted || typeof submission.text!=='string' || !submission.text.trim()) return;
         const expected=identities(submission.task);
-        const prior=submission.clarificationOf;
-        const question=prior && this.questions.get(prior);
-        if (prior) this.questions.delete(prior);
-        let intent=fileIntent(submission.text,submission.outputs);
-        if (!intent && question && question.dialog===expected.dialog && this.now()<question.until) {
-            const path=fileAnswer(submission.text);
-            if (path) intent={action:'upload',path};
-        }
-        if (!intent) return;
+        const intent=fileIntent(submission.text,submission.output);
         const stop=new AbortController();
         const current=()=>{
             if (stop.signal.aborted || this.closed.signal.aborted) return false;
@@ -151,7 +140,6 @@ export class FileAssistantService {
         const grant=await this.auth.captureFileGrant(submission.task.cwd,current);
         if (!grant || !current()) return;
         if (submission.pinned && (submission.pinned.key!==grant.key || submission.pinned.revision!==grant.grantRevision)) return;
-        if (question && (question.key!==grant.key || question.grant!==grant.grantRevision)) return;
         const scope=receiptScope(grant,submission.task);
         const task=digest([expected.execution,grant.grantRevision]);
         let pending:{path:string;result:Promise<FileOutcome>}|undefined;
@@ -161,11 +149,10 @@ export class FileAssistantService {
                 if (!current()) throw new CloudError('SCOPE_CHANGED');
                 if (!object(args) || Object.keys(args).length!==1 || !Object.prototype.hasOwnProperty.call(args,'file_path')) throw new CloudError('FILE_INVALID');
                 const path=sharePath(args.file_path);
-                if (intent.path && path!==intent.path) throw new CloudError('UPLOAD_INTENT_REQUIRED');
-                if (!intent.path && intent.action==='upload') throw new CloudError('FILE_AMBIGUOUS');
+                if (intent.path && path!==intent.path) throw new CloudError('FILE_TARGET_MISMATCH');
                 await grant.assertCurrent();
                 requireCurrent(signal);
-                if (pending && pending.path!==path) throw new CloudError('UPLOAD_INTENT_REQUIRED');
+                if (pending && pending.path!==path) throw new CloudError('FILE_TARGET_MISMATCH');
                 const combined=AbortSignal.any([signal,stop.signal,this.closed.signal]);
                 pending ??= {path,result:this.run(scope,task,intent,path,combined,anchor,event=>{
                     this.options.completed?.({...event,audienceEpoch:anchor?.audienceEpoch},submission.task.remote?.epoch);
@@ -182,17 +169,11 @@ export class FileAssistantService {
         const permits=async(args:unknown)=>{
             if (!current() || !object(args) || Object.keys(args).length!==1 || !Object.prototype.hasOwnProperty.call(args,'file_path')) return false;
             const path=sharePath(args.file_path);
-            if (intent.path ? path!==intent.path : intent.action==='upload') return false;
+            if (intent.path && path!==intent.path) return false;
             await grant.assertCurrent();
             return current() && (!pending || pending.path===path);
         };
-        const turn:FileTurn=Object.freeze({action:intent.action,path:intent.path,permits,invoke,cancel:()=>{
-            this.questions.delete(turn);stop.abort();
-        }});
-        if (intent.action==='upload' && !intent.path) this.questions.set(turn,{
-            dialog:expected.dialog,grant:grant.grantRevision,key:grant.key,until:this.now()+300000
-        });
-        return turn;
+        return Object.freeze({action:intent.action,path:intent.path,permits,invoke,cancel:()=>stop.abort()});
     }
 
     private async run(scope:ReceiptScope,task:string,intent:FileIntent,path:string,signal:AbortSignal,
@@ -218,7 +199,7 @@ export class FileAssistantService {
             const pathHash=digest([path]);
             const existing=rows.find(r=>r.task===task);
             if (existing) {
-                if (existing.pathHash!==pathHash || existing.action!==intent.action) throw new CloudError('UPLOAD_INTENT_REQUIRED');
+                if (existing.pathHash!==pathHash || existing.action!==intent.action) throw new CloudError('FILE_TARGET_MISMATCH');
                 await check();
                 return this.replay(existing,grant);
             }
@@ -226,7 +207,7 @@ export class FileAssistantService {
             let source:Awaited<ReturnType<typeof readSource>>|undefined;
             if (intent.action==='upload') {
                 source=await readSource(grant,path,signal,reserve);
-                if (intent.sha256 && source.sha256!==intent.sha256) throw new CloudError('FILE_CHANGED');
+                if (intent.output?.path===path && source.sha256!==intent.output.sha256) throw new CloudError('FILE_CHANGED');
                 const file=newFileObject(grant.profile.prefix,source.name,source.bytes);
                 row=this.receipts.prepare(task,pathHash,file,this.now());
             } else {
@@ -236,7 +217,7 @@ export class FileAssistantService {
                 if (!candidates.length) throw new CloudError('RECEIPT_MISSING');
                 if (candidates.length!==1) throw new CloudError('FILE_AMBIGUOUS');
                 const prior=candidates[0];
-                if (prior.pathHash!==pathHash) throw new CloudError('UPLOAD_INTENT_REQUIRED');
+                if (prior.pathHash!==pathHash) throw new CloudError('FILE_TARGET_MISMATCH');
                 if (prior.distributeUntil<=this.now()) throw new CloudError('RECEIPT_EXPIRED');
                 row={task,pathHash,operationId:prior.operationId,deliveryId:randomUUID(),object:prior.object,
                     action:intent.action,phase:'verifying',createdAt:this.now(),distributeUntil:prior.distributeUntil};
@@ -300,8 +281,10 @@ export class FileAssistantService {
             await checked();
             client=await createFileStorage({...grant,assertCurrent:checked},row.object,signal,{
                 ...this.options.storage,
+                // A separate verification or re-sign request is not part of the upload.
+                transport:this.options.storage?.transport ?? (source ? undefined : httpsTransport),
                 beforePut:async()=>{
-                    if (!source || row.phase!=='prepared') throw new CloudError('UPLOAD_INTENT_REQUIRED');
+                    if (!source || row.phase!=='prepared') throw new CloudError('RECEIPT_INVALID');
                     await checked();await source.assertFile();
                     await save({phase:'put_started'});
                     await source.assertFile();

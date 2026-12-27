@@ -47,6 +47,10 @@ test('公网图片下载不携带凭据，DNS 私有地址和重定向到内网�
     assert.equal(requests[0].headers.Authorization, undefined);
     address = '127.0.0.1';
     await assert.rejects(readClipboardImage('https://img.example.com/a.png'));
+    // An upload destination's network policy must not grant access to a pasted HTML source.
+    address = '169.254.0.47';
+    await assert.rejects(readClipboardImage('https://img.example.com/a.png'));
+    await assert.rejects(readClipboardImage('https://169.254.0.47/a.png'), /Private/);
     address = '8.8.8.8';
     redirect = true;
     await assert.rejects(readClipboardImage('https://img.example.com/a.png'), /Private/);

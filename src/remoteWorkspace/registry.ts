@@ -33,6 +33,8 @@ export interface RemoteRuntime {
   restartRemote?(stillCurrent: () => boolean): Promise<void>;
   /** Observe only this conversation's work, without imposing a directory-wide lock. */
   remoteBusy(): boolean;
+  /** Foreground status only. Background jobs still prevent destructive lifecycle changes via remoteBusy. */
+  remoteTurnBusy?(): boolean;
   /** Return the same active generation shown by the local composer, with an opaque turn token. */
   remoteRunID?(): string;
   /** Return explicit composer text for title projection only while the same run is active. */

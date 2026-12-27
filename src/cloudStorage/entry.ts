@@ -70,9 +70,17 @@ export function configureCloudStorage(context:vscode.ExtensionContext, manager:C
     active=service;
     files=new FileAuthorization(store,{
         ...host,active:()=>active===service,
-        persistent:()=>isAbsolute(storage) && ['file','vscode-remote'].includes(context.globalStorageUri.scheme)
-            && vscode.workspace.workspaceFile?.scheme!=='untitled'
-            && (!vscode.env.remoteName || context.extension?.extensionKind===vscode.ExtensionKind.Workspace)
+        persistent:()=>{
+            const uri=context.globalStorageUri;
+            if (!isAbsolute(storage) || uri.fsPath!==storage || vscode.workspace.workspaceFile?.scheme==='untitled') return false;
+            // Desktop VS Code can expose its own on-disk globalStorageUri as vscode-userdata.
+            // This exception is for host storage only, not workspace folders or remote UI hosts.
+            if (uri.scheme==='vscode-userdata') {
+                return vscode.env.uiKind===vscode.UIKind.Desktop && !vscode.env.remoteName && !uri.authority;
+            }
+            return (uri.scheme==='file' || uri.scheme==='vscode-remote')
+                && (!vscode.env.remoteName || context.extension?.extensionKind===vscode.ExtensionKind.Workspace);
+        }
     });
     fileService=new FileAssistantService(storage,files,{completed:(event,epoch)=>ledger.completed(event,epoch)});
     const ledger=results=new FileResults(fileService.receipts,files);

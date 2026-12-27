@@ -1,7 +1,7 @@
 /** @file Host-owned remote-office routes; login UI exchanges route keys, never editable service URLs. */
 export type RemoteRouteKey = "cn" | "global";
 
-/** Fixed shared-service entry points; account and machine credentials remain scoped to the selected base. */
+/** Only these two fixed entry points belong to the same remote-office service. */
 const routeURLs: Record<RemoteRouteKey, string> = {
   cn: "https://work.hlwidc.com/workspace/",
   global: "https://www.zhineng.dev/workspace/",
@@ -44,4 +44,19 @@ export function remoteRouteForURL(base: string | undefined): RemoteRouteKey | un
 /** Return complete seven-language selector labels with English fallback. */
 export function remoteRouteLabels(language: string): RemoteRouteLabels {
   return labels[language] || labels.en;
+}
+
+/** Switch only this workspace's transport. Keep the actual endpoints out of the choice payload. */
+export function routeSwitchLabels(language: string) {
+  const copy: Record<string, [string, string, string]> = {
+    'zh-cn': ['切换线路', '当前线路', '请等当前任务结束后再切换线路。'],
+    'zh-tw': ['切換線路', '目前線路', '請等目前工作結束後再切換線路。'],
+    en: ['Switch route', 'Current route', 'Wait for the current task to finish before switching routes.'],
+    ja: ['接続経路を切り替え', '現在の経路', '実行中のタスクが終了してから経路を切り替えてください。'],
+    ko: ['접속 경로 변경', '현재 경로', '진행 중인 작업이 끝나면 경로를 변경하세요.'],
+    fr: ['Changer de route', 'Route actuelle', 'Attendez la fin de la tâche en cours avant de changer de route.'],
+    de: ['Verbindung wechseln', 'Aktuelle Verbindung', 'Warten Sie mit dem Wechsel, bis die laufende Aufgabe beendet ist.'],
+  };
+  const [title,current,busy]=copy[language] || copy.en;
+  return {title,current,busy};
 }
